@@ -28,7 +28,9 @@
   `update-ref`, `symbolic-ref`, `replace`, and `rm -r` on `.`/`.git` are denied.
   Commands handed to `eval` or `sh`/`bash -c` are analyzed too; `switch -f`/`-C`
   and `push --mirror` are denied; `cd` is denied only as a command word, so
-  `echo cd` is allowed again.
+  `echo cd` is allowed again. Redirect targets no longer hide the command word,
+  git long-option prefixes (`--mir`) are matched, and `rm -r` on `.*` or any
+  case of `.git` is denied. Nested `eval`/shell analysis is capped at 256 strings.
 - A result file is accepted only when its real path resolves inside the
   worktree, parent directories included; the retry cleanup follows the same
   rule. The size cap applies to the bytes read.

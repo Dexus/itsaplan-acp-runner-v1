@@ -669,3 +669,85 @@ describe('cd word detection past shell prefixes', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 });
+
+describe('security review follow-ups (second pass)', () => {
+  it('denies a redirect before the command word, shell -c with options, long-option prefixes, and .git globs', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    for (const command of [
+      // 1. redirect targets cannot hide the command word
+      '> out cd src',
+      '2>/dev/null cd src',
+      // 2. embedded command paths are checked
+      "bash -c 'cat /etc/passwd'",
+      // 3. options between -c and the command string
+      'bash -o pipefail -c "git push --force origin main"',
+      'bash -c -o pipefail "git push --force origin main"',
+      // 4. git accepts unambiguous prefixes of long options
+      'git push --mir origin',
+      'git push --forc origin main',
+      'git switch --discard main',
+      'git reset --ha',
+      // 5. .git reached by a glob or another case
+      'rm -rf .*',
+      'rm -rf .[!.]*',
+      'rm -rf .GIT',
+      'rm -rf ./.*',
+    ]) {
+      const decision = await decide(workspace, root, {
+        title: `Bash command: ${command}`,
+        kind: 'execute',
+        rawInput: { command },
+      });
+      expect(decision.outcome, command).toBe('deny');
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('keeps ordinary forms allowed next to the new rules', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    for (const command of [
+      'rm -rf ./build/*',
+      'rm -rf build/tmp',
+      'git push --dry-run origin HEAD',
+      'git switch -c feature',
+      'echo x > out.txt',
+      'bash -c "pnpm test"',
+    ]) {
+      const decision = await decide(workspace, root, {
+        title: `Bash command: ${command}`,
+        kind: 'execute',
+        rawInput: { command },
+      });
+      expect(decision.outcome, command).toBe('allow');
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('finds a destructive command at the bottom of a deep eval chain', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const command = `${'eval '.repeat(60)}git push --force origin main`;
+    const decision = await decide(workspace, root, {
+      title: 'Bash command: nested eval',
+      kind: 'execute',
+      rawInput: { command },
+    });
+    expect(decision.outcome).toBe('deny');
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('denies an embedded-command explosion past the limit instead of analyzing it all', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    // Each `eval` yields a distinct inner string: more than the limit, so denied.
+    const command = `${'eval a '.repeat(300)}pnpm test`;
+    const started = Date.now();
+    const decision = await decide(workspace, root, {
+      title: 'Bash command: embedded explosion',
+      kind: 'execute',
+      rawInput: { command },
+    });
+    expect(decision.outcome).toBe('deny');
+    expect(decision.reason).toContain('too many nested');
+    expect(Date.now() - started).toBeLessThan(5000);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+});

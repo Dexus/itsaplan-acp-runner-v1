@@ -77,15 +77,24 @@ function hasShortFlag(token: string, letter: string): boolean {
 function shellSegments(command: string): string[][] | null {
   const segments: string[][] = [];
   let argv: string[] = [];
+  // Redirect targets are moved to the end of their segment, so a redirect
+  // before the command word (`> out cd src`) cannot hide the command word.
+  let targets: string[] = [];
+  let redirectNext = false;
   let word: string | null = null;
   const endWord = (): void => {
-    if (word !== null) argv.push(word);
+    if (word === null) return;
+    if (redirectNext) targets.push(word);
+    else argv.push(word);
+    redirectNext = false;
     word = null;
   };
   const endSegment = (): void => {
     endWord();
-    if (argv.length > 0) segments.push(argv);
+    if (argv.length + targets.length > 0) segments.push([...argv, ...targets]);
     argv = [];
+    targets = [];
+    redirectNext = false;
   };
   let i = 0;
   while (i < command.length) {
@@ -98,8 +107,11 @@ function shellSegments(command: string): string[][] | null {
       i += 1;
     } else if (ch === '<' || ch === '>') {
       // A redirection ends the word; its target is the next word and is checked as an argument.
+      // A digit right before the operator is a file descriptor (`2>file`), not a command word.
+      if (word !== null && /^\d+$/.test(word)) word = null;
       endWord();
       while (command[i] === '<' || command[i] === '>' || command[i] === '&') i += 1;
+      redirectNext = true;
     } else if (ch === '\\') {
       const next = command[i + 1];
       if (next === undefined) return null;
@@ -158,7 +170,7 @@ function checkoutRewrites(args: string[]): boolean {
   const positionals: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i]!;
-    if (token === '-B' || token === '--force' || hasShortFlag(token, 'f')) return true;
+    if (token === '-B' || hasLong([token], '--force') || hasShortFlag(token, 'f')) return true;
     if (token === '-b') {
       i += 1; // the new branch name
       continue;
@@ -176,7 +188,7 @@ interface GitRule {
 
 const GIT_RULES: GitRule[] = [
   {
-    test: (sub, args) => sub === 'push' && args.some((t) => t.startsWith('--force') || hasShortFlag(t, 'f')),
+    test: (sub, args) => sub === 'push' && (hasLong(args, '--force') || args.some((t) => hasShortFlag(t, 'f'))),
     label: 'git push with --force',
   },
   {
@@ -188,11 +200,11 @@ const GIT_RULES: GitRule[] = [
     // `git push --delete/-d <branch>` and the empty-source refspec
     // (`git push origin :branch`) remove a remote branch.
     test: (sub, args) =>
-      sub === 'push' && args.some((t) => t === '--delete' || hasShortFlag(t, 'd') || t.startsWith(':')),
+      sub === 'push' && (hasLong(args, '--delete') || args.some((t) => hasShortFlag(t, 'd') || t.startsWith(':'))),
     label: 'git push --delete (removes a remote branch)',
   },
   {
-    test: (sub, args) => sub === 'reset' && args.includes('--hard'),
+    test: (sub, args) => sub === 'reset' && hasLong(args, '--hard'),
     label: 'git reset --hard',
   },
   {
@@ -213,11 +225,18 @@ const GIT_RULES: GitRule[] = [
     // worktree changes, -C/--force-create resets an existing branch.
     test: (sub, args) =>
       sub === 'switch' &&
-      args.some((t) => t === '--discard-changes' || t === '--force' || t === '-C' || t === '--force-create' || hasShortFlag(t, 'f')),
+      args.some(
+        (t) =>
+          hasLong([t], '--discard-changes') ||
+          hasLong([t], '--force') ||
+          hasLong([t], '--force-create') ||
+          hasShortFlag(t, 'f') ||
+          hasShortFlag(t, 'C'),
+      ),
     label: 'git switch -f / -C (discards worktree changes or resets a branch)',
   },
   {
-    test: (sub, args) => sub === 'push' && args.includes('--mirror'),
+    test: (sub, args) => sub === 'push' && hasLong(args, '--mirror'),
     label: 'git push --mirror (force-updates and prunes every remote ref)',
   },
   {
@@ -229,13 +248,13 @@ const GIT_RULES: GitRule[] = [
   {
     test: (sub, args) =>
       sub === 'branch' &&
-      args.some((t) => t === '-D' || t === '-d' || t === '--delete' || t === '--force-delete') &&
-      args.some((t) => t === '-D' || t === '--force' || t === '--force-delete'),
+      args.some((t) => t === '-D' || t === '-d' || hasLong([t], '--delete') || hasLong([t], '--force-delete')) &&
+      args.some((t) => t === '-D' || hasLong([t], '--force')),
     label: 'git branch -D (deletes branches)',
   },
   {
     test: (sub, args) =>
-      sub === 'branch' && args.some((t) => t === '--force' || hasShortFlag(t, 'f') || hasShortFlag(t, 'M')),
+      sub === 'branch' && args.some((t) => hasLong([t], '--force') || hasShortFlag(t, 'f') || hasShortFlag(t, 'M')),
     label: 'git branch -f (moves or overwrites a branch)',
   },
   {
@@ -257,10 +276,13 @@ function rmLabel(argv: string[]): string | null {
   const rest = argv.slice(1);
   const recursive = rest.some((t) => t === '--recursive' || hasShortFlag(t, 'r') || hasShortFlag(t, 'R'));
   if (!recursive) return null;
+  // Case-folded: macOS volumes are case-insensitive, so `.GIT` is `.git`. A glob
+  // starting with `.` (`.*`, `.[!.]*`) can match `.git`, so it counts as a hit.
   const hits = rest
     .filter((t) => !t.startsWith('-'))
     .some((t) => {
-      const normal = path.posix.normalize(t).replace(/\/+$/, '');
+      const normal = path.posix.normalize(t).replace(/\/+$/, '').toLowerCase();
+      if (t.split('/').some((part) => part.startsWith('.') && /[*?[]/.test(part))) return true;
       return normal === '.' || normal === '.git' || normal.startsWith('.git/');
     });
   return hits ? 'rm -r on the worktree root or .git' : null;
@@ -338,27 +360,42 @@ function embeddedCommands(argv: string[]): string[] {
     const name = path.posix.basename(word);
     if (name === 'eval') found.push(argv.slice(index + 1).join(' '));
     if (SHELL_NAMES.has(name)) {
-      const flag = argv.findIndex((t, j) => j > index && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(t));
-      if (flag !== -1 && argv[flag + 1] !== undefined) found.push(argv[flag + 1]!);
+      // Options may sit between `-c` and the command string (`bash -c -o
+      // pipefail "cmd"`), so every later argument is analyzed as a command.
+      const rest = argv.slice(index + 1);
+      if (rest.some((t) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(t))) found.push(rest.join(' '), ...rest);
     }
   });
   return found;
 }
 
+/** Most distinct embedded command strings analyzed for one request; more is denied. */
+const EMBEDDED_LIMIT = 256;
+
 /**
  * Every command the input runs, including those handed to `eval` or a shell,
- * recursively. Each inner string is shorter than the one that carries it, so
- * the recursion ends.
+ * recursively. Distinct strings are analyzed once; the walk stops past
+ * EMBEDDED_LIMIT so nested `eval`s cannot blow up.
  */
-function withEmbedded(commands: string[]): string[] {
-  const all: string[] = [];
-  for (const command of commands) {
-    all.push(command);
-    for (const argv of shellSegments(command) ?? []) {
-      all.push(...withEmbedded(embeddedCommands(argv)));
-    }
+function withEmbedded(input: string[]): string[] {
+  const seen = new Set<string>();
+  const queue = [...input];
+  while (queue.length > 0 && seen.size <= EMBEDDED_LIMIT) {
+    const command = queue.shift()!;
+    if (seen.has(command)) continue;
+    seen.add(command);
+    for (const argv of shellSegments(command) ?? []) queue.push(...embeddedCommands(argv));
   }
-  return all;
+  return [...seen];
+}
+
+/** git takes any unambiguous prefix of a long option (`--mir` is `--mirror`); `=value` is ignored. */
+function hasLong(args: string[], option: string): boolean {
+  return args.some((t) => {
+    if (!t.startsWith('--') || t.length < 3) return false;
+    const name = t.split('=')[0]!;
+    return option.startsWith(name) || name.startsWith(option);
+  });
 }
 
 /** Words that name a path: anything with a separator, plus bare `.` and `..`. */
@@ -527,6 +564,9 @@ export async function decidePermission(
   const mode: PermissionMode = config.mode;
 
   const commands = withEmbedded(collectCommands(request));
+  if (commands.length > EMBEDDED_LIMIT) {
+    return describe('deny', 'too many nested shell or eval commands to analyze');
+  }
 
   if (mode !== 'ask') {
     // workspace and strict: a token the policy cannot resolve (~, $, or a
@@ -566,7 +606,8 @@ export async function decidePermission(
   }
 
   const { kind, execute } = categoryOf(request);
-  const paths = collectPaths(request);
+  // Embedded command strings carry their own paths: check them too.
+  const paths = [...collectPaths(request), ...commands.flatMap(pathWordsIn)];
   const outside: string[] = [];
   for (const candidate of paths) {
     const resolved = await resolveTarget(candidate, root);
