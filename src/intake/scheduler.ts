@@ -1399,8 +1399,11 @@ export class Scheduler {
       }
     } else if (task.source === 'board') {
       // Never mark a dropped board claim canceled: dedupe would skip the
-      // issue forever. Delete the pending row; `intake.release` restores the state hash.
-      if (pending) this.ledger.deleteRun(task.runId);
+      // issue forever. Delete the pending row and undo the claim's hash.
+      if (pending) {
+        this.ledger.deleteRun(task.runId);
+        await intake.unclaim?.(task).catch(() => {});
+      }
     } else {
       // Queue: the server redelivers after its timeout, so the pending row must not count as an attempt.
       if (pending) this.ledger.deleteRun(task.runId);

@@ -251,23 +251,23 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
       };
       ledger.appendEvent(run.id, 'error', { text: appError.message, at: Date.now() });
     } finally {
-      clearInterval(renewTimer);
-      ledger.releaseLease(worktreeResource, run.id);
       process.removeListener('SIGINT', onInterrupt);
       // Text the stream redactor held back for a possible secret is released here.
       if (printEvents) context.stderr.write(streamText.flush());
     }
+    // Push while the worktree lease and the renewal timer are still held. An
+    // aborted run is never pushed; otherwise the push policy decides.
+    if (!controller.signal.aborted && !(instance.workspace.push === 'on-success' && outcome.status !== 'success')) {
+      const pushed = await manager.push(workspace);
+      if (pushed.error) logger.warn('push failed', { runId: run.id, branch: workspace.branch, error: pushed.error });
+      else if (pushed.pushed) logger.info('branch pushed', { runId: run.id, branch: workspace.branch });
+    }
+    clearInterval(renewTimer);
+    ledger.releaseLease(worktreeResource, run.id);
   }
   ledger.releaseLease(`issue:${issueRef}`, run.id);
 
   if (printEvents) context.stderr.write('\n');
-
-  // Push per policy, as the scheduler does; a failed push never fails the run.
-  if (!(instance.workspace.push === 'on-success' && outcome.status !== 'success')) {
-    const pushed = await manager.push(workspace);
-    if (pushed.error) logger.warn('push failed', { runId: run.id, branch: workspace.branch, error: pushed.error });
-    else if (pushed.pushed) logger.info('branch pushed', { runId: run.id, branch: workspace.branch });
-  }
 
   ledger.updateRun(run.id, {
     status: outcome.status,

@@ -14,6 +14,8 @@ export interface Intake {
   heartbeat(task: RunTask): Promise<HeartbeatResult>;
   report(task: RunTask, outcome: RunOutcome): Promise<void>;
   release?(task: RunTask): Promise<void>;
+  /** A claim dropped before its run started: undo what the claim recorded. */
+  unclaim?(task: RunTask): Promise<void>;
 }
 
 export interface IntakeFactoryContext {

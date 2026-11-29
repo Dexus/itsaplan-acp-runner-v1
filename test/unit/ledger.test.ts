@@ -142,6 +142,17 @@ describe('ledger issues', () => {
     expect(ledger.getIssue('test/APP:ident:APP-7')).toBeNull();
   });
 
+  it('refuses a rekey onto an issue ref a live lease already holds, keeping the identifier row', async () => {
+    const ledger = open(await ledgerPath());
+    ledger.upsertIssue({ projectRef: 'test/APP', issueId: null, identifier: 'APP-7' });
+    ledger.acquireLease('issue:test/APP:ident:APP-7', 'run_a');
+    ledger.acquireLease('issue:test/APP:7', 'run_b');
+
+    expect(() => ledger.upsertIssue({ projectRef: 'test/APP', issueId: 7, identifier: 'APP-7' })).toThrow();
+    expect(ledger.getIssue('test/APP:ident:APP-7')).not.toBeNull();
+    expect(ledger.leases.get('issue:test/APP:ident:APP-7')).not.toBeNull();
+  });
+
   it('moves a live issue lease with the issue when its identifier row gains an API id', async () => {
     const ledger = open(await ledgerPath());
     ledger.upsertIssue({ projectRef: 'test/APP', issueId: null, identifier: 'APP-7' });

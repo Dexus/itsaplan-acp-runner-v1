@@ -653,18 +653,21 @@ export class BoardIntake implements Intake {
   async release(task: RunTask): Promise<void> {
     const issueRef = this.issueRefFor(task);
     if (issueRef === null) return;
-    const row = this.ledger.getIssue(issueRef);
-    if (row !== null && task.priorStateHash !== undefined) {
-      // Dropped before it started: restore the pre-claim hash so the next scan sees the change.
-      this.ledger.upsertIssue({
-        id: issueRef,
-        projectRef: row.projectRef,
-        issueId: row.issueId,
-        identifier: row.identifier,
-        stateHash: task.priorStateHash,
-      });
-    }
     this.ledger.releaseLease(`issue:${issueRef}`, task.runId);
+  }
+
+  /** Restore the pre-claim state hash so the next scan sees the change. */
+  async unclaim(task: RunTask): Promise<void> {
+    const issueRef = this.issueRefFor(task);
+    const row = issueRef === null ? null : this.ledger.getIssue(issueRef);
+    if (issueRef === null || row === null || task.priorStateHash === undefined) return;
+    this.ledger.upsertIssue({
+      id: issueRef,
+      projectRef: row.projectRef,
+      issueId: row.issueId,
+      identifier: row.identifier,
+      stateHash: task.priorStateHash,
+    });
   }
 
   private issueRefFor(task: RunTask): string | null {
@@ -690,22 +693,30 @@ export class BoardIntake implements Intake {
     const agent = this.agentFor(issue);
     const attempt = this.ledger.countRunsFor(issueRef) + 1;
     const priorStateHash = this.ledger.getIssue(issueRef)?.stateHash ?? null;
-    this.ledger.createRun({
-      id: runId,
-      issueRef,
-      source: 'board',
-      trigger: 'board',
-      agent,
-      attempt,
-      status: 'pending',
-    });
-    this.ledger.upsertIssue({
-      projectRef: this.projectRefValue,
-      issueId: issue.id,
-      identifier: issue.identifier,
-      title: issue.title ?? null,
-      stateHash: stateHash(issue),
-    });
+    try {
+      this.ledger.createRun({
+        id: runId,
+        issueRef,
+        source: 'board',
+        trigger: 'board',
+        agent,
+        attempt,
+        status: 'pending',
+      });
+      this.ledger.upsertIssue({
+        projectRef: this.projectRefValue,
+        issueId: issue.id,
+        identifier: issue.identifier,
+        title: issue.title ?? null,
+        stateHash: stateHash(issue),
+      });
+    } catch (error) {
+      // The claim is not recorded: drop the lease and any pending row, and skip this issue.
+      this.ledger.releaseLease(`issue:${issueRef}`, runId);
+      this.ledger.deleteRun(runId);
+      this.logger?.warn('board claim could not be recorded; skipping issue', { issueRef, error });
+      return null;
+    }
 
     return {
       runId,

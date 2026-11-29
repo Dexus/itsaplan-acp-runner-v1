@@ -147,6 +147,8 @@ export class IssuesRepository {
           );
         this.db.prepare('UPDATE runs SET issue_ref = ? WHERE issue_ref = ?').run(desiredId, target.id);
         // Issue leases are keyed by issue ref: a live holder keeps its lease under the new ref.
+        // A live lease already on the new ref makes this throw, and the rollback keeps the old row.
+        this.db.prepare('DELETE FROM leases WHERE resource = ? AND expires_at <= ?').run(`issue:${desiredId}`, now);
         this.db.prepare('UPDATE leases SET resource = ? WHERE resource = ?').run(`issue:${desiredId}`, `issue:${target.id}`);
         this.db.exec('COMMIT');
       } catch (error) {

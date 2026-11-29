@@ -81,6 +81,28 @@ describe('e2e board intake', () => {
     expect(server.commentBodies(1)).toHaveLength(1);
   });
 
+  it('does not rerun a changed issue after its own successful board run', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { board: true },
+      columns: ['To Do'],
+      labels: ['agent'],
+      anyAssignee: true,
+    });
+    server.setBoardIssues([eligibleIssue()]);
+    await harness.runOnce();
+
+    // The issue changes and the board runs it; that run succeeds.
+    server.setBoardIssues([{ ...eligibleIssue(), updatedAt: '2026-02-01T00:00:00Z' }]);
+    await harness.runOnce();
+    expect(harness.ledger.listRuns({ issueRef: 'work/APP:1', limit: 10 })).toHaveLength(2);
+
+    // Nothing changed since that run: the next scan skips the issue.
+    await harness.runOnce();
+    expect(harness.ledger.listRuns({ issueRef: 'work/APP:1', limit: 10 })).toHaveLength(2);
+  });
+
   it('claims two eligible issues back-to-back, sleeping the interval only after an empty scan', async () => {
     harness = await buildHarness({
       remote,
