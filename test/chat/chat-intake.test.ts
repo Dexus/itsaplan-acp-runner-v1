@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Backend, BackendRunInput, RunEvent, RunOutcome, RunTask } from '../../src/backends/types.js';
 import { Ledger } from '../../src/ledger/db.js';
 import { ChatIntake, type ChatIntakeOptions } from '../../src/tracker/chat.js';
@@ -610,21 +610,32 @@ describe('ChatIntake', () => {
     server.on('/agent-chats/claim', (_request, response) =>
       respondJson(response, 200, chatMessage(161, 'thread-16', 'flaky stream', null)),
     );
-    server.on('/agent-chats/161/events', (_request, response) => respondJson(response, 500, { error: 'boom' }));
-    server.on('/agent-chats/161/result', (_request, response) => respondJson(response, 200, { ok: true }));
+    const postEvents = vi.fn<typeof fetch>(async () => Response.json({ error: 'boom' }, { status: 500 }));
 
-    const intake = makeIntake(server, ledger, { flushIntervalMs: 20 });
+    const intake = makeIntake(server, ledger, {
+      flushIntervalMs: 20,
+      fetch: (input, init) => String(input).endsWith('/agent-chats/161/events')
+        ? postEvents(input, init)
+        : fetch(input, init),
+    });
     const task = (await intake.next(new AbortController().signal))!;
 
-    await intake.progress(task, { type: 'message', text: 'Part one.', at: 1 });
-    // The parked batch retries on the flush timer.
-    await waitFor(() => server.count('/agent-chats/161/events') >= 2);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await intake.progress(task, { type: 'message', text: 'Part one.', at: 1 });
+      // Settle each failed POST before advancing to the next flush timer.
+      await vi.advanceTimersByTimeAsync(40);
+      expect(postEvents.mock.calls.length).toBeGreaterThanOrEqual(2);
 
-    // Release closes the stream; no further POSTs may leave.
-    await intake.release(task);
-    const settled = server.count('/agent-chats/161/events');
-    await delay(150);
-    expect(server.count('/agent-chats/161/events')).toBe(settled);
+      // Release closes the stream; no further POSTs may leave.
+      await intake.release(task);
+      const settled = postEvents.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(150);
+      expect(postEvents).toHaveBeenCalledTimes(settled);
+    } finally {
+      await intake.release(task);
+      vi.useRealTimers();
+    }
   });
 
   it('disables the stream on a permanent 4xx events response', async () => {

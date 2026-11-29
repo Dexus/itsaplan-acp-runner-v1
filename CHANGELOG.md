@@ -17,6 +17,8 @@
 - Chat session bindings are scoped by instance and thread. Ledger migration 2
   retains old unscoped bindings without resuming them; the next message starts a
   fresh session unless the server supplies a binding.
+- Make the chat release retry test deterministic with fake timers and settled
+  event responses instead of wall-clock polling and sleeps.
 
 ### Security wave from the second audits
 
