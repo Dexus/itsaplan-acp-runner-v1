@@ -33,11 +33,23 @@ jobs:
             os: windows
             arch: x64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: latest
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      # bun build resolves @agentclientprotocol/sdk from node_modules; without
+      # an install the compile fails with "Could not resolve".
+      - name: Enable corepack / pnpm
+        run: corepack enable && pnpm --version
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Compile single-file binary
         run: |
@@ -64,7 +76,7 @@ jobs:
           test $code -eq 1 || test $code -eq 0
 
       - name: Upload binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: itsaplan-acp-${{ matrix.target }}
           path: dist/bin/${{ matrix.target }}/*
@@ -78,15 +90,23 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: latest
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
+
+      # The smoke script compiles with bun, which resolves
+      # @agentclientprotocol/sdk from node_modules.
+      - name: Enable corepack / pnpm
+        run: corepack enable && pnpm --version
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       # Compiles the host binary and smokes --help, doctor --json with a temp
       # config, branch in a temp repo, and the no-config envelope.
@@ -94,7 +114,7 @@ jobs:
         run: node scripts/smoke-bun.mjs
 
       - name: Upload host binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: itsaplan-acp-host-${{ matrix.os }}
           path: dist/itsaplan-acp*
@@ -108,10 +128,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download all binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist/release
           pattern: itsaplan-acp-*
@@ -146,7 +166,7 @@ jobs:
           cat SHA256SUMS
 
       - name: Attach to the GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: release/*
           generate_release_notes: true
