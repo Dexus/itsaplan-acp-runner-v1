@@ -20,7 +20,7 @@ The [single-file Bun binaries](#single-file-binary-bun) need nothing else.
 
 ```sh
 # from source
-git clone https://github.com/itsaplan/itsapan-acp-runner.git
+git clone https://github.com/Dexus/itsaplan-acp-runner-v1.git
 cd itsapan-acp-runner
 pnpm install
 pnpm build          # tsc -> dist/
@@ -71,7 +71,7 @@ writes the `$schema` reference, so editors validate the file.
 
 ```json
 {
-  "$schema": "https://raw.githubusercontent.com/itsaplan/itsapan-acp-runner/main/schema/itsaplan-acp.schema.json",
+  "$schema": "https://raw.githubusercontent.com/Dexus/itsaplan-acp-runner-v1/main/schema/itsaplan-acp.schema.json",
   "stateDir": "~/.itsaplan-acp",
   "logLevel": "info",
   "instances": [

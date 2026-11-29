@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://raw.githubusercontent.com/itsaplan/itsapan-acp-runner/main/schema/itsaplan-acp.schema.json",
+  "$id": "https://raw.githubusercontent.com/Dexus/itsaplan-acp-runner-v1/main/schema/itsaplan-acp.schema.json",
   "title": "itsaplan-acp runner config",
   "description": "Configuration for itsaplan-acp, the CLI that runs coding agents over ACP against It's a Plan issues. Every string value supports ${VAR} interpolation from the environment; a missing variable is a load error.",
   "type": "object",
