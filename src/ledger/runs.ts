@@ -179,10 +179,6 @@ export class RunsRepository {
     return row !== undefined && Number(row.cancel_requested) !== 0;
   }
 
-  finish(id: string, status: Exclude<RunDbStatus, 'pending' | 'running'>, patch: UpdateRunPatch = {}): RunRecord | null {
-    return this.update(id, { ...patch, status, endedAt: patch.endedAt ?? Date.now() });
-  }
-
   count(status?: RunDbStatus): number {
     const row = status
       ? (this.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE status = ?').get(status) as { n: number } | undefined)

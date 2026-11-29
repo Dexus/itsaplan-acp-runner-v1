@@ -205,7 +205,7 @@ describe('ChatIntake', () => {
       prompt: 'Summarize the repo',
       systemPrompt: 'Be terse.',
       trigger: 'chat',
-      chat: { messageId: 501, threadId: 'thread-1', sessionId: null },
+      chat: { threadId: 'thread-1', sessionId: null },
     });
     const claim = server.requests[0]!;
     expect(claim.method).toBe('POST');
@@ -261,7 +261,7 @@ describe('ChatIntake', () => {
       onServerClose: () => controller.abort(new Error('chat answer closed')),
     });
     const task = await intake.next(new AbortController().signal);
-    expect(task?.chat).toEqual({ messageId: 502, threadId: 'thread-1', sessionId: 'acp-s1' });
+    expect(task?.chat).toEqual({ threadId: 'thread-1', sessionId: 'acp-s1' });
 
     const backend = new FakeBackend(okBehavior('acp-s2'));
     const outcome = await drive(intake, backend, task!, controller);
@@ -305,11 +305,8 @@ describe('ChatIntake', () => {
   });
 
   it('never shares a stored session across agents', async () => {
-    let claims = 0;
     server.on('/agent-chats/claim', (_request, response) => {
-      claims += 1;
-      const sessionId = claims === 1 ? null : 'acp-x';
-      respondJson(response, 200, chatMessage(151, 'thread-15', 'hello', sessionId));
+      respondJson(response, 200, chatMessage(151, 'thread-15', 'hello', null));
     });
     ledger.chatThreads.set('thread-15', 'acp-x', 'claude');
 
@@ -319,7 +316,18 @@ describe('ChatIntake', () => {
 
     const codexIntake = makeIntake(server, ledger, { agent: 'codex' });
     const second = await codexIntake.next(new AbortController().signal);
-    expect(second?.chat?.sessionId).toBeNull(); // refused even though offered
+    expect(second?.chat?.sessionId).toBeNull(); // store fallback refused for another agent
+  });
+
+  it('lets the server binding win over the stored session', async () => {
+    server.on('/agent-chats/claim', (_request, response) =>
+      respondJson(response, 200, chatMessage(161, 'thread-16', 'hello', 'acp-server')),
+    );
+    ledger.chatThreads.set('thread-16', 'acp-stored', 'claude');
+
+    const intake = makeIntake(server, ledger);
+    const task = await intake.next(new AbortController().signal);
+    expect(task?.chat?.sessionId).toBe('acp-server'); // the claim's binding wins
   });
 
   it('stops on a heartbeat cancel: backend aborted, no events, no result', async () => {

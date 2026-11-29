@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { PermissionsConfig, PermissionMode } from '../config/schema.js';
 import { silentLogger, type Logger } from '../util/log.js';
+import { pathContains } from '../util/paths.js';
 
 /** The subset of an ACP permission request the policy inspects. */
 export interface PermissionRequest {
@@ -281,12 +282,6 @@ async function resolveTarget(candidate: string, root: string): Promise<string> {
   }
 }
 
-function isInside(root: string, target: string): boolean {
-  if (target === root) return true;
-  const relative = path.relative(root, target);
-  return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative);
-}
-
 function entryMatches(entry: string, request: PermissionRequest): boolean {
   const names = [request.toolName ?? '', request.title ?? ''].filter((value) => value.length > 0);
   if (entry.endsWith('*')) {
@@ -380,7 +375,7 @@ export async function decidePermission(
   const outside: string[] = [];
   for (const candidate of paths) {
     const resolved = await resolveTarget(candidate, root);
-    if (!isInside(root, resolved)) outside.push(candidate);
+    if (!pathContains(root, resolved)) outside.push(candidate);
   }
   if (outside.length > 0) {
     return describe('deny', `target outside the worktree root: ${outside.join(', ')}`);
@@ -449,9 +444,22 @@ export function createPermissionHandler(
     if (options.signal?.aborted) {
       decision = { outcome: 'cancelled', reason: 'run aborted' };
     } else if (config.mode === 'ask') {
-      decision = await promptUser(request);
+      // The workspace analysis runs first: what it denies (destructive
+      // commands, targets outside the worktree) stays denied, and only a
+      // request the analysis would allow reaches the user prompt.
+      const analysis = await decidePermission(config, workspaceRoot, request, {
+        aborted: () => options.signal?.aborted === true,
+        resolvedRoot: await resolvedRoot(),
+      });
       if (options.signal?.aborted) {
         decision = { outcome: 'cancelled', reason: 'run aborted' };
+      } else if (analysis.outcome === 'deny') {
+        decision = analysis;
+      } else {
+        decision = await promptUser(request);
+        if (options.signal?.aborted) {
+          decision = { outcome: 'cancelled', reason: 'run aborted' };
+        }
       }
     } else {
       decision = await decidePermission(config, workspaceRoot, request, {

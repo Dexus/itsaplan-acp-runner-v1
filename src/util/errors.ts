@@ -52,12 +52,6 @@ export class NotFoundError extends AppError {
   }
 }
 
-export class NotImplementedError extends AppError {
-  constructor(name: string) {
-    super(`not implemented: ${name}`, { code: 'not_implemented', exitCode: 1, details: { feature: name } });
-  }
-}
-
 export class AbortedError extends AppError {
   constructor(message = 'operation aborted') {
     super(message, { code: 'aborted', exitCode: 130 });

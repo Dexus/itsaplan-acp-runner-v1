@@ -26,10 +26,11 @@ import { worklogEntry } from '../report/worklog.js';
 import { WorkspaceManager, branchNameFor, isProcessAlive, resultFilePath } from '../workspace/index.js';
 import { buildHandoff, type HandoffComment, type HandoffRun } from '../workspace/handoff.js';
 import { OrcaWorkspaceProvider } from '../workspace/orca.js';
-import { headSha, remoteExists, pushBranch, statusPorcelain } from '../workspace/git.js';
+import { headSha, statusPorcelain } from '../workspace/git.js';
 import type { EnsureResult } from '../workspace/worktree.js';
 import { AppError, isAbortError } from '../util/errors.js';
 import { silentLogger, type Logger } from '../util/log.js';
+import { sleep } from '../util/sleep.js';
 
 /** Server heartbeat cadence (plan: every 60s). */
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
@@ -87,7 +88,6 @@ export interface SchedulerSummary {
   instances: Array<{
     name: string;
     sources: string[];
-    concurrency: number;
     counts: SchedulerRunCounts;
     agents: Array<{
       name: string;
@@ -184,28 +184,6 @@ class Semaphore {
     const waiter = this.waiters.shift();
     if (waiter) waiter();
   }
-
-  get inFlight(): number {
-    return this.active;
-  }
-}
-
-function abortAwareSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve) => {
-    if (signal?.aborted) {
-      resolve();
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
 }
 
 /** Enabled intake sources of an instance across all its agents. */
@@ -275,7 +253,7 @@ export class Scheduler {
     this.env = options.env ?? process.env;
     this.stateDir = options.stateDir;
     this.now = options.now ?? Date.now;
-    this.sleep = options.sleep ?? abortAwareSleep;
+    this.sleep = options.sleep ?? sleep;
     this.fetchImpl = options.fetch;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.cancelPollMs = options.cancelPollMs ?? DEFAULT_CANCEL_POLL_MS;
@@ -349,7 +327,7 @@ export class Scheduler {
       // Give in-flight runs a bounded moment to settle after stop().
       const deadline = Date.now() + 15_000;
       while (this.active.size > 0 && Date.now() < deadline) {
-        await abortAwareSleep(100);
+        await sleep(100);
       }
     }
 
@@ -357,7 +335,6 @@ export class Scheduler {
       instances: runners.map((runner) => ({
         name: runner.instance.name,
         sources: instanceSources(runner),
-        concurrency: runner.agents.reduce((total, agent) => total + agent.gate.inFlight, 0),
         counts: sumCounts(runner.agents),
         agents: runner.agents.map((agent) => ({ name: agent.agentName, counts: { ...agent.counts } })),
       })),
@@ -775,7 +752,10 @@ export class Scheduler {
           await this.sleep(CLAIM_IDLE_MS, signal);
         }
       }
-      if (intervalMs > 0 && !signal.aborted) {
+      if (intervalMs > 0 && task === null && !signal.aborted) {
+        // Only an empty scan waits out the interval: after a processed task
+        // the loop rescans immediately so a queue of eligible issues is
+        // claimed back-to-back.
         await this.sleep(intervalMs, signal);
       }
     }
@@ -973,7 +953,7 @@ export class Scheduler {
       });
       log.info('run started', { branch: workspace.branch, base: workspace.base, path: workspace.path });
 
-      const backend = await this.selectBackend(runner, issueRef);
+      const backend = await this.selectBackend(instanceRunner, runner, issueRef);
       // The Orca backend embeds `task.prompt` in the worker spec, so the
       // handoff pack must be folded into the prompt here (the ACP backend
       // builds its own from the handoff provider).
@@ -1204,7 +1184,7 @@ export class Scheduler {
     }
   }
 
-  private async selectBackend(runner: AgentRunner, issueRef: string): Promise<Backend> {
+  private async selectBackend(instanceRunner: InstanceRunner, runner: AgentRunner, issueRef: string): Promise<Backend> {
     const instance = runner.instance;
     const agent = runner.agent;
     if (instance.execution.provider === 'orca') {
@@ -1225,7 +1205,11 @@ export class Scheduler {
       permissions: instance.permissions,
       timeoutMs: instance.execution.timeoutMs,
       logger: runner.logger,
-      handoff: ledgerHandoff(this.ledger, issueRef),
+      // Prior ledger runs AND the issue's server-side comments feed the
+      // handoff pack, so a fresh machine still sees prior summaries.
+      handoff: ledgerHandoff(this.ledger, issueRef, (task) =>
+        this.fetchHandoffComments(instanceRunner, task),
+      ),
     });
   }
 
@@ -1262,19 +1246,10 @@ export class Scheduler {
     workspace: EnsureResult,
     status: RunOutcome['status'],
   ): Promise<{ pushed: boolean; error?: string }> {
-    const policy = runner.instance.workspace.push;
-    if (policy === 'never') return { pushed: false };
-    if (policy === 'on-success' && status !== 'success') return { pushed: false };
-    if (runner.orcaWorkspace) {
-      // Orca-managed worktrees still push the branch when a remote exists.
-      try {
-        if (!(await remoteExists('origin', workspace.path))) return { pushed: false, error: 'no origin remote configured' };
-        await pushBranch(workspace.branch, workspace.path, 'origin');
-        return { pushed: true };
-      } catch (error) {
-        return { pushed: false, error: error instanceof Error ? error.message : String(error) };
-      }
-    }
+    // Everything goes through WorkspaceManager.push: it applies the same
+    // no-force push for git and Orca-managed worktrees alike. A failed push
+    // is returned as `error`, never thrown.
+    if (runner.instance.workspace.push === 'on-success' && status !== 'success') return { pushed: false };
     const result = await runner.workspaceManager.push(workspace);
     return { pushed: result.pushed, ...(result.error ? { error: result.error } : {}) };
   }

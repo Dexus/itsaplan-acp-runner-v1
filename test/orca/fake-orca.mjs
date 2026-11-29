@@ -179,25 +179,30 @@ try {
       emitError('dispatch_not_found', `no dispatch ${dispatchId}`);
     } else {
       dispatch.shows += 1;
-      let viewState = 'ready';
-      if (dispatch.stopped) {
-        viewState = 'stopped';
-      } else if (outcome !== 'hang' && dispatch.shows >= pollsToSettle) {
-        viewState = outcome === 'failed' ? 'failed' : 'succeeded';
-        dispatch.state = viewState;
+      if (process.env.FAKE_ORCA_POLL_ERROR_ONCE === '1' && dispatch.shows === 1) {
+        emitError('internal_error', 'transient poll failure');
+      } else {
+        dispatch.goodShows = (dispatch.goodShows ?? 0) + 1;
+        let viewState = 'ready';
+        if (dispatch.stopped) {
+          viewState = 'stopped';
+        } else if (outcome !== 'hang' && dispatch.goodShows >= pollsToSettle) {
+          viewState = outcome === 'failed' ? 'failed' : 'succeeded';
+          dispatch.state = viewState;
+        }
+        emit({
+          ok: true,
+          result: {
+            dispatchId,
+            taskId: dispatch.taskId,
+            runId: dispatch.runId,
+            state: viewState,
+            stage: viewState === 'ready' ? 'input_accepted' : 'settled',
+            liveness: viewState === 'ready' ? 'live' : 'exited',
+            terminal: viewState === 'ready' ? 'active' : 'retained',
+          },
+        });
       }
-      emit({
-        ok: true,
-        result: {
-          dispatchId,
-          taskId: dispatch.taskId,
-          runId: dispatch.runId,
-          state: viewState,
-          stage: viewState === 'ready' ? 'input_accepted' : 'settled',
-          liveness: viewState === 'ready' ? 'live' : 'exited',
-          terminal: viewState === 'ready' ? 'active' : 'retained',
-        },
-      });
     }
   } else if (group === 'orchestration' && sub === 'worker-read') {
     const dispatchId = flagValue('--dispatch');

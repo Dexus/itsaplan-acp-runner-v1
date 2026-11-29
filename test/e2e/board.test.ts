@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { FakeItsaplanServer, type BoardIssueSpec } from './server.js';
-import { buildHarness, makeRemoteRepo, type Harness, type RemoteRepo } from './harness.js';
+import { buildHarness, makeRemoteRepo, waitFor, type Harness, type RemoteRepo } from './harness.js';
 
 const UPDATED_AT = '2026-01-01T00:00:00Z';
 
@@ -55,6 +55,8 @@ describe('e2e board intake', () => {
 
     const summary = await harness.runOnce();
     expect(summary.instances[0]!.counts).toMatchObject({ claimed: 1, started: 1, succeeded: 1 });
+    // No point-in-time concurrency snapshot: the summary is script-stable.
+    expect(summary.instances[0]).not.toHaveProperty('concurrency');
 
     const runs = harness.ledger.listRuns({ issueRef: 'work/APP:1', limit: 10 });
     expect(runs).toHaveLength(1);
@@ -77,6 +79,46 @@ describe('e2e board intake', () => {
     const runsAfter = harness.ledger.listRuns({ issueRef: 'work/APP:1', limit: 10 });
     expect(runsAfter).toHaveLength(1);
     expect(server.commentBodies(1)).toHaveLength(1);
+  });
+
+  it('claims two eligible issues back-to-back, sleeping the interval only after an empty scan', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { board: true },
+      columns: ['To Do'],
+      labels: [],
+      boardIntervalMs: 60_000,
+      anyAssignee: true,
+    });
+    server.setBoardIssues([
+      { id: 21, identifier: 'APP-21', title: 'First', columnId: 'col-1', updatedAt: '2026-01-01T00:00:00Z' },
+      { id: 22, identifier: 'APP-22', title: 'Second', columnId: 'col-1', updatedAt: '2026-01-01T00:00:01Z' },
+    ]);
+
+    const sleeps: number[] = [];
+    const scheduler = harness.buildScheduler({
+      once: false,
+      heartbeatIntervalMs: 500,
+      sleep: (ms) => {
+        sleeps.push(ms);
+        return Promise.resolve();
+      },
+    });
+    const done = scheduler.run();
+    await waitFor(() => harness.ledger.listRuns({ source: 'board', limit: 10 }).length === 2, 30_000, 50);
+    const sleepsBeforeBothClaims = [...sleeps];
+    // After the second claim the board drains; the next empty scan waits.
+    await waitFor(() => sleeps.includes(60_000), 30_000, 50);
+
+    scheduler.stop();
+    await done;
+
+    expect(harness.ledger.listRuns({ source: 'board', limit: 10 })).toHaveLength(2);
+    // Both claims happened with no board-interval sleep in between.
+    expect(sleepsBeforeBothClaims).not.toContain(60_000);
+    // The empty scan after the queue drains still waits out the interval.
+    expect(sleeps).toContain(60_000);
   });
 
   it('reports a failed board run without moving the issue', async () => {

@@ -133,6 +133,28 @@ function contentItemText(item: unknown): string {
   return typeof text === 'string' ? text : '';
 }
 
+/**
+ * Best-effort text of an ACP `tool_call`'s `rawInput`: a nested `content`
+ * array is rendered through the content helper, anything else is
+ * JSON-serialized so the trace shows what the tool did.
+ */
+function rawInputText(raw: unknown): string {
+  if (typeof raw === 'string') return raw;
+  const record = asRecord(raw);
+  if (record === null) return '';
+  const content = record['content'];
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const text = content.map(contentItemText).filter((item) => item !== '').join('\n');
+    if (text !== '') return text;
+  }
+  try {
+    return JSON.stringify(raw);
+  } catch {
+    return '';
+  }
+}
+
 /** Best-effort tool arguments text from the lenient `data` payload. */
 function toolArgsText(event: ToolEvent): string {
   if (typeof event.data === 'string') return event.data;
@@ -148,6 +170,10 @@ function toolArgsText(event: ToolEvent): string {
         // fall through to the next candidate
       }
     }
+  }
+  // ACP tool calls carry their input as `rawInput`.
+  if (record['rawInput'] !== undefined && record['rawInput'] !== null) {
+    return rawInputText(record['rawInput']);
   }
   return '';
 }

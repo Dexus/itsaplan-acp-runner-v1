@@ -371,6 +371,28 @@ describe('ask permission mode', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
+  it('denies a destructive command without prompting', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const terminal = fakeTerminal(['y']);
+    const handler = createPermissionHandler(ask, root, { streams: terminal, interactive: true });
+    const answer = await handler(request({ title: 'Bash command: git push --force', kind: 'execute' }));
+    expect(terminal.written()).not.toContain('allow?');
+    expect(answer.outcome.outcome).toBe('selected');
+    if (answer.outcome.outcome === 'selected') expect(answer.outcome.optionId).toBe('deny');
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('prompts for a harmless read inside the worktree', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const terminal = fakeTerminal(['y']);
+    const handler = createPermissionHandler(ask, root, { streams: terminal, interactive: true });
+    const answer = await handler(request({ title: 'Read file: x', kind: 'read' }));
+    expect(terminal.written()).toContain('allow?');
+    expect(answer.outcome.outcome).toBe('selected');
+    if (answer.outcome.outcome === 'selected') expect(answer.outcome.optionId).toBe('allow');
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
   it('answers cancelled when the run is aborted', async () => {
     const root = await makeTempDir('itsaplan-perm-');
     const controller = new AbortController();

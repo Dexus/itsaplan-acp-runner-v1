@@ -23,27 +23,3 @@ export async function writeFileAtomic(filePath: string, data: string, mode?: num
 export async function writeJsonAtomic(filePath: string, value: unknown, mode?: number): Promise<void> {
   await writeFileAtomic(filePath, `${JSON.stringify(value, null, 2)}\n`, mode);
 }
-
-export async function readJsonFile<T = unknown>(filePath: string): Promise<T> {
-  const text = await fs.readFile(filePath, 'utf8');
-  return JSON.parse(text) as T;
-}
-
-export async function pathExists(filePath: string): Promise<boolean> {
-  try {
-    await fs.access(filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Return true when the path exists and is a directory. */
-export async function isDirectory(filePath: string): Promise<boolean> {
-  try {
-    const stat = await fs.stat(filePath);
-    return stat.isDirectory();
-  } catch {
-    return false;
-  }
-}

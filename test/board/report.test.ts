@@ -3,10 +3,7 @@ import type { RunOutcome } from '../../src/backends/types.js';
 import type { BoardReportingConfig } from '../../src/config/schema.js';
 import {
   BOARD_RUN_MARKER_PREFIX,
-  BOARD_RUN_START_MARKER_PREFIX,
   formatBoardRunComment,
-  formatBoardStartComment,
-  reportBoardStart,
   reportToBoard,
   type BoardReportContext,
 } from '../../src/report/board.js';
@@ -83,27 +80,6 @@ function outcome(status: RunOutcome['status'] = 'success'): RunOutcome {
 }
 
 describe('comment formatting', () => {
-  it('renders the start comment with branch and agent', () => {
-    const body = formatBoardStartComment({
-      runId: 'run_test1',
-      agent: 'claude',
-      branch: 'itsaplan/APP-1',
-      base: 'main',
-      workspacePath: '/tmp/wt',
-      pushed: false,
-      commits: [],
-      machine: 'coordinator.local',
-    });
-    expect(body).toContain(
-      '<!-- itsaplan-acp:run-start id=run_test1 agent=claude branch=itsaplan/APP-1 machine=coordinator.local -->',
-    );
-    expect(body).toContain('run started');
-    expect(body).toContain('claude');
-    expect(body).toContain('itsaplan/APP-1');
-    expect(body).toContain('main');
-    expect(body).toContain('coordinator.local');
-  });
-
   it('renders the finish comment with the marker, commits, checks, PRs, and pushed', () => {
     const body = formatBoardRunComment(
       {
@@ -124,39 +100,6 @@ describe('comment formatting', () => {
     expect(body).toContain('pass — tests — pnpm test');
     expect(body).toContain('https://github.com/org/repo/pull/9');
     expect(body).toContain('**Pushed:** yes');
-  });
-});
-
-describe('reportBoardStart', () => {
-  it('posts the run started comment', async () => {
-    const server = await startServer({ columns: COLUMNS, issues: [{ id: 1, identifier: 'APP-1' }] });
-
-    await reportBoardStart(contextFor(server));
-
-    const bodies = server.commentBodies(1);
-    expect(bodies).toHaveLength(1);
-    expect(bodies[0]).toContain(`${BOARD_RUN_START_MARKER_PREFIX} id=run_test1`);
-    expect(bodies[0]).toContain('run started');
-    expect(bodies[0]).toContain('claude');
-    expect(bodies[0]).toContain('itsaplan/APP-1');
-  });
-
-  it('skips the start comment when reporting.board.comment is false', async () => {
-    const server = await startServer({ columns: COLUMNS, issues: [{ id: 1, identifier: 'APP-1' }] });
-
-    await reportBoardStart(contextFor(server, { reporting: { comment: false, moveTo: null } }));
-
-    expect(server.commentBodies(1)).toEqual([]);
-  });
-
-  it('is idempotent for the same run id', async () => {
-    const server = await startServer({ columns: COLUMNS, issues: [{ id: 1, identifier: 'APP-1' }] });
-    const context = contextFor(server);
-
-    await reportBoardStart(context);
-    await reportBoardStart(context);
-
-    expect(server.commentBodies(1)).toHaveLength(1);
   });
 });
 

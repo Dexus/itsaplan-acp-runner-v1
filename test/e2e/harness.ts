@@ -108,7 +108,12 @@ export interface Harness {
   stateDir: string;
   worktreeRoot: string;
   ledger: Ledger;
-  buildScheduler(options?: { once?: boolean; heartbeatIntervalMs?: number; env?: NodeJS.ProcessEnv }): Scheduler;
+  buildScheduler(options?: {
+    once?: boolean;
+    heartbeatIntervalMs?: number;
+    env?: NodeJS.ProcessEnv;
+    sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  }): Scheduler;
   runOnce(options?: { heartbeatIntervalMs?: number; env?: NodeJS.ProcessEnv }): Promise<SchedulerSummary>;
   configPath(dir?: string): Promise<string>;
   cleanup(): Promise<void>;
@@ -182,14 +187,12 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
         },
         execution: {
           provider: options.executionProvider ?? 'acp',
-          orca: { mode: 'worker', runPerProject: true },
+          orca: { mode: 'worker' },
           timeoutMs: options.timeoutMs ?? 120_000,
         },
         permissions: { mode: 'workspace', allow: [], deny: [] },
         reporting: {
-          queue: true,
           board: { comment: true, moveTo: options.moveTo ?? 'In Review' },
-          chat: true,
           worklog: options.worklog ?? true,
         },
       },
@@ -217,6 +220,7 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
         heartbeatIntervalMs: schedulerOptions?.heartbeatIntervalMs ?? 500,
         cancelPollMs: 200,
         leaseRenewMs: 250,
+        ...(schedulerOptions?.sleep ? { sleep: schedulerOptions.sleep } : {}),
       });
     },
     async runOnce(runOptions) {

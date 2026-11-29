@@ -120,18 +120,3 @@ export interface ChatThreadRecord {
   agent: string | null;
   updatedAt: number;
 }
-
-export interface InstanceRecord {
-  name: string;
-  url: string;
-  project: string;
-  repo: string;
-  updatedAt: number;
-}
-
-export interface ProjectRecord {
-  projectRef: string;
-  instanceName: string;
-  projectKey: string;
-  updatedAt: number;
-}

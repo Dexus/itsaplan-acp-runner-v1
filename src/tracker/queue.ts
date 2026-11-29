@@ -6,6 +6,7 @@ import { outcomeToQueueResult, type QueueResultContext, type QueueResultUsage } 
 import { AgUiStream, type AgUiBatch, type AgUiSendOutcome } from '../report/agui.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import { redactSecrets, redactValue, StreamTextRedactor } from '../util/redact.js';
+import { abortAwareSleep } from '../util/sleep.js';
 import { ItsaplanApiError, TrackerClient } from './client.js';
 
 /**
@@ -193,33 +194,6 @@ function usageTotalsFrom(data: unknown): QueueResultUsage | null {
   const output = firstFiniteNumber(record, ['outputTokens', 'output_tokens']);
   if (input === undefined && output === undefined) return null;
   return { inputTokens: Math.round(input ?? 0), outputTokens: Math.round(output ?? 0) };
-}
-
-function abortErrorFrom(signal: AbortSignal): Error {
-  const reason: unknown = signal.reason;
-  if (reason instanceof Error) return reason;
-  const error = new Error('queue request aborted');
-  error.name = 'AbortError';
-  return error;
-}
-
-/** Sleep that wakes up (rejecting with the abort error) when the signal fires. */
-function abortAwareSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(abortErrorFrom(signal));
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    function onAbort(): void {
-      clearTimeout(timer);
-      reject(abortErrorFrom(signal!));
-    }
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
 }
 
 function fetchInputUrl(input: unknown): string | null {

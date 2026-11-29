@@ -40,8 +40,8 @@ export interface AcpBackendOptions {
 export interface AcpHandoffProvider {
   /** Last runs for the issue, newest first (max 5 are rendered). */
   priorRuns?: (task: BackendRunInput['task']) => HandoffRun[];
-  /** Structured issue comments, oldest first. */
-  comments?: (task: BackendRunInput['task']) => HandoffComment[];
+  /** Structured issue comments, oldest first; may fetch asynchronously. */
+  comments?: (task: BackendRunInput['task']) => HandoffComment[] | Promise<HandoffComment[]>;
 }
 
 function toHandoffRun(run: RunRecord): HandoffRun {
@@ -55,10 +55,19 @@ function toHandoffRun(run: RunRecord): HandoffRun {
   };
 }
 
-/** Ledger-backed handoff provider (used by exec and, later, the scheduler). */
-export function ledgerHandoff(ledger: Ledger, issueRef: string): AcpHandoffProvider {
+/**
+ * Ledger-backed handoff provider. `priorRuns` come from the ledger; the
+ * optional `comments` fetcher supplies the issue's server-side comments
+ * (the scheduler passes the tracker client's).
+ */
+export function ledgerHandoff(
+  ledger: Ledger,
+  issueRef: string,
+  comments?: (task: BackendRunInput['task']) => Promise<HandoffComment[]>,
+): AcpHandoffProvider {
   return {
     priorRuns: () => ledger.listRuns({ issueRef, limit: 20 }).map(toHandoffRun),
+    ...(comments ? { comments } : {}),
   };
 }
 
@@ -137,7 +146,7 @@ export class AcpBackend implements Backend {
     const status = await readWorkspaceStatus(input.workspace);
     const task = input.task;
     const priorRuns = this.options.handoff?.priorRuns?.(task) ?? [];
-    const comments = this.options.handoff?.comments?.(task) ?? [];
+    const comments = (await this.options.handoff?.comments?.(task)) ?? [];
     // The handoff pack embeds the task prompt and the result-file protocol.
     const promptText = buildHandoff({ task, workspace: input.workspace, status, priorRuns, comments });
 

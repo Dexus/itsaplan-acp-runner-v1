@@ -76,11 +76,11 @@ async function setupConfig(agentEnv: Record<string, string>): Promise<TestEnv> {
         },
         execution: {
           provider: 'acp',
-          orca: { mode: 'worker', runPerProject: true },
+          orca: { mode: 'worker' },
           timeoutMs: 60_000,
         },
         permissions: { mode: 'workspace', allow: [], deny: [] },
-        reporting: { queue: false, board: { comment: true, moveTo: null }, chat: false },
+        reporting: { board: { comment: true, moveTo: null } },
       },
     ],
   };

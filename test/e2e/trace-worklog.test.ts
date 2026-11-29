@@ -115,8 +115,12 @@ describe('e2e run trace and worklog parity', () => {
     const types = batches.flatMap((batch: Record<string, unknown>) =>
       (batch['events'] as Array<{ type: string }>).map((e) => e.type));
     expect(types).toContain('TOOL_CALL_START');
-    // (No TOOL_CALL_ARGS: the fake agent sends rawInput, which the shared
-    // stream does not map — identical to chat behavior.)
+    // The fake agent sends rawInput; the stream maps it to args.
+    const args = batches
+      .flatMap((batch: Record<string, unknown>) => batch['events'] as Array<Record<string, unknown>>)
+      .filter((event) => event['type'] === 'TOOL_CALL_ARGS');
+    expect(args).toHaveLength(1);
+    expect(args[0]!['delta']).toBe('{"command":"echo hello"}');
     expect(types).toContain('TOOL_CALL_END');
     expect(types).toContain('TOOL_CALL_RESULT');
     expect(types[types.length - 1]).toBe('RUN_FINISHED');

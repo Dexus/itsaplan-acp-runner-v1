@@ -8,7 +8,7 @@ import { BoardConfigError, resolveBoardColumnNames } from '../tracker/board.js';
 import { TrackerClient, meUser } from '../tracker/client.js';
 import { ensureDir } from '../util/atomic.js';
 import { runCommand } from '../util/exec.js';
-import { NotImplementedError, UsageError } from '../util/errors.js';
+import { UsageError } from '../util/errors.js';
 import { isInsideWorkTree } from '../workspace/git.js';
 import { parseFlags } from './args.js';
 import type { CommandContext, CommandDefinition, CommandResult } from './context.js';
@@ -46,10 +46,6 @@ async function checkProbe(name: string, probe: () => Promise<unknown>, checks: D
     await probe();
     checks.push({ name, status: 'pass' });
   } catch (error) {
-    if (error instanceof NotImplementedError || (error as { code?: string }).code === 'not_implemented') {
-      checks.push({ name, status: 'skip', detail: 'not implemented in this phase' });
-      return;
-    }
     checks.push({ name, status: 'fail', detail: (error as Error).message });
   }
 }

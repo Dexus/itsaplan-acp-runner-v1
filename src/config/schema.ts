@@ -93,7 +93,6 @@ export interface WorkspaceConfig {
 
 export interface OrcaExecutionConfig {
   mode: 'worker';
-  runPerProject: boolean;
 }
 
 export interface ExecutionConfig {
@@ -114,9 +113,7 @@ export interface BoardReportingConfig {
 }
 
 export interface ReportingConfig {
-  queue: boolean;
   board: BoardReportingConfig;
-  chat: boolean;
   /**
    * Post a worklog of invested time (`POST /issues/{id}/worklogs`) after
    * every issue-bound queue or board run. Chat never posts one.
@@ -208,7 +205,7 @@ export function defaultWorkspace(): WorkspaceConfig {
 export function defaultExecution(): ExecutionConfig {
   return {
     provider: 'acp',
-    orca: { mode: 'worker', runPerProject: true },
+    orca: { mode: 'worker' },
     timeoutMs: DEFAULT_TIMEOUT_MS,
   };
 }
@@ -219,9 +216,7 @@ export function defaultPermissions(): PermissionsConfig {
 
 export function defaultReporting(): ReportingConfig {
   return {
-    queue: true,
     board: { comment: true, moveTo: 'In Review' },
-    chat: true,
     worklog: true,
   };
 }

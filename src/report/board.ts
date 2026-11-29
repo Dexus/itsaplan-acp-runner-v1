@@ -19,16 +19,12 @@ import type { Logger } from '../util/log.js';
  */
 
 export const BOARD_RUN_MARKER_PREFIX = 'itsaplan-acp:run';
-export const BOARD_RUN_START_MARKER_PREFIX = 'itsaplan-acp:run-start';
 
 /** Column state types that must never be the target of a move. */
 export const DONE_COLUMN_STATE_TYPES: readonly string[] = ['completed', 'canceled'];
 
 /** Marker prefixes the doctor scans for cross-machine board detection. */
-export const BOARD_MARKER_PREFIXES: readonly string[] = [
-  BOARD_RUN_MARKER_PREFIX,
-  BOARD_RUN_START_MARKER_PREFIX,
-];
+export const BOARD_MARKER_PREFIXES: readonly string[] = [BOARD_RUN_MARKER_PREFIX];
 
 const MACHINE_IN_MARKER = /(?:^|\s)machine=([^\s>]+)/;
 
@@ -150,19 +146,6 @@ async function findMarkerComment(
   }
 }
 
-/** The `run started` comment posted when a run begins (config `reporting.board.comment`). */
-export function formatBoardStartComment(context: ReportContext & { machine?: string }): string {
-  const marker =
-    `<!-- ${BOARD_RUN_START_MARKER_PREFIX} id=${context.runId} agent=${context.agent}` +
-    ` branch=${context.branch}` +
-    (context.machine === undefined ? '' : ` machine=${context.machine}`) +
-    ' -->';
-  let line = `run started — agent **${context.agent}** on branch \`${context.branch}\``;
-  if (context.base.length > 0) line += ` (base \`${context.base}\`)`;
-  if (context.machine !== undefined) line += ` from ${context.machine}`;
-  return [marker, '', line].join('\n');
-}
-
 /**
  * The finish comment: an HTML marker with the run id, agent, status, branch,
  * machine, and commits, followed by a human summary, checks, PRs, and pushed
@@ -217,41 +200,6 @@ export function formatBoardRunComment(context: ReportContext & { machine?: strin
   }
 
   return lines.join('\n');
-}
-
-/**
- * Post the optional `run started` comment. Skipped when
- * `reporting.board.comment` is false or a start comment for the run id
- * already exists.
- */
-export async function reportBoardStart(context: BoardReportContext): Promise<void> {
-  if (!context.reporting.comment) return;
-
-  const lookup = await findMarkerComment(
-    context.client,
-    context.issueId,
-    BOARD_RUN_START_MARKER_PREFIX,
-    context.runId,
-    context.signal,
-  );
-  if (lookup === 'found') {
-    context.logger?.debug('board start comment already present; skipping', {
-      runId: context.runId,
-      issueId: context.issueId,
-    });
-    return;
-  }
-  if (lookup === 'unknown') {
-    context.logger?.warn('could not list issue comments for the start idempotency check; posting anyway', {
-      issueId: context.issueId,
-    });
-  }
-
-  await context.client.post(
-    issueRoute(context.issueId, '/comments'),
-    { body: redactSecrets(formatBoardStartComment(context), context.secrets ?? []) },
-    { signal: context.signal },
-  );
 }
 
 /**

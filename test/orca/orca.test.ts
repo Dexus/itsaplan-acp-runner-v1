@@ -13,7 +13,6 @@ import {
   extractRunId,
   isTerminalDispatch,
   parseDispatchView,
-  parseWorkerResultFile,
   probeOrca,
   resolveOrcaAgent,
   type OrcaBackendOptions,
@@ -178,28 +177,6 @@ describe('dispatch view parsing', () => {
     expect(isTerminalDispatch(parseDispatchView({ state: 'working', settled: true }))).toBe(true);
     expect(isTerminalDispatch(parseDispatchView({ state: 'working', endedAt: 'x' }))).toBe(true);
     expect(isTerminalDispatch(parseDispatchView({ dispatch: { state: 'stopped' } }))).toBe(true);
-  });
-});
-
-describe('result file parsing', () => {
-  it('accepts a valid result file and coerces its collections', () => {
-    const file = parseWorkerResultFile({
-      status: 'success',
-      summary: 'done',
-      checks: [{ name: 'tests', status: 'pass', detail: 'pnpm test' }, { name: 'bad' }, 'junk'],
-      prs: [{ url: 'https://example.com/pr/1', title: 'PR 1' }, 'https://example.com/pr/2', 5],
-      commits: ['abc', 42, ''],
-    });
-    expect(file?.status).toBe('success');
-    expect(file?.checks).toEqual([{ name: 'tests', status: 'pass', detail: 'pnpm test' }]);
-    expect(file?.prs).toHaveLength(2);
-    expect(file?.commits).toEqual(['abc']);
-  });
-
-  it('rejects invalid result files', () => {
-    expect(parseWorkerResultFile({ status: 'maybe' })).toBeNull();
-    expect(parseWorkerResultFile('junk')).toBeNull();
-    expect(parseWorkerResultFile({ summary: 'no status' })).toBeNull();
   });
 });
 
@@ -524,6 +501,33 @@ describe('OrcaBackend.run', () => {
     expect(outcome.error).toBeTruthy();
     expect(outcome.commits).toEqual([]);
     expect(outcome.checks).toEqual([]);
+  });
+
+  it('keeps polling after a failed worker-show and still settles', async () => {
+    const fake = await setupFakeOrca({ FAKE_ORCA_POLL_ERROR_ONCE: '1' });
+    const workDir = path.join(fake.dir, 'worktree');
+    await writeJson(path.join(workDir, '.itsaplan', 'runs', 'run_local_1.json'), {
+      status: 'success',
+      summary: 'recovered from a poll failure',
+      checks: [],
+      prs: [],
+      commits: [],
+    });
+
+    const { outcome, events } = await runBackend(
+      backendOptions(fake, {}, { FAKE_ORCA_POLL_ERROR_ONCE: '1' }),
+      { workspace: workspaceAt(workDir) },
+    );
+
+    // One failed poll, then success: the run still yields the final answer.
+    expect(outcome.status).toBe('success');
+    expect(outcome.summary).toBe('recovered from a poll failure');
+    // A retryable poll failure is not an error event (RUN_ERROR would end
+    // the AG-UI answer) and not terminal.
+    expect(events.filter((event) => event.type === 'error')).toHaveLength(0);
+    const shows = (await fake.calls()).filter((call) => call.argv.includes('worker-show'));
+    expect(shows.length).toBeGreaterThanOrEqual(3);
+    expect(events.some((event) => event.type === 'status' && JSON.stringify(event).includes('succeeded'))).toBe(true);
   });
 
   it('stops the worker and cancels on timeout', async () => {

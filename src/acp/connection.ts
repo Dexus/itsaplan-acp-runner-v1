@@ -9,6 +9,7 @@ import {
 } from '@agentclientprotocol/sdk';
 import { PACKAGE_NAME, VERSION } from '../version.js';
 import type { RunEvent } from '../backends/types.js';
+import { sleep } from '../util/sleep.js';
 import { AcpAuthRequiredError, AcpCrashError, AcpError, AcpSpawnError, AcpTimeoutError } from './errors.js';
 import { createPermissionHandler, type PermissionRequest } from './permissions.js';
 import { spawnAcpAgent, type AgentExit, type SpawnedAgent } from './spawn.js';
@@ -74,12 +75,6 @@ interface TurnResult {
   kind: 'completed' | 'cancelled' | 'timeout';
   response?: PromptResponse;
   error?: unknown;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
 }
 
 function truncate(text: string, max: number): string {

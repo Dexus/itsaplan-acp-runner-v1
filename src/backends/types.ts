@@ -16,7 +16,6 @@ export interface RunIssue {
 }
 
 export interface RunChatContext {
-  messageId: number;
   threadId: string;
   sessionId: string | null;
 }

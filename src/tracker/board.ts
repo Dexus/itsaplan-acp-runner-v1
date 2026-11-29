@@ -231,7 +231,7 @@ export interface BoardScanCounts {
 }
 
 export interface BoardScanResult {
-  /** Eligible issues, sorted by identifier for a deterministic scan. */
+  /** Eligible issues in scan order; the claim loop orders them. */
   issues: BoardIssueRow[];
   /** False when the flat board call was unusable and the fallback list was used. */
   complete: boolean;
@@ -384,8 +384,8 @@ export class BoardScanner {
       issues.push(issue);
     }
 
-    issues.sort((a, b) => (a.identifier < b.identifier ? -1 : a.identifier > b.identifier ? 1 : 0));
-
+    // Scan order is the API's; the claim loop applies the deterministic
+    // ordering (priority, then oldest, then identifier).
     const result: BoardScanResult = { issues, complete: source === 'board', truncated, source, counts };
     if (reason !== undefined) result.reason = reason;
     return result;

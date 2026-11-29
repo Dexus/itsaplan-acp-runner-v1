@@ -345,11 +345,7 @@ function parseExecution(value: unknown, jsonPath: string): ExecutionConfig {
 
   return {
     provider: optionalEnum(object, 'provider', `${jsonPath}.provider`, EXECUTION_PROVIDERS, defaults.provider),
-    orca: {
-      mode: 'worker',
-      runPerProject:
-        optionalBoolean(orcaObject, 'runPerProject', `${jsonPath}.orca.runPerProject`) ?? defaults.orca.runPerProject,
-    },
+    orca: { mode: 'worker' },
     timeoutMs: optionalPositiveInteger(object, 'timeoutMs', `${jsonPath}.timeoutMs`, DEFAULT_TIMEOUT_MS),
   };
 }
@@ -374,12 +370,10 @@ function parseReporting(value: unknown, jsonPath: string): ReportingConfig {
   const moveTo = optionalNullableString(boardObject, 'moveTo', `${jsonPath}.board.moveTo`);
 
   return {
-    queue: optionalBoolean(object, 'queue', `${jsonPath}.queue`) ?? defaults.queue,
     board: {
       comment: optionalBoolean(boardObject, 'comment', `${jsonPath}.board.comment`) ?? defaults.board.comment,
       moveTo: moveTo === undefined ? defaults.board.moveTo : moveTo,
     },
-    chat: optionalBoolean(object, 'chat', `${jsonPath}.chat`) ?? defaults.chat,
     worklog: optionalBoolean(object, 'worklog', `${jsonPath}.worklog`) ?? defaults.worklog,
   };
 }
@@ -621,14 +615,12 @@ export function configTemplate(): string {
         },
         execution: {
           provider: 'acp',
-          orca: { mode: 'worker', runPerProject: true },
+          orca: { mode: 'worker' },
           timeoutMs: DEFAULT_TIMEOUT_MS,
         },
         permissions: { mode: 'workspace', allow: [], deny: [] },
         reporting: {
-          queue: true,
           board: { comment: true, moveTo: 'In Review' },
-          chat: true,
           worklog: true,
         },
       },

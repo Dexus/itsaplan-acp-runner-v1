@@ -67,13 +67,3 @@ export function runCommand(command: string, args: string[] = [], options: Comman
     }
   });
 }
-
-/** Return true when a command is available on PATH. */
-export async function commandExists(command: string): Promise<boolean> {
-  try {
-    await runCommand(process.platform === 'win32' ? 'where' : 'which', [command], { timeoutMs: 5_000 });
-    return true;
-  } catch {
-    return false;
-  }
-}

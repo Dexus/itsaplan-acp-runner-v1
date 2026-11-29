@@ -14,7 +14,6 @@ import type {
   IssueUpsert,
   LeaseOptions,
   LeaseRecord,
-  ProjectRecord,
   RunEventRecord,
   RunFilter,
   RunRecord,
@@ -70,22 +69,6 @@ export class Ledger {
 
   close(): void {
     this.db.close();
-  }
-
-  transaction<T>(fn: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = fn();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      try {
-        this.db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback failure
-      }
-      throw error;
-    }
   }
 
   // --- issues -------------------------------------------------------------
@@ -172,34 +155,6 @@ export class Ledger {
 
   setChatSession(threadId: string, acpSessionId: string | null, agent: string | null = null): void {
     this.chatThreads.set(threadId, acpSessionId, agent);
-  }
-
-  // --- instance/project registry -----------------------------------------
-
-  upsertInstance(input: { name: string; url: string; project: string; repo: string }): void {
-    this.db
-      .prepare(
-        `INSERT INTO instances (name, url, project, repo, updated_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(name) DO UPDATE SET
-           url = excluded.url, project = excluded.project, repo = excluded.repo, updated_at = excluded.updated_at`,
-      )
-      .run(input.name, input.url, input.project, input.repo, Date.now());
-  }
-
-  upsertProject(input: { projectRef: string; instanceName: string; projectKey: string }): ProjectRecord {
-    const now = Date.now();
-    this.db
-      .prepare(
-        `INSERT INTO projects (project_ref, instance_name, project_key, updated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(project_ref) DO UPDATE SET
-           instance_name = excluded.instance_name,
-           project_key = excluded.project_key,
-           updated_at = excluded.updated_at`,
-      )
-      .run(input.projectRef, input.instanceName, input.projectKey, now);
-    return { ...input, updatedAt: now };
   }
 }
 

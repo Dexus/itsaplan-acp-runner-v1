@@ -5,8 +5,11 @@ import { writeJsonAtomic } from '../util/atomic.js';
 import { DEFAULT_STATE_DIR, DEFAULT_TIMEOUT_MS, expandHome } from '../config/schema.js';
 import { AppError } from '../util/errors.js';
 import { silentLogger, type Logger } from '../util/log.js';
+import { sleep } from '../util/sleep.js';
+import { readResultFile } from '../report/result.js';
+import type { ResultFile } from '../report/types.js';
 import { resultFilePath } from '../workspace/handoff.js';
-import type { Backend, BackendRunInput, PullRequestRef, RunCheck, RunEvent, RunOutcome, RunStatus, RunTask, Workspace } from './types.js';
+import type { Backend, BackendRunInput, RunEvent, RunOutcome, RunStatus, RunTask, Workspace } from './types.js';
 
 // ---------------------------------------------------------------------------
 // Shared JSON helpers
@@ -536,70 +539,19 @@ export function dispatchRunStatus(view: DispatchView): RunStatus {
 // Result file mapping
 // ---------------------------------------------------------------------------
 
-export interface WorkerResultFile {
-  status: 'success' | 'failed';
-  summary: string;
-  checks: RunCheck[];
-  prs: PullRequestRef[];
-  commits: string[];
-  error?: string;
-}
-
-function coerceChecks(value: unknown): RunCheck[] {
-  if (!Array.isArray(value)) return [];
-  const checks: RunCheck[] = [];
-  for (const item of value) {
-    const record = asRecord(item);
-    if (!record) continue;
-    const name = optionalString(record, 'name');
-    const status = optionalString(record, 'status');
-    if (!name || (status !== 'pass' && status !== 'fail' && status !== 'skip')) continue;
-    const detail = optionalString(record, 'detail');
-    checks.push(detail ? { name, status, detail } : { name, status });
-  }
-  return checks;
-}
-
-function coercePrs(value: unknown): PullRequestRef[] {
-  if (!Array.isArray(value)) return [];
-  const prs: PullRequestRef[] = [];
-  for (const item of value) {
-    const url = typeof item === 'string' ? item : optionalString(asRecord(item) ?? {}, 'url');
-    if (!url) continue;
-    const title = optionalString(asRecord(item) ?? {}, 'title');
-    prs.push(title ? { url, title } : { url });
-  }
-  return prs;
-}
-
-function coerceCommits(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === 'string' && item.length > 0);
-}
-
-/** Parse `.itsaplan/runs/<runId>.json`; returns null when absent or invalid. */
-export function parseWorkerResultFile(raw: unknown): WorkerResultFile | null {
-  const object = asRecord(raw);
-  if (!object) return null;
-  const status = object.status;
-  if (status !== 'success' && status !== 'failed') return null;
-  const summary = typeof object.summary === 'string' ? object.summary : '';
-  const error = optionalString(object, 'error');
-  return {
-    status,
-    summary,
-    checks: coerceChecks(object.checks),
-    prs: coercePrs(object.prs),
-    commits: coerceCommits(object.commits),
-    ...(error ? { error } : {}),
-  };
-}
-
-async function readResultFile(workspacePath: string, runId: string): Promise<WorkerResultFile | null> {
-  const filePath = path.join(workspacePath, resultFilePath(runId));
+/**
+ * Read `.itsaplan/runs/<runId>.json` with the shared result-file protocol.
+ * A missing or invalid file is not a worker failure: it returns null and the
+ * dispatch state decides the outcome.
+ */
+async function readWorkerResult(workspacePath: string, runId: string, logger: Logger): Promise<ResultFile | null> {
   try {
-    return parseWorkerResultFile(JSON.parse(await fs.readFile(filePath, 'utf8')));
-  } catch {
+    return await readResultFile(path.join(workspacePath, resultFilePath(runId)));
+  } catch (error) {
+    logger.warn('no usable result file; the dispatch state decides the outcome', {
+      runId,
+      error: error instanceof Error ? error.message : String(error),
+    });
     return null;
   }
 }
@@ -738,23 +690,6 @@ interface UnsettledDispatch {
   reason: 'timeout' | 'aborted';
 }
 
-function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const done = (): void => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    const onAbort = (): void => done();
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 /**
  * Opt-in Orca execution backend. Creates one orchestration Run per project,
  * one Task per runner run, starts a supervised worker in the issue worktree,
@@ -807,11 +742,11 @@ export class OrcaBackend implements Backend {
 
     const lines = await this.readTranscript(dispatchId);
     emitTranscriptEvents(onEvent, lines, dispatchId);
-    const file = await readResultFile(workspace.path, task.runId);
+    const file = await readWorkerResult(workspace.path, task.runId, this.logger);
     return this.mapOutcome(settled.view, file, lines);
   }
 
-  private mapOutcome(view: DispatchView, file: WorkerResultFile | null, lines: string[]): RunOutcome {
+  private mapOutcome(view: DispatchView, file: ResultFile | null, lines: string[]): RunOutcome {
     const transcriptSummary = summarizeLines(lines);
     if (file) {
       const summary =
@@ -823,7 +758,7 @@ export class OrcaBackend implements Backend {
         checks: file.checks,
         prs: file.prs,
         commits: file.commits,
-        ...(failed ? { error: file.error ?? summary } : {}),
+        ...(failed ? { error: summary } : {}),
       };
     }
     const status = dispatchRunStatus(view);
@@ -937,8 +872,13 @@ export class OrcaBackend implements Backend {
       try {
         view = parseDispatchView(await this.cli.call(['orchestration', 'worker-show', '--dispatch', dispatchId]));
       } catch (error) {
-        // Transient CLI failure: report it and keep polling until the deadline.
-        onEvent({ type: 'error', text: (error as Error).message, at: Date.now() });
+        // A failed poll is retried until the deadline, never terminal: an
+        // `error` event would end the AG-UI answer, so those stay reserved
+        // for failures that actually settle the run.
+        this.logger.warn('worker-show poll failed; will retry', {
+          dispatchId,
+          error: error instanceof Error ? error.message : String(error),
+        });
         view = { state: lastState || 'unknown' };
       }
       if (view.state !== lastState) {
@@ -956,7 +896,7 @@ export class OrcaBackend implements Backend {
       if (isTerminalDispatch(view)) {
         return { reason: 'settled', view };
       }
-      await sleepWithSignal(this.pollIntervalMs, signal);
+      await sleep(this.pollIntervalMs, signal);
     }
   }
 

@@ -51,11 +51,4 @@ export class EventsRepository {
       | undefined;
     return Number(row?.seq ?? 0);
   }
-
-  count(runId: string): number {
-    const row = this.db.prepare('SELECT COUNT(*) AS n FROM events WHERE run_id = ?').get(runId) as
-      | { n: number }
-      | undefined;
-    return Number(row?.n ?? 0);
-  }
 }

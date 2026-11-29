@@ -10,6 +10,7 @@ import {
   type ChatResultPayload,
 } from '../report/agui.js';
 import { redactSecrets, redactValue, StreamTextRedactor } from '../util/redact.js';
+import { abortAwareSleep } from '../util/sleep.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import { ItsaplanApiError, TrackerClient } from './client.js';
 
@@ -122,33 +123,6 @@ interface ChatRunState {
   errorText: string | undefined;
 }
 
-function abortErrorFrom(signal: AbortSignal): Error {
-  const reason: unknown = signal.reason;
-  if (reason instanceof Error) return reason;
-  const error = new Error('chat request aborted');
-  error.name = 'AbortError';
-  return error;
-}
-
-/** Sleep that wakes up (rejecting with the abort error) when the signal fires. */
-function abortAwareSleep(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(abortErrorFrom(signal));
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    function onAbort(): void {
-      clearTimeout(timer);
-      reject(abortErrorFrom(signal!));
-    }
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 function mergeSignals(primary: AbortSignal, secondary: AbortSignal | undefined): AbortSignal {
   if (secondary === undefined) return primary;
   return AbortSignal.any([primary, secondary]);
@@ -175,15 +149,6 @@ function extractChatMessage(payload: unknown): ChatMessage | null {
     if (nested && typeof nested === 'object') return asChatMessage(nested);
   }
   return asChatMessage(record);
-}
-
-function normalizeMessageId(value: unknown): number {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value);
-    if (Number.isFinite(parsed)) return parsed;
-  }
-  return 0;
 }
 
 function clampText(text: string, max: number): string {
@@ -267,7 +232,6 @@ export class ChatIntake implements Intake {
       prompt: typeof message.prompt === 'string' ? message.prompt : String(message.prompt ?? ''),
       trigger: 'chat',
       chat: {
-        messageId: normalizeMessageId(message.id),
         threadId,
         sessionId: this.resolveSessionId(message, threadId),
       },
@@ -415,11 +379,11 @@ export class ChatIntake implements Intake {
    * to a different agent (never share a session across agents).
    */
   private resolveSessionId(message: ChatMessage, threadId: string): string | null {
+    if (typeof message.sessionId === 'string' && message.sessionId !== '') return message.sessionId;
     const record = this.sessions.get(threadId);
     const agentMismatch =
       record?.agent != null && this.agentName != null && record.agent !== this.agentName;
     if (agentMismatch) return null;
-    if (typeof message.sessionId === 'string' && message.sessionId !== '') return message.sessionId;
     return record?.acpSessionId ?? null;
   }
 

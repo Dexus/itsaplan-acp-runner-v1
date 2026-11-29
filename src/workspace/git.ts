@@ -180,8 +180,6 @@ export async function worktreeAdd(path: string, branch: string, cwd: string, opt
   await git(['worktree', 'add', path, branch], { ...options, cwd });
 }
 
-export const worktreeAddExisting = worktreeAdd;
-
 export async function worktreeAddNew(
   path: string,
   branch: string,

@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { silentLogger, type Logger } from '../util/log.js';
+import { sleep } from '../util/sleep.js';
 
 /** stderr ring buffer size. */
 export const STDERR_RING_BYTES = 64 * 1024;
@@ -74,12 +75,6 @@ export interface SpawnedAgent {
    * never rejects.
    */
   kill(graceMs?: number): Promise<void>;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
 }
 
 /**

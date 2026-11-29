@@ -13,6 +13,8 @@ import type { Ledger } from '../ledger/db.js';
 import type { IssueRecord } from '../ledger/types.js';
 import { AppError } from '../util/errors.js';
 import { silentLogger, type Logger } from '../util/log.js';
+import { sleep } from '../util/sleep.js';
+import { pathContains } from '../util/paths.js';
 import { branchNameFor, worktreeDirectoryName } from './branch.js';
 import {
   aheadBehind,
@@ -101,23 +103,12 @@ export interface PushResult extends Workspace {
   error?: string;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
 async function canonicalPath(input: string): Promise<string> {
   try {
     return await fs.realpath(input);
   } catch {
     return path.resolve(input);
   }
-}
-
-function isUnder(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative);
 }
 
 function projectKeyFromRef(projectRef: string): string {
@@ -283,7 +274,9 @@ export class WorkspaceManager {
         if (matching) {
           const matchingPath = await canonicalPath(matching.path);
           const rootPath = await canonicalPath(this.root);
-          if (!isUnder(rootPath, matchingPath)) {
+          // The root itself is not a managed worktree: only paths strictly
+          // inside the root may be adopted.
+          if (matchingPath === rootPath || !pathContains(rootPath, matchingPath)) {
             throw new WorkspaceError(
               `branch "${branch}" is checked out at ${matching.path}, which is outside the worktree root ${this.root}; refusing to move it`,
               { branch, path: matching.path, root: this.root },

@@ -124,7 +124,9 @@ describe('ledger runs and events', () => {
     expect(running.status).toBe('running');
     expect(running.startedAt).not.toBeNull();
 
-    const finished = ledger.runs.finish(created.id, 'success', {
+    const finished = ledger.updateRun(created.id, {
+      status: 'success',
+      endedAt: Date.now(),
       resultJson: JSON.stringify({ status: 'success', summary: 'done' }),
       acpSessionId: 'session-1',
     })!;

@@ -4,6 +4,7 @@ import { projectRef, type InstanceConfig } from '../config/schema.js';
 import { branchExists, isAncestor, isInsideWorkTree, revParse, statusPorcelainIgnored, gitTry } from '../workspace/git.js';
 import { isProcessAlive } from '../workspace/index.js';
 import { UsageError } from '../util/errors.js';
+import { pathContains } from '../util/paths.js';
 import { parseFlags, booleanFlag } from './args.js';
 import { requireConfig, requireLedger, type CommandContext, type CommandDefinition, type CommandResult } from './context.js';
 
@@ -81,11 +82,6 @@ async function deleteMergedBranch(branch: string, scope: InstanceScope): Promise
 
   const result = await gitTry(['branch', '-d', branch], { cwd: repo });
   return result.code === 0 ? 'deleted' : 'unmerged';
-}
-
-function isUnder(worktreePath: string, root: string): boolean {
-  const relative = path.relative(path.resolve(root), path.resolve(worktreePath));
-  return relative === '' || (relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
 /** True when a live process still holds this lease (scheduler's check). */
@@ -178,7 +174,7 @@ async function sweepWorktreeRecords(
         continue;
       }
 
-      if (!force || scope === undefined || !isUnder(issue.worktreePath, scope.root)) {
+      if (!force || scope === undefined || !pathContains(path.resolve(scope.root), path.resolve(issue.worktreePath))) {
         // Without --force nothing is removed; an unknown projectRef (config
         // changed) or a worktree outside the configured root is never touched.
         report.cleanWorktreesKept += 1;

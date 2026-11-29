@@ -159,7 +159,7 @@ describe('doctor hardening checks', () => {
     await cleanClient.post(
       '/issues/8/comments',
       {
-        body: '<!-- itsaplan-acp:run-start id=run_z agent=claude branch=itsaplan/APP-8 machine=local-box -->',
+        body: '<!-- itsaplan-acp:run id=run_z agent=claude status=success branch=itsaplan/APP-8 commits= machine=local-box -->',
       },
     );
     const cleanConfig = await writeConfig(dir, {

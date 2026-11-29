@@ -149,6 +149,34 @@ describe('AgUiStream', () => {
     expect(script.batches[0]!.events[1]!).toMatchObject({ toolCallId: 't1', parentMessageId: 'run-1:root' });
   });
 
+  it('maps ACP rawInput and nested content blocks to tool arguments', async () => {
+    const { stream, script } = makeStream();
+    stream.push({
+      type: 'tool_call',
+      toolCallId: 't1',
+      title: 'Bash command: echo hello',
+      // The shape the ACP fixture sends for a tool call.
+      data: { rawInput: { command: 'echo hello' } },
+      at: 1,
+    });
+    stream.push({
+      type: 'tool_call',
+      toolCallId: 't2',
+      title: 'Edit file: a.ts',
+      data: { rawInput: { content: [{ type: 'text', text: 'new body' }] } },
+      at: 2,
+    });
+    stream.finish('success');
+    await stream.flush();
+
+    const argsFor = (toolCallId: string): string[] =>
+      script.batches[0]!.events
+        .filter((event): event is ArgsEvent => event.type === 'TOOL_CALL_ARGS' && event.toolCallId === toolCallId)
+        .map((event) => event.delta);
+    expect(argsFor('t1')).toEqual(['{"command":"echo hello"}']);
+    expect(argsFor('t2')).toEqual(['new body']);
+  });
+
   it('splits long text into deltas of at most 12,000 chars', async () => {
     const { stream, script } = makeStream();
     const text = `x${'a'.repeat(29_999)}`;

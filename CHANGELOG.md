@@ -2,6 +2,57 @@
 
 ## Unreleased
 
+### Quality and lean wave from the three audits
+
+- `permissions.mode: "ask"` now runs the workspace-confined analysis
+  before prompting: destructive commands and targets outside the worktree
+  are denied without a prompt, and only requests the analysis would allow
+  reach the user. A user can no longer approve a `git push --force` the
+  analyzer denies.
+- Removed the never-posted "run started" board comment: the scheduler never
+  called `reportBoardStart`/`formatBoardStartComment`, so the comment, its
+  `itsaplan-acp:run-start` marker, and the doctor scanner entry for that
+  marker are gone. Only the finish comment (`itsaplan-acp:run`) is posted.
+- Removed dead config switches that were parsed and documented but never
+  read at runtime: `reporting.queue`, `reporting.chat`, and
+  `execution.orca.runPerProject`. Result reporting is always on — every
+  claimed queue run, chat message, and board issue is reported; there is no
+  switch for it.
+- Removed dead code: `Ledger.transaction`, `Ledger.upsertInstance`,
+  `Ledger.upsertProject` and the unused `instances`/`projects` record types
+  (the DB tables stay for schema compatibility), `EventsRepository.count`,
+  `RunsRepository.finish`, `NotImplementedError` and doctor's catch for it,
+  `readJsonFile`/`pathExists`/`isDirectory`, `commandExists`, the
+  `worktreeAddExisting` alias, and `RunChatContext.messageId` with
+  `normalizeMessageId`.
+- ACP tool calls carry their input as `rawInput` (with nested content
+  blocks); the AG-UI mapper now renders it as `TOOL_CALL_ARGS`, so traces
+  show what a tool call did instead of an empty argument.
+- One result-file validator: the Orca backend reads
+  `.itsaplan/runs/<runId>.json` through the shared strict parser
+  (`src/report/result.ts`) instead of its own lenient coercion; a missing
+  or invalid file still degrades to the dispatch state, never failing the
+  run by itself.
+- ACP runs get the comment handoff: the scheduler fetches the issue's
+  server-side comments for the ACP prompt (via the handoff provider), so a
+  fresh machine sees prior summaries, not just the local ledger's runs.
+- A failed Orca `worker-show` poll is logged and retried instead of being
+  emitted as an `error` event, which ended the AG-UI answer; error events
+  stay reserved for terminal failures.
+- After a processed board task the scanner rescans immediately instead of
+  sleeping the full interval; the interval sleep stays after empty scans,
+  so a queue of eligible issues is claimed back-to-back.
+- `run --json` no longer reports the point-in-time `concurrency` snapshot
+  (in-flight at exit); the summary shape is stable to script against.
+- Chat session binding: the server-provided `sessionId` on a claim now
+  wins before the stored-session agent check, making the code match its
+  "server binding wins" comment.
+- Lean merges: one path-containment helper (`src/util/paths.ts`, with the
+  `..x`-prefix bug fixed) replaces `isInside`/`isUnder`/`isUnder`; one
+  sleep module (`src/util/sleep.ts`) replaces seven local copies; branch
+  pushing goes through `WorkspaceManager.push` only; the board scan's
+  redundant identifier sort is gone (the claim loop's ordering decides).
+
 ### Correctness wave from the three audits (board loop, run ids, chat lifecycle, concurrency, shutdown)
 
 - Board success no longer re-runs itself: the report path re-reads the issue

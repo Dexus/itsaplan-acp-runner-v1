@@ -103,9 +103,9 @@ writes the `$schema` reference, so editors validate the file.
         "provider": "git", "branchTemplate": "itsaplan/{identifier}", "base": "main",
         "root": "~/.itsaplan-acp/worktrees", "sync": "ff", "push": "on-success"
       },
-      "execution": { "provider": "acp", "orca": { "mode": "worker", "runPerProject": true }, "timeoutMs": 1800000 },
+      "execution": { "provider": "acp", "orca": { "mode": "worker" }, "timeoutMs": 1800000 },
       "permissions": { "mode": "workspace", "allow": [], "deny": [] },
-      "reporting": { "queue": true, "board": { "comment": true, "moveTo": "In Review" }, "chat": true, "worklog": true }
+      "reporting": { "board": { "comment": true, "moveTo": "In Review" }, "worklog": true }
     }
   ]
 }
@@ -160,6 +160,11 @@ list: `agent` with its `apiKey` parses to one agent named after the preset.
 | `permissions.mode` | `workspace` | See [Permissions](#permissions). |
 | `reporting.board.moveTo` | `In Review` | Success only; completed/canceled columns are always refused. |
 | `reporting.worklog` | `true` | Post invested time to `POST /issues/{id}/worklogs` after every issue-bound queue or board run (minutes rounded up, local date, `itsaplan-acp: <agent> run <id> (<status>)`). Chat never posts one; failures never fail the run. |
+
+Result reporting is always on: every claimed queue run, chat message, and
+board issue is reported back to the server, and `reporting.board` only
+shapes the board comment and the success move. There is no switch to turn
+a result report off.
 
 ## Multi-agent and delegation-first intake
 

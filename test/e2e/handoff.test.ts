@@ -119,4 +119,34 @@ describe('e2e two agents, one issue', () => {
     const loads = lines.filter((line) => line.method === 'session/load');
     expect(loads).toHaveLength(0);
   });
+
+  it('hands a fresh machine the issue comments from the server', async () => {
+    // A prior human summary lives on the issue; the runner's ledger is fresh.
+    server.comments.set(2, [
+      { body: 'Previous attempt context: the login test is flaky, see run notes.', createdAt: '2026-11-20T10:00:00Z' },
+    ]);
+    const stateDir = await fs.mkdtemp(path.join(path.dirname(fakeAgentPath), '..', 'handoff-fresh-'));
+
+    try {
+      const harness = await buildHarness({
+        remote,
+        serverUrl: server.baseUrl,
+        stateDir,
+        enable: { queue: true },
+        agentEnv: { FAKE_ACP_LOG: agentLog },
+      });
+      server.enqueueRun({ id: 'run_9', issueId: 2, issueIdentifier: 'APP-2', prompt: 'Fresh machine: continue.' });
+      await harness.runOnce();
+      const run = harness.ledger.getRun('q-work-run_9');
+      expect(run?.status).toBe('success');
+
+      // The prompt carries the server's prior comment into a fresh machine.
+      const lines = await readAgentLog(agentLog);
+      const prompts = lines.filter((line) => line.method === 'session/prompt');
+      const prompt = JSON.stringify(prompts.at(-1));
+      expect(prompt).toContain('Previous attempt context: the login test is flaky');
+    } finally {
+      await fs.rm(stateDir, { recursive: true, force: true });
+    }
+  });
 });
