@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { probeAcp } from '../../src/acp/connection.js';
-import { AcpAuthRequiredError, AcpCrashError, AcpTimeoutError } from '../../src/acp/errors.js';
+import { AcpAuthRequiredError, AcpCrashError, AcpError, AcpTimeoutError } from '../../src/acp/errors.js';
 import type { RunEvent } from '../../src/backends/types.js';
 import {
   FAKE_SESSION_ID,
@@ -168,16 +168,25 @@ describe('connectAcp against the fake agent', () => {
     await fs.rm(cwd, { recursive: true, force: true });
   });
 
-  it('answers cancelled when the run is aborted mid-permission', async () => {
+  it('kills the agent before its session starts when the signal is already aborted', async () => {
     const cwd = await tempWorkspace();
     const controller = new AbortController();
     controller.abort();
-    const { outcome, error } = await runFakeAgent({ cwd, mode: 'permission', signal: controller.signal });
-    expect(error).toBeUndefined();
-    expect(outcome?.canceled).toBe(true);
-    expect(outcome?.stopReason).toBe('cancelled');
+    const started = Date.now();
+    const { outcome, error } = await runFakeAgent({
+      cwd,
+      mode: 'permission',
+      signal: controller.signal,
+      cancelGraceMs: 300,
+    });
+    // No session existed yet to cancel: the child is killed and the call
+    // settles with a clear error instead of running setup to completion.
+    expect(outcome).toBeUndefined();
+    expect(error).toBeInstanceOf(AcpError);
+    expect((error as Error).message).toContain('canceled before the agent session started');
+    expect(Date.now() - started).toBeLessThan(5_000);
     await fs.rm(cwd, { recursive: true, force: true });
-  });
+  }, 15_000);
 
   it('cancels a slow prompt and terminates the child within 6 seconds', async () => {
     const cwd = await tempWorkspace();
@@ -217,6 +226,33 @@ describe('connectAcp against the fake agent', () => {
     const { error } = await runFakeAgent({ cwd, mode: 'slow', timeoutMs: 700 });
     expect(error).toBeInstanceOf(AcpTimeoutError);
     expect((error as Error).message).toContain('700ms');
+    await fs.rm(cwd, { recursive: true, force: true });
+  }, 15_000);
+
+  it('kills an agent that never answers initialize within the timeout', async () => {
+    const cwd = await tempWorkspace();
+    const started = Date.now();
+    // A short cancel grace keeps the test fast; the deadline does the work.
+    const { error } = await runFakeAgent({ cwd, mode: 'hang-init', timeoutMs: 700, cancelGraceMs: 300 });
+    expect(error).toBeInstanceOf(AcpTimeoutError);
+    expect((error as Error).message).toContain('700ms');
+    // Without the setup deadline this would hang forever on the silent
+    // initialize; the child is killed at the deadline instead.
+    expect(Date.now() - started).toBeLessThan(5_000);
+    await fs.rm(cwd, { recursive: true, force: true });
+  }, 15_000);
+
+  it('aborts setup before a session exists and still settles', async () => {
+    const cwd = await tempWorkspace();
+    const controller = new AbortController();
+    const run = runFakeAgent({ cwd, mode: 'hang-init', signal: controller.signal, cancelGraceMs: 300 });
+    await new Promise<void>((resolve) => setTimeout(resolve, 150));
+    controller.abort(new Error('shutting down'));
+    const { error, outcome } = await run;
+    // Aborted before any session: no outcome, a clear error, prompt settle.
+    expect(outcome).toBeUndefined();
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('canceled before the agent session started');
     await fs.rm(cwd, { recursive: true, force: true });
   }, 15_000);
 

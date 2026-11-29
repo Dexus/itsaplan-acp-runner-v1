@@ -40,8 +40,8 @@ itsaplan-acp init
 $EDITOR itsaplan-acp.json
 
 # 3. Export the keys the template references
-export ITSAPLAN_API_KEY=…        # chat
-export ITSAPLAN_QUEUE_KEY=…      # external-agent queue (delegation)
+export ITSAPLAN_AGENT_KEY=…       # one per configured agent (queue + chat)
+export ITSAPLAN_PERSONAL_KEY=…    # optional: board intake, trace reads
 
 # 4. Verify the whole stack
 itsaplan-acp doctor --json       # runtime, git, keys, permissions, collisions
@@ -297,7 +297,7 @@ all CLI output.
 | Command | Purpose |
 | --- | --- |
 | `init [--force]` | Write a starter config (`0600`, refuses overwrite). |
-| `doctor [--json]` | Runtime, git, keys (`/me`), repos, state-dir/config permissions, board cross-machine collisions. |
+| `doctor [--json]` | Runtime, git, keys (`/me`), repos, state-dir/config permissions, board column names, board cross-machine collisions. |
 | `run [--once] [--instance <name>]` | Run the intake scheduler until SIGINT/SIGTERM, or one pass per intake with `--once`. |
 | `exec --issue <KEY> [--agent …] [--prompt …]` | One-off ACP run on the issue's branch/worktree. |
 | `branch <IDENTIFIER> [--print-path]` | Ensure (and report) the issue branch/worktree; nothing is reset or forced. |
@@ -328,10 +328,11 @@ are 85–105 MB and never committed.
 ## Troubleshooting
 
 - **`no config file found`** — run `init`, or pass `--config`/`ITSAPLAN_ACP_CONFIG`.
-- **`missing environment variable "ITSAPLAN_QUEUE_KEY"`** — the config
+- **`missing environment variable "ITSAPLAN_AGENT_KEY"`** — the config
   interpolates `${…}`; export the variable or inline the value.
 - **`unknown column name(s)`** — `intake.board.columns` names must match the
-  project's board exactly; `doctor` loads the project to check.
+  project's board exactly; `doctor` loads the project and fails its
+  `board-columns:<instance>` check on a typo.
 - **`another runner is active (pid …)`** — one scheduler per state dir; the
   stale lock clears itself when the PID is gone (or after 24h).
 - **Runs stay `running` after a crash** — the next start reconciles: they are

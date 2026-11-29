@@ -85,4 +85,49 @@ describe('StateLock', () => {
     expect(info.pid).toBe(process.pid);
     await lock.release();
   });
+
+  it('never steals an old lock whose owner PID is alive on this host', async () => {
+    const dir = await stateDir();
+    const file = path.join(dir, 'runner.lock');
+    await fs.mkdir(dir, { recursive: true });
+    // A live process that is not us holds the lock; age alone must not steal.
+    await fs.writeFile(
+      file,
+      `${JSON.stringify({
+        pid: process.ppid,
+        startedAt: new Date().toISOString(),
+        host: process.env.HOSTNAME ?? 'localhost',
+        version: 1,
+      })}\n`,
+      'utf8',
+    );
+    const old = new Date(Date.now() - 60_000);
+    await fs.utimes(file, old, old);
+
+    const lock = new StateLock(dir, { staleAfterMs: 1_000 });
+    await expect(lock.acquire()).rejects.toBeInstanceOf(LockError);
+  });
+
+  it('reclaims an old lock whose PID is dead', async () => {
+    const dir = await stateDir();
+    const file = path.join(dir, 'runner.lock');
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(
+      file,
+      `${JSON.stringify({
+        pid: 2_147_483_647,
+        startedAt: new Date().toISOString(),
+        host: process.env.HOSTNAME ?? 'localhost',
+        version: 1,
+      })}\n`,
+      'utf8',
+    );
+    const old = new Date(Date.now() - 60_000);
+    await fs.utimes(file, old, old);
+
+    const lock = new StateLock(dir, { staleAfterMs: 24 * 60 * 60 * 1000 });
+    const info = await lock.acquire();
+    expect(info.pid).toBe(process.pid);
+    await lock.release();
+  });
 });

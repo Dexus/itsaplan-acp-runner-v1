@@ -10,7 +10,7 @@ import {
   type EligibilityContext,
 } from '../intake/eligibility.js';
 import type { Ledger } from '../ledger/db.js';
-import { newRunId } from '../ledger/runs.js';
+import { localRunId, newRunId } from '../ledger/runs.js';
 import { reportToBoard, type BoardReportContext, type BoardReportExtras } from '../report/board.js';
 import type { RunOutcome, RunTask } from '../backends/types.js';
 import { AppError } from '../util/errors.js';
@@ -194,6 +194,19 @@ function mergeSignals(...signals: Array<AbortSignal | undefined>): AbortSignal |
   if (present.length === 0) return undefined;
   if (present.length === 1) return present.at(0);
   return AbortSignal.any(present);
+}
+
+/**
+ * Resolve a board config's column names against project metadata; unknown
+ * names throw `BoardConfigError` naming the missing and available ones. The
+ * scanner does this on every claim cycle and `doctor` surfaces the same
+ * check offline.
+ */
+export function resolveBoardColumnNames(
+  board: Pick<BoardIntakeConfig, 'columns'>,
+  meta: Record<string, unknown>,
+): void {
+  resolveIdsByName(board.columns, readMetaList(meta.columns, readColumnMeta), 'column');
 }
 
 export interface BoardScanCounts {
@@ -473,6 +486,8 @@ export class BoardIntake implements Intake {
   private readonly projectRefValue: string;
   private readonly board: BoardIntakeConfig;
   private readonly reporting: BoardReportingConfig;
+  /** Full configured secret set; comment bodies are redacted with it. */
+  private readonly secrets: string[];
   private readonly ledger: Ledger;
   private readonly agent: string;
   private readonly agentNames: string[];
@@ -496,6 +511,7 @@ export class BoardIntake implements Intake {
 
     this.board = options.board;
     this.ledger = options.ledger;
+    this.secrets = [...new Set([...(options.secrets ?? []), options.apiKey])];
     this.client = options.client ?? new TrackerClient({ baseUrl: options.baseUrl, apiKey: options.apiKey });
     this.instanceName = options.instanceName;
     this.project = options.project;
@@ -603,10 +619,22 @@ export class BoardIntake implements Intake {
       project: this.project,
       issueId,
       reporting: this.reporting,
+      secrets: this.secrets,
       logger: this.logger,
       ...(this.machine === undefined ? {} : { machine: this.machine }),
     };
-    await reportToBoard(context, outcome);
+    const movedStateHash = await reportToBoard(context, outcome);
+    // The runner's own move changed the column; baseline the ledger hash so
+    // the next scan does not treat the move as a human change and re-run the
+    // issue. A later human edit still changes the hash and re-triggers.
+    if (movedStateHash !== null && task.issue?.identifier !== undefined) {
+      this.ledger.upsertIssue({
+        projectRef: this.projectRefValue,
+        issueId,
+        identifier: task.issue.identifier,
+        stateHash: movedStateHash,
+      });
+    }
   }
 
   async release(task: RunTask): Promise<void> {
@@ -627,7 +655,9 @@ export class BoardIntake implements Intake {
 
   private claim(issue: BoardIssueRow): RunTask | null {
     const issueRef = apiIssueRef(this.instanceName, this.project, issue.id);
-    const runId = newRunId();
+    // Board run ids have no server counterpart; still namespaced so a board
+    // row can never collide with a queue run or chat message id.
+    const runId = localRunId('board', this.instanceName, newRunId());
     if (!this.ledger.acquireLease(`issue:${issueRef}`, runId)) {
       this.logger?.debug('issue lease busy; skipping board issue', { issueRef, identifier: issue.identifier });
       return null;

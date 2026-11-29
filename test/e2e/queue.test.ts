@@ -46,7 +46,7 @@ describe('e2e queue intake', () => {
     expect(result!['attempt']).toBe(1);
 
     // The ledger recorded the finished run with its branch and workspace.
-    const run = harness.ledger.getRun('run_101');
+    const run = harness.ledger.getRun('q-work-run_101');
     expect(run?.status).toBe('success');
     expect(run?.branch).toBe('itsaplan/APP-1');
     expect(run?.workspacePath).toContain(path.join('work', 'APP', 'APP-1'));
@@ -56,7 +56,7 @@ describe('e2e queue intake', () => {
     expect(parsed.commits).toHaveLength(1);
 
     // The agent wrote its result file inside the worktree.
-    const resultFile = path.join(run!.workspacePath!, '.itsaplan', 'runs', 'run_101.json');
+    const resultFile = path.join(run!.workspacePath!, '.itsaplan', 'runs', 'q-work-run_101.json');
     await expect(fs.readFile(resultFile, 'utf8')).resolves.toContain('Fake agent completed work');
 
     // The branch was pushed to the bare remote without force.
@@ -81,7 +81,36 @@ describe('e2e queue intake', () => {
     expect(result!['status']).toBe('failed');
     expect(String(result!['error'] ?? '')).toContain('repository does not exist');
 
-    const run = harness.ledger.getRun('run_102');
+    const run = harness.ledger.getRun('q-work-run_102');
     expect(run?.status).toBe('failed');
+  });
+
+  it('lets queue run id 1 and chat message id 1 coexist while the server sees id 1', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { queue: true, chat: true },
+    });
+    server.enqueueRun({ id: '1', issueId: 3, issueIdentifier: 'APP-3' });
+    server.enqueueChatMessage({ id: 1, threadId: 'thread-1' });
+
+    const summary = await harness.runOnce();
+    expect(summary.instances[0]!.counts).toMatchObject({ claimed: 2, started: 2, succeeded: 2 });
+
+    // Two distinct ledger rows: the local ids are namespaced by source, so
+    // the same server id never collides.
+    const rows = harness.ledger.listRuns({ limit: 10 });
+    expect(rows.map((row) => row.source).sort()).toEqual(['chat', 'queue']);
+    expect(new Set(rows.map((row) => row.id)).size).toBe(2);
+
+    // The server routes still saw the raw id 1 on both surfaces.
+    expect(server.queueResults.get('1')!['status']).toBe('success');
+    expect(server.chatResults.get('1')!['status']).toBe('success');
+    await expect(
+      fs.readFile(
+        path.join(harness.ledger.getRun('q-work-1')!.workspacePath!, '.itsaplan', 'runs', 'q-work-1.json'),
+        'utf8',
+      ),
+    ).resolves.toContain('Fake agent completed work');
   });
 });

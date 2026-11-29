@@ -3,8 +3,13 @@
 Every run, whatever the intake, produces the same local artifact: the agent
 writes `.itsaplan/runs/<runId>.json` inside the worktree and prints
 `ITSAPLAN_RESULT: .itsaplan/runs/<runId>.json` as the last line of its output.
-The handoff pack instructs the agent to write the file atomically (create a
-sibling temp file, then rename).
+`<runId>` is the run's **local** id (`q-<instance>-<serverId>`-shaped; the
+handoff pack names it) — not the raw server run id, which stays on the server
+routes. The handoff pack instructs the agent to write the file atomically
+(create a sibling temp file, then rename). Before launching an attempt the
+runner deletes any result file left under that path by an earlier attempt, so
+a redelivered run that writes nothing can never report the stale file as its
+own result.
 
 ## File shape
 

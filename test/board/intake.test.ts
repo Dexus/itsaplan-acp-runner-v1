@@ -115,7 +115,7 @@ describe('createBoardIntake', () => {
     expect(task?.source).toBe('board');
     expect(task?.instanceName).toBe('work');
     expect(task?.projectRef).toBe('work/APP');
-    expect(task?.runId).toMatch(/^run_/);
+    expect(task?.runId).toMatch(/^b-work-run_/);
     expect(task?.issue).toMatchObject({ id: 1, identifier: 'APP-1', title: 'Fix the login flow' });
     expect(task?.attempt).toBe(1);
     expect(task?.prompt).toContain('APP-1');
@@ -208,5 +208,36 @@ describe('createBoardIntake', () => {
 
     expect(await intakeFor(server, ledger).next(signal)).toBeNull();
     expect(ledger.listRuns({ issueRef: 'work/APP:1' })).toHaveLength(0);
+  });
+
+  it('baselines the ledger hash after its own success move so the next scan skips it', async () => {
+    const server = await startServer({
+      columns: COLUMNS,
+      labels: [{ id: 10, name: 'agent' }],
+      issues: [{ id: 1, identifier: 'APP-1', columnId: 1, labelIds: [10], updatedAt: '2026-11-01T10:00:00Z' }],
+    });
+    const ledger = makeLedger();
+    // The moved-to column stays eligible, so only the dedupe hash can stop
+    // a re-run.
+    const intake = intakeFor(server, ledger, {
+      board: boardConfig({ columns: ['To Do', 'In Review'] }),
+      reporting: { comment: true, moveTo: 'In Review' },
+    });
+
+    const task = await intake.next(signal);
+    expect(task).not.toBeNull();
+    expect(ledger.getIssue('work/APP:1')?.stateHash).toBe('1:2026-11-01T10:00:00Z');
+
+    await intake.report(task!, { status: 'success', summary: 'Done.', checks: [], prs: [], commits: [] });
+
+    // The issue moved; the ledger now carries the moved state, not the
+    // claim-time state.
+    expect(server.issues[0]!.columnId).toBe(2);
+    const movedHash = stateHash({ columnId: '2', updatedAt: '2026-11-01T10:00:00Z' });
+    expect(ledger.getIssue('work/APP:1')?.stateHash).toBe(movedHash);
+
+    // A second scan of the moved (still eligible) issue does not re-run it.
+    await intake.release(task!);
+    expect(await intake.next(signal)).toBeNull();
   });
 });

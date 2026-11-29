@@ -95,7 +95,7 @@ describe('e2e chat intake', () => {
       expect(Date.now() - started).toBeLessThan(20_000);
 
       expect(server.chatResults.has('203')).toBe(false);
-      const run = stopped.ledger.listRuns({ source: 'chat', limit: 10 }).find((row) => row.id === '203');
+      const run = stopped.ledger.listRuns({ source: 'chat', limit: 10 }).find((row) => row.id === 'c-work-203');
       expect(run?.status).toBe('canceled');
     } finally {
       await stopped.cleanup();

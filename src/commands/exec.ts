@@ -2,6 +2,7 @@ import path from 'node:path';
 import { expandHome, identifierIssueRef, projectRef, type AgentConfig, type InstanceConfig } from '../config/schema.js';
 import { AcpSessionStore } from '../acp/sessions.js';
 import { agentFromOverride, resolvePreset } from '../acp/presets.js';
+import { localRunId, newRunId } from '../ledger/runs.js';
 import {
   DEFAULT_LEASE_TTL_MS,
   LEASE_RENEW_INTERVAL_MS,
@@ -91,9 +92,11 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
 
   // The run row is created before the workspace so its id can own the issue
   // lease for the whole run, exactly like a scheduler claim; the backend
-  // below executes with both leases held.
+  // below executes with both leases held. The id is namespaced by source
+  // and instance like every other local run id.
   const attempt = ledger.listRuns({ issueRef, limit: 1000 }).length + 1;
   const run = ledger.createRun({
+    id: localRunId('manual', instance.name, newRunId()),
     issueRef,
     source: 'manual',
     trigger: 'exec',

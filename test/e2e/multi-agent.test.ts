@@ -74,8 +74,8 @@ describe('e2e multi-agent delegation', () => {
     expect(summary.instances[0]!.agents.every((agent) => agent.counts.claimed === 1)).toBe(true);
 
     // Each run executed with its agent's env and is attributed in the ledger.
-    const runA = harness.ledger.getRun('run_a');
-    const runB = harness.ledger.getRun('run_b');
+    const runA = harness.ledger.getRun('q-work-run_a');
+    const runB = harness.ledger.getRun('q-work-run_b');
     expect(runA?.agent).toBe('claude-primary');
     expect(runA?.acpSessionId).toBe('sess-agent-a');
     expect(runB?.agent).toBe('codex-reviewer');
@@ -105,7 +105,7 @@ describe('e2e multi-agent delegation', () => {
     // Agent A's queue pass must not take agent B's run; only B claims it.
     const summary = await harness.runOnce();
     expect(summary.instances[0]!.counts).toMatchObject({ claimed: 1, succeeded: 1 });
-    const run = harness.ledger.getRun('run_c');
+    const run = harness.ledger.getRun('q-work-run_c');
     expect(run?.agent).toBe('codex-reviewer');
     expect(server.queueResultKeys.get('run_c')).toBe('key-b');
   });
@@ -136,6 +136,44 @@ describe('e2e multi-agent delegation', () => {
     expect(runs).toHaveLength(1);
     expect(runs[0]!.agent).toBe('claude-primary');
     expect(server.chatResults.get('501')!['status']).toBe('success');
+  });
+
+  it('an agent switch mid-thread starts a fresh session, never the other agent\u2019s', async () => {
+    server.meByKey.set('key-a', { id: 'user-a', name: 'Agent A' });
+    server.meByKey.set('key-b', { id: 'user-b', name: 'Agent B' });
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { queue: true, chat: true },
+      agents: [
+        // A's runs use a fixed session id; B leaves session/new to the
+        // fake agent, so a fresh B session is distinguishable.
+        { name: 'claude-primary', apiKey: 'key-a', env: { FAKE_ACP_SESSION_ID: 'sess-agent-a' } },
+        { name: 'codex-reviewer', apiKey: 'key-b' },
+      ],
+    });
+
+    // Claude answers thread-15 first and binds its session. (The thread id is
+    // unique in this file: chat worktrees are named after it and the repo is
+    // shared across this suite's harnesses.)
+    server.enqueueChatMessage({ id: 511, threadId: 'thread-switch', apiKey: 'key-a' });
+    await harness.runOnce();
+    const claudeRun = harness.ledger.listRuns({ source: 'chat', limit: 10 }).find((row) => row.id === 'c-work-511');
+    expect(claudeRun?.acpSessionId).toBe('sess-agent-a');
+    expect(harness.ledger.chatThreads.get('thread-switch')).toMatchObject({ acpSessionId: 'sess-agent-a', agent: 'claude-primary' });
+
+    // Codex takes the next message on the same thread. Chat refuses the
+    // stored session (wrong agent) and that refusal is final: the run must
+    // start a fresh session, not load claude's.
+    server.enqueueChatMessage({ id: 512, threadId: 'thread-switch', apiKey: 'key-b' });
+    await harness.runOnce();
+
+    const codexRun = harness.ledger.listRuns({ source: 'chat', limit: 10 }).find((row) => row.id === 'c-work-512');
+    expect(codexRun?.agent).toBe('codex-reviewer');
+    expect(codexRun?.acpSessionId).not.toBe('sess-agent-a');
+    expect(codexRun?.acpSessionId).toMatch(/^fake-sess-/);
+    // The thread rebinds to codex's fresh session after the report.
+    expect(harness.ledger.chatThreads.get('thread-switch')!.acpSessionId).toBe(codexRun?.acpSessionId);
   });
 
   describe('board delegation-first eligibility', () => {

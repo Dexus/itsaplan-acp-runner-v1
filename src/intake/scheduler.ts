@@ -113,6 +113,8 @@ interface AgentRunner {
   ledger: Ledger;
   logger: Logger;
   machine: string;
+  /** Per-agent run cap; mirrors the gate limit. */
+  limit: number;
   gate: Semaphore;
   /** Shared instance-level cap (`intake.concurrency`); null when uncapped. */
   instanceGate: Semaphore | null;
@@ -121,6 +123,8 @@ interface AgentRunner {
   sessions: AcpSessionStore;
   /** Per-API-key worklog clients (queue key, board key). */
   worklogClients: Map<string, TrackerClient>;
+  /** Launched-but-unfinished runs; paces concurrent claim loops. */
+  inFlight: Set<Promise<void>>;
   counts: SchedulerRunCounts;
 }
 
@@ -147,7 +151,7 @@ class Semaphore {
   private active = 0;
   private readonly waiters: Array<() => void> = [];
 
-  constructor(private readonly limit: number) {}
+  constructor(readonly limit: number) {}
 
   async acquire(signal?: AbortSignal): Promise<boolean> {
     if (this.active < this.limit) {
@@ -519,6 +523,7 @@ export class Scheduler {
 
     const agents: AgentRunner[] = instance.agents.map((agent) => {
       const agentLogger = logger.child({ agent: agent.name });
+      const limit = Math.max(1, agent.concurrency ?? instance.intake.queue.concurrency);
       const runner: AgentRunner = {
         instance,
         agent,
@@ -526,10 +531,12 @@ export class Scheduler {
         ledger: this.ledger,
         logger: agentLogger,
         machine,
-        gate: new Semaphore(Math.max(1, agent.concurrency ?? instance.intake.queue.concurrency)),
+        limit,
+        gate: new Semaphore(limit),
         instanceGate,
         sessions,
         worklogClients,
+        inFlight: new Set(),
         counts: { claimed: 0, started: 0, succeeded: 0, failed: 0, canceled: 0, dropped: 0 },
       };
       if (instance.intake.queue.enabled && agent.apiKey !== undefined) {
@@ -644,7 +651,9 @@ export class Scheduler {
           releaseFirstPass = resolve;
         }),
       );
-      queueLoops.push(this.loopSource(runner, () => agent, agent.queueIntake, 0, releaseFirstPass));
+      queueLoops.push(
+        this.loopSource(runner, () => agent, agent.queueIntake, 0, releaseFirstPass, true),
+      );
     }
     const firstPass = Promise.all(firstPassPromises);
 
@@ -658,7 +667,7 @@ export class Scheduler {
       }
       for (const agent of runner.agents) {
         if (agent.chatIntake) {
-          loops.push(this.loopSource(runner, () => agent, agent.chatIntake, 0));
+          loops.push(this.loopSource(runner, () => agent, agent.chatIntake, 0, undefined, true));
         }
       }
       await Promise.all(loops);
@@ -717,6 +726,7 @@ export class Scheduler {
     intake: Intake,
     intervalMs: number,
     firstPassDone?: () => void,
+    concurrent = false,
   ): Promise<void> {
     const signal = this.claimController.signal;
     let firstPending = firstPassDone !== undefined;
@@ -726,6 +736,14 @@ export class Scheduler {
       firstPassDone?.();
     };
     while (!signal.aborted) {
+      // A concurrent loop keeps claiming while capacity remains and paces
+      // itself on its own in-flight work instead of awaiting each run; a
+      // serial loop (the one board scanner) awaits every claim it takes.
+      if (concurrent && !this.hasCapacity(runner, pick(null))) {
+        await this.waitForCapacity(runner, pick(null), signal);
+        if (signal.aborted) break;
+        continue;
+      }
       let task: RunTask | null = null;
       try {
         task = await intake.next(signal);
@@ -737,15 +755,19 @@ export class Scheduler {
         continue;
       }
       if (task) {
-        try {
-          await this.processTask(runner, pick(task), intake, task, markFirstPass);
-        } catch (error) {
-          markFirstPass();
-          runner.logger.error('task processing failed', {
-            source: intake.source,
-            runId: task.runId,
-            error,
-          });
+        if (concurrent) {
+          this.launchTask(runner, pick(task), intake, task, markFirstPass);
+        } else {
+          try {
+            await this.processTask(runner, pick(task), intake, task, markFirstPass);
+          } catch (error) {
+            markFirstPass();
+            runner.logger.error('task processing failed', {
+              source: intake.source,
+              runId: task.runId,
+              error,
+            });
+          }
         }
       } else {
         markFirstPass();
@@ -758,6 +780,73 @@ export class Scheduler {
       }
     }
     markFirstPass();
+  }
+
+  /**
+   * True while the agent still has a free slot (its own limit and the
+   * instance cap). Counted from launched runs, not gate internals: a claim
+   * parks on the issue lease before it ever reaches the gate.
+   */
+  private hasCapacity(runner: InstanceRunner, agent: AgentRunner): boolean {
+    const instanceUsed = runner.agents.reduce((total, other) => total + other.inFlight.size, 0);
+    const instanceLimit = runner.instance.intake.concurrency;
+    if (instanceLimit !== undefined && instanceUsed >= Math.max(1, instanceLimit)) return false;
+    return agent.inFlight.size < agent.limit;
+  }
+
+  /** Wait until one in-flight run settles (or the claim signal aborts). */
+  private async waitForCapacity(runner: InstanceRunner, agent: AgentRunner, signal: AbortSignal): Promise<void> {
+    if (agent.inFlight.size === 0) {
+      // Instance cap reached by other agents: wait for any of their runs.
+      const any = runner.agents.flatMap((other) => [...other.inFlight]);
+      if (any.length === 0) return;
+      await this.raceInFlight(any, signal);
+      return;
+    }
+    await this.raceInFlight([...agent.inFlight], signal);
+  }
+
+  private async raceInFlight(promises: Array<Promise<void>>, signal: AbortSignal): Promise<void> {
+    if (promises.length === 0) return;
+    const onAbort = (): void => resolveAbort();
+    let resolveAbort!: () => void;
+    const aborted = new Promise<void>((resolve) => {
+      resolveAbort = resolve;
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      await Promise.race([aborted, ...promises]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /** Run one claimed task without awaiting it; tracked until it settles. */
+  private launchTask(
+    runner: InstanceRunner,
+    agent: AgentRunner,
+    intake: Intake,
+    task: RunTask,
+    afterLease?: () => void,
+  ): void {
+    const promise = this.processTask(runner, agent, intake, task, afterLease).catch((error) => {
+      agent.logger.error('task processing failed', {
+        source: intake.source,
+        runId: task.runId,
+        error,
+      });
+      // The first-pass gate must not hang on a claim that never reached its
+      // issue lease.
+      afterLease?.();
+    });
+    agent.inFlight.add(promise);
+    void promise.finally(() => {
+      agent.inFlight.delete(promise);
+    });
   }
 
   // --- one task --------------------------------------------------------------
@@ -791,6 +880,7 @@ export class Scheduler {
     let worktreeResource: string | null = null;
     let slotAcquired = false;
     let instanceSlotAcquired = false;
+    let finished = false;
 
     try {
       const issueRef = this.issueRefFor(runner.instance, task);
@@ -866,6 +956,13 @@ export class Scheduler {
       }
       worktreeLeaseHeld = true;
 
+      // A previous attempt on this run id may have left its result file in
+      // the reused worktree; without this deletion a redelivered attempt
+      // would report the stale file as its own success.
+      await fs
+        .rm(path.join(workspace.path, resultFilePath(task.runId)), { force: true })
+        .catch(() => {});
+
       handle.started = true;
       runner.counts.started += 1;
       this.ledger.updateRun(run.id, {
@@ -919,6 +1016,31 @@ export class Scheduler {
       workspace = { ...workspace, pushed: pushed.pushed };
 
       await this.finishTask(instanceRunner, runner, intake, task, run, outcome, workspace, log);
+      finished = true;
+    } catch (error) {
+      // A crash between the run's start and its report must not strand the
+      // row in `running` holding the issue lease: finish it as failed (or
+      // canceled when we are shutting down) so the next pass can retry.
+      if (!finished && handle.started) {
+        const message = error instanceof Error ? error.message : String(error);
+        log.error('task processing crashed; failing the run', { error: message });
+        const outcome: RunOutcome = {
+          status: runSignal.aborted ? 'canceled' : 'failed',
+          summary: `runner error: ${message}`,
+          checks: [],
+          prs: [],
+          commits: [],
+          error: message,
+        };
+        const row = this.ledger.getRun(task.runId);
+        if (row !== null) {
+          await this.finishTask(instanceRunner, runner, intake, task, row, outcome, null, log).catch(() => {});
+        }
+      } else {
+        // Before the run started there is nothing to reconcile; keep the
+        // failure visible instead of silently swallowing it.
+        log.error('task processing failed before the run started', { error });
+      }
     } finally {
       heartbeat.stop();
       this.active.delete(task.runId);
@@ -1108,8 +1230,11 @@ export class Scheduler {
   }
 
   private priorSession(runner: AgentRunner, task: RunTask, issueRef: string): string | null {
-    if (task.chat?.sessionId) return task.chat.sessionId;
-    if (task.chat) return runner.sessions.chatSession(task.chat.threadId);
+    // Chat resolved the session for this thread — including a refusal
+    // (null, a stored session that belongs to another agent). That answer
+    // is final; falling back to the stored row would resume the session
+    // chat just refused.
+    if (task.chat) return task.chat.sessionId;
     if (task.issue) return runner.sessions.issueSession(issueRef, runner.agentName);
     return null;
   }
@@ -1263,7 +1388,9 @@ export class Scheduler {
         runner.logger.warn('chat failure report failed', { runId: task.runId, error });
       }
     } else if (task.source === 'board') {
-      this.ledger.updateRun(task.runId, { status: 'canceled', endedAt: this.now(), error: reason });
+      // Never mark a dropped board claim canceled: dedupe would skip the
+      // issue forever. Delete the pending row so the next scan re-runs it.
+      this.ledger.deleteRun(task.runId);
     } else {
       // Queue: drop the claim; the server redelivers after its timeout.
       runner.logger.debug('dropping queue claim', { runId: task.runId, reason });
@@ -1299,7 +1426,8 @@ export class Scheduler {
       return;
     }
     const entry = worklogEntry({
-      runId: task.runId,
+      // The note travels to the server: name the run the server knows.
+      runId: task.serverId ?? task.runId,
       agent: runner.agentName,
       status,
       startedAt,

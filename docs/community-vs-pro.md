@@ -31,7 +31,7 @@ external agents. `doctor` tells you what works before you commit to a mode.
 ## Verifying an instance
 
 ```sh
-ITSAPLAN_API_KEY=… ITSAPLAN_QUEUE_KEY=… itsaplan-acp doctor --json
+ITSAPLAN_AGENT_KEY=… itsaplan-acp doctor --json
 itsaplan-acp run --once --json
 ```
 

@@ -356,7 +356,7 @@ describe('QueueIntake trace events', () => {
     await intake.progress(task, { type: 'status', data: { sessionId: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d' }, at: 1 });
     await intake.progress(task, { type: 'message', text: 'Working', at: 2 });
     await waitFor(() => closed.length === 1);
-    expect(closed).toEqual(['123']);
+    expect(closed).toEqual(['q-work-123']);
     expect(eventRequests(server)).toHaveLength(1);
 
     // Nothing after the server closed the run.

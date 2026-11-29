@@ -66,7 +66,9 @@ describe('QueueIntake', () => {
     const task = await intake.next(new AbortController().signal);
 
     expect(task).toEqual({
-      runId: '123',
+      // Local id: namespaced by source and instance, never the raw server id.
+      runId: 'q-work-123',
+      serverId: '123',
       source: 'queue',
       instanceName: 'work',
       projectRef: 'APP',
@@ -149,7 +151,8 @@ describe('QueueIntake', () => {
 
     const intake = makeIntake(server);
     const task = await intake.next(new AbortController().signal);
-    expect(task!.runId).toBe('123');
+    expect(task!.runId).toBe('q-work-123');
+    expect(task!.serverId).toBe('123');
     expect(server.count('/agent-runs/claim')).toBe(2);
   });
 
@@ -165,7 +168,8 @@ describe('QueueIntake', () => {
     const intake = makeIntake(server, { retry: { maxRetries: 5, baseDelayMs: 10_000, maxDelayMs: 30_000, jitter: false } });
     const started = Date.now();
     const task = await intake.next(new AbortController().signal);
-    expect(task!.runId).toBe('123');
+    expect(task!.runId).toBe('q-work-123');
+    expect(task!.serverId).toBe('123');
     expect(Date.now() - started).toBeLessThan(9_000);
     expect(server.count('/agent-runs/claim')).toBe(2);
   });

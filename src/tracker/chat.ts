@@ -1,5 +1,7 @@
 import type { RunEvent, RunOutcome, RunSource, RunTask } from '../backends/types.js';
 import type { HeartbeatResult, Intake, IntakeFactoryContext } from '../intake/types.js';
+import { FINAL_REPORT_DEADLINE_MS } from '../intake/types.js';
+import { localRunId } from '../ledger/runs.js';
 import {
   AgUiStream,
   reportToChat,
@@ -110,7 +112,11 @@ interface ChatRunState {
   stream: AgUiStream | null;
   /** Redacts streamed message text, holding back split-secret prefixes. */
   gate: StreamTextRedactor;
+  /** A permanent client error on events disabled the stream for this run. */
+  disabled: boolean;
   closed: boolean;
+  /** Bounded signal for the final report; replaces the aborted claim signal. */
+  reportSignal?: AbortSignal;
   resultSent: boolean;
   lastUsage: Record<string, unknown> | undefined;
   errorText: string | undefined;
@@ -246,11 +252,15 @@ export class ChatIntake implements Intake {
     const message = extractChatMessage(payload);
     if (message === null) return null;
 
-    const runId = String(message.id);
+    const serverId = String(message.id);
+    // Local id: a chat message id 1 and a queue run id 1 must never share a
+    // ledger row, lease, or result file. Server routes keep `serverId`.
+    const runId = localRunId('chat', this.instanceName, serverId);
     this.runs.delete(runId);
     const threadId = message.threadId;
     const task: RunTask = {
       runId,
+      serverId,
       source: 'chat',
       instanceName: this.instanceName,
       projectRef: this.projectRef,
@@ -269,7 +279,7 @@ export class ChatIntake implements Intake {
 
   /** `POST /agent-chats/{id}/heartbeat` -> `{ canceled }`; marks the run closed on true. */
   async heartbeat(task: RunTask): Promise<HeartbeatResult> {
-    const route = `/agent-chats/${encodeURIComponent(task.runId)}/heartbeat`;
+    const route = `/agent-chats/${encodeURIComponent(this.serverIdFor(task))}/heartbeat`;
     const payload = await this.post<unknown>(route, {}, { signal: this.contextSignal });
     if (isCanceledPayload(payload)) {
       this.markClosed(this.stateFor(task), 'heartbeat');
@@ -287,6 +297,21 @@ export class ChatIntake implements Intake {
     const state = this.stateFor(task);
     if (state.closed || state.resultSent) return;
 
+    // The claim signal is aborted on shutdown exactly when this final report
+    // must still go out; give the report its own bounded deadline instead.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FINAL_REPORT_DEADLINE_MS);
+    timer.unref?.();
+    state.reportSignal = controller.signal;
+    try {
+      await this.deliverResult(task, state, outcome);
+    } finally {
+      clearTimeout(timer);
+      state.reportSignal = undefined;
+    }
+  }
+
+  private async deliverResult(task: RunTask, state: ChatRunState, outcome: RunOutcome): Promise<void> {
     const threadId = task.chat?.threadId;
     const outcomeSession = typeof outcome.sessionId === 'string' && outcome.sessionId !== '' ? outcome.sessionId : null;
     if (threadId !== undefined && outcomeSession !== null) {
@@ -326,17 +351,25 @@ export class ChatIntake implements Intake {
     if (error !== undefined) result.error = error;
     if (state.lastUsage !== undefined) result.usage = state.lastUsage;
     await reportToChat(
-      (route, body) => this.post<unknown>(route, body, { signal: this.contextSignal }),
-      task.runId,
+      (route, body) => this.post<unknown>(route, body, { signal: state.reportSignal ?? this.contextSignal }),
+      this.serverIdFor(task),
       result,
     );
     state.resultSent = true;
     this.logger.info('reported chat result', { runId: task.runId, status: result.status });
   }
 
-  /** Chat has nothing to release server-side; drop local run state. */
+  /**
+   * Chat has nothing to release server-side; drop local run state. The
+   * stream must close too: a batch parked by a failed flush would otherwise
+   * re-arm the flush timer forever after the run settled.
+   */
   async release(task: RunTask): Promise<void> {
-    this.runs.delete(task.runId);
+    const state = this.runs.get(task.runId);
+    if (state !== undefined) {
+      state.stream?.close();
+      this.runs.delete(task.runId);
+    }
   }
 
   /**
@@ -350,7 +383,7 @@ export class ChatIntake implements Intake {
    */
   async progress(task: RunTask, event: RunEvent): Promise<void> {
     const state = this.stateFor(task);
-    if (state.closed || state.resultSent) return;
+    if (state.closed || state.disabled || state.resultSent) return;
     if (event.type === 'message') {
       // Streamed text goes through the gate so a secret split across two
       // message chunks is never sent in reassemblable pieces.
@@ -397,6 +430,7 @@ export class ChatIntake implements Intake {
         task,
         stream: null,
         gate: new StreamTextRedactor(this.secrets),
+        disabled: false,
         closed: false,
         resultSent: false,
         lastUsage: undefined,
@@ -409,17 +443,16 @@ export class ChatIntake implements Intake {
 
   private streamFor(state: ChatRunState): AgUiStream {
     if (state.stream !== null) return state.stream;
+    // The wire shows the server message id; local state and the result file
+    // stay keyed by the local id.
+    const serverId = this.serverIdFor(state.task);
     const stream = new AgUiStream({
       threadId: state.task.chat?.threadId ?? '',
-      runId: state.task.runId,
+      runId: serverId,
       sessionId: state.task.chat?.sessionId ?? null,
       send: (batch) => this.sendEvents(state, batch),
       flushIntervalMs: this.flushIntervalMs,
-      onSendError: (error) =>
-        this.logger.debug('chat events post failed; batch kept for replay', {
-          runId: state.task.runId,
-          error: error instanceof Error ? error.message : String(error),
-        }),
+      onSendError: (error) => this.onEventsSendError(state, error),
       onServerCancel: () => this.markClosed(state, 'events'),
     });
     state.stream = stream;
@@ -428,11 +461,41 @@ export class ChatIntake implements Intake {
 
   /** Post one AG-UI batch. No inline retry: failures are replayed by the stream. */
   private async sendEvents(state: ChatRunState, batch: AgUiBatch): Promise<AgUiSendOutcome> {
-    const route = `/agent-chats/${encodeURIComponent(state.task.runId)}/events`;
+    const route = `/agent-chats/${encodeURIComponent(this.serverIdFor(state.task))}/events`;
     const body: Record<string, unknown> = { events: batch.events };
     if (batch.sessionId !== undefined) body['sessionId'] = batch.sessionId;
-    const payload = await this.client.post<unknown>(route, body, { signal: this.contextSignal });
+    // The final flush runs under the report deadline, not the claim signal.
+    const payload = await this.client.post<unknown>(route, body, {
+      signal: state.reportSignal ?? this.contextSignal,
+    });
     return { canceled: isCanceledPayload(payload) ? true : undefined };
+  }
+
+  /**
+   * Classify a failed events post, mirroring the queue trace policy:
+   * transient failures (408/429/5xx/network) keep the batch for replay; any
+   * other 4xx is permanent, so the stream is disabled and its flush timer
+   * stops instead of re-arming forever.
+   */
+  private onEventsSendError(state: ChatRunState, error: unknown): void {
+    const runId = state.task.runId;
+    if (error instanceof ItsaplanApiError) {
+      const status = error.status;
+      if (status === 408 || status === 429 || status >= 500 || status === 0) {
+        this.logger.debug('chat events post failed; batch kept for replay', { runId, status });
+        return;
+      }
+      if (!state.disabled) {
+        state.disabled = true;
+        state.stream?.close();
+        this.logger.info('chat events rejected; disabling the stream for this run', { runId, status });
+      }
+      return;
+    }
+    this.logger.debug('chat events post failed; batch kept for replay', {
+      runId,
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
 
   private markClosed(state: ChatRunState, via: string): void {
@@ -445,6 +508,11 @@ export class ChatIntake implements Intake {
 
   private redact(text: string): string {
     return redactSecrets(text, this.secrets);
+  }
+
+  /** The server-side message id: every server route speaks it, never the local id. */
+  private serverIdFor(task: RunTask): string {
+    return task.serverId ?? task.runId;
   }
 
   private delayFor(retryIndex: number): number {

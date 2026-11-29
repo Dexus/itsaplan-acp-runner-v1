@@ -280,8 +280,8 @@ describe('exec command (E2E with the fake agent)', () => {
         const issue = ledger.leases.get(issueLease);
         const tree = ledger.leases.get(worktreeLease);
         if (issue !== null && tree !== null) {
-          expect(issue.runId).toMatch(/^run_/);
-          expect(tree.runId).toMatch(/^run_/);
+          expect(issue.runId).toMatch(/^m-test-run_/);
+          expect(tree.runId).toMatch(/^m-test-run_/);
           seen = true;
           break;
         }

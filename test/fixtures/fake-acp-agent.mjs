@@ -13,6 +13,7 @@
  *   tool-calls         emits tool_call + tool_call_update + usage_update
  *   plan               emits a plan update
  *   silent             no updates, just end_turn
+ *   hang-init          never answers initialize (deadline/abort tests)
  *
  * Extra env knobs:
  *   FAKE_ACP_TARGET       path used by permission mode (default: inside cwd)
@@ -111,7 +112,8 @@ function doWork(sessionId, promptText) {
   messageChunk(sessionId, `Fake agent working in ${cwd}.\n`);
 
   const identifier = /^# Agent handoff — (.+)$/m.exec(promptText)?.[1] ?? 'unknown-issue';
-  const runId = /^- Run: `(run_[0-9A-Za-z-]+)`/m.exec(promptText)?.[1];
+  // Local run ids are `<source-prefix>-<instance>-<serverId>` shaped.
+  const runId = /^- Run: `([0-9A-Za-z._-]+)`/m.exec(promptText)?.[1];
 
   // Edit a file in the worktree (best-effort).
   const filePath = path.join(cwd, 'fake-agent.txt');
@@ -304,6 +306,7 @@ rl.on('line', (line) => {
 
   switch (method) {
     case 'initialize': {
+      if (MODE === 'hang-init') return; // stay silent; the runner must kill us
       respond(id, {
         protocolVersion: 1,
         agentCapabilities: { loadSession: MODE !== 'no-load' },

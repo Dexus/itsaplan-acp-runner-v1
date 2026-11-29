@@ -128,6 +128,10 @@ export class Ledger {
     return this.runs.markCancelRequested(id);
   }
 
+  deleteRun(id: string): boolean {
+    return this.runs.delete(id);
+  }
+
   // --- leases -------------------------------------------------------------
 
   acquireLease(resource: string, runId: string, options: LeaseOptions = {}): boolean {
@@ -202,7 +206,7 @@ export class Ledger {
 export { migrate, schemaVersion, LEDGER_SCHEMA_VERSION } from './migrations.js';
 export * from './types.js';
 export { IssuesRepository } from './issues.js';
-export { RunsRepository, newRunId } from './runs.js';
+export { RunsRepository, newRunId, localRunId, serverRunIdFromLocal } from './runs.js';
 export { LeasesRepository, DEFAULT_LEASE_TTL_MS, LEASE_RENEW_INTERVAL_MS } from './leases.js';
 export { EventsRepository } from './events.js';
 export { ChatThreadsRepository } from './chat.js';

@@ -196,7 +196,9 @@ describe('ChatIntake', () => {
     const task = await intake.next(new AbortController().signal);
 
     expect(task).toEqual({
-      runId: '501',
+      // Local id: namespaced by source and instance, never the raw server id.
+      runId: 'c-work-501',
+      serverId: '501',
       source: 'chat',
       instanceName: 'work',
       projectRef: 'work/APP',
@@ -549,5 +551,59 @@ describe('ChatIntake', () => {
     // Prompt-abort, not the 35s long-poll timeout: a generous bound that
     // still proves the claim did not hang until the server responded.
     expect(Date.now() - startedAt).toBeLessThan(10_000);
+  });
+
+  it('stops event retries when release closes the stream', async () => {
+    server.on('/agent-chats/claim', (_request, response) =>
+      respondJson(response, 200, chatMessage(161, 'thread-16', 'flaky stream', null)),
+    );
+    server.on('/agent-chats/161/events', (_request, response) => respondJson(response, 500, { error: 'boom' }));
+    server.on('/agent-chats/161/result', (_request, response) => respondJson(response, 200, { ok: true }));
+
+    const intake = makeIntake(server, ledger, { flushIntervalMs: 20 });
+    const task = (await intake.next(new AbortController().signal))!;
+
+    await intake.progress(task, { type: 'message', text: 'Part one.', at: 1 });
+    // The parked batch retries on the flush timer.
+    await waitFor(() => server.count('/agent-chats/161/events') >= 2);
+
+    // Release closes the stream; no further POSTs may leave.
+    await intake.release(task);
+    const settled = server.count('/agent-chats/161/events');
+    await delay(150);
+    expect(server.count('/agent-chats/161/events')).toBe(settled);
+  });
+
+  it('disables the stream on a permanent 4xx events response', async () => {
+    server.on('/agent-chats/claim', (_request, response) =>
+      respondJson(response, 200, chatMessage(171, 'thread-17', 'rejected stream', null)),
+    );
+    server.on('/agent-chats/171/events', (_request, response) =>
+      respondJson(response, 400, { error: 'bad request' }),
+    );
+    server.on('/agent-chats/171/result', (_request, response) => respondJson(response, 200, { ok: true }));
+
+    const intake = makeIntake(server, ledger, { flushIntervalMs: 20 });
+    const task = (await intake.next(new AbortController().signal))!;
+
+    await intake.progress(task, { type: 'message', text: 'Never lands.', at: 1 });
+    await waitFor(() => server.count('/agent-chats/171/events') === 1);
+
+    // The 400 disabled the stream for this run: no retries, later events
+    // ignored — but the run itself still reports its result.
+    await intake.progress(task, { type: 'message', text: 'Also ignored.', at: 2 });
+    await delay(150);
+    expect(server.count('/agent-chats/171/events')).toBe(1);
+
+    await intake.report(task, {
+      status: 'success',
+      summary: 'done',
+      checks: [],
+      prs: [],
+      commits: [],
+      sessionId: 'acp-s1',
+    });
+    expect(server.last('/agent-chats/171/result').json()).toMatchObject({ status: 'success' });
+    await intake.release(task);
   });
 });

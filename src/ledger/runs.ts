@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { sanitizePathSegment } from '../config/schema.js';
+import type { RunSource } from '../backends/types.js';
 import type { CreateRunInput, RunDbStatus, RunFilter, RunRecord, UpdateRunPatch } from './types.js';
 
 interface RunRow {
@@ -44,6 +46,33 @@ function toRecord(row: RunRow): RunRecord {
 
 export function newRunId(): string {
   return `run_${randomUUID()}`;
+}
+
+const SOURCE_PREFIXES: Record<RunSource, string> = {
+  queue: 'q',
+  chat: 'c',
+  board: 'b',
+  manual: 'm',
+};
+
+/**
+ * Ledger run id scoped by source and instance: `q-<instance>-<serverId>`.
+ * Server ids collide across intakes and instances (queue run 1 vs chat
+ * message 1), while ledger rows, leases, and result files share one space.
+ * Server routes keep the raw server id (`serverRunIdFromLocal` inverts this).
+ */
+export function localRunId(source: RunSource, instanceName: string, serverId: string): string {
+  return `${SOURCE_PREFIXES[source]}-${sanitizePathSegment(instanceName)}-${sanitizePathSegment(serverId)}`;
+}
+
+/**
+ * The server-side run/message id behind a `localRunId`, for the routes that
+ * still speak it (result, heartbeat, events, cancel, trace). Rows written
+ * before namespacing (or by other tools) pass through unchanged.
+ */
+export function serverRunIdFromLocal(runId: string, source: RunSource, instanceName: string): string {
+  const head = `${SOURCE_PREFIXES[source]}-${sanitizePathSegment(instanceName)}-`;
+  return runId.startsWith(head) ? runId.slice(head.length) : runId;
 }
 
 export class RunsRepository {
@@ -134,6 +163,12 @@ export class RunsRepository {
 
   markCancelRequested(id: string): boolean {
     const result = this.db.prepare('UPDATE runs SET cancel_requested = 1 WHERE id = ?').run(id);
+    return Number(result.changes) > 0;
+  }
+
+  /** Delete a run row (events cascade). A dropped board claim uses this so dedupe can re-run the issue. */
+  delete(id: string): boolean {
+    const result = this.db.prepare('DELETE FROM runs WHERE id = ?').run(id);
     return Number(result.changes) > 0;
   }
 

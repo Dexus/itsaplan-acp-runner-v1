@@ -32,3 +32,10 @@ export interface IntakeFactoryContext {
 }
 
 export type IntakeFactory = (context: IntakeFactoryContext) => Intake;
+
+/**
+ * Deadline for a final result POST. The claim signal is aborted on shutdown,
+ * so the last report gets this bounded signal of its own instead — the
+ * server still receives the canceled/failed result while the runner exits.
+ */
+export const FINAL_REPORT_DEADLINE_MS = 10_000;

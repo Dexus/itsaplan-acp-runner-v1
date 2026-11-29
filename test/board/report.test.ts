@@ -190,6 +190,20 @@ describe('reportToBoard', () => {
     expect(server.issues.find((issue) => issue.id === 1)?.columnId).toBe(2);
   });
 
+  it('redacts the comment body with the configured secret set', async () => {
+    const server = await startServer({ columns: COLUMNS, issues: [{ id: 1, identifier: 'APP-1' }] });
+    const secret = 'sk-live-boardsecret01';
+    const leaky = outcome();
+    leaky.summary = `Fixed it using token ${secret}.`;
+    leaky.error = `agent echoed ${secret}`;
+
+    await reportToBoard(contextFor(server, { secrets: [secret] }), leaky);
+
+    const body = server.commentBodies(1)[0]!;
+    expect(body).not.toContain(secret);
+    expect(body).toContain('[REDACTED]');
+  });
+
   it('moves the issue to the configured column on success and re-reads it', async () => {
     const server = await startServer({
       columns: COLUMNS,

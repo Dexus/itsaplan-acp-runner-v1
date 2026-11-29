@@ -104,4 +104,42 @@ describe('e2e board intake', () => {
     expect(bodies[0]).toContain('status=failed');
     expect(server.boardIssue(1)?.columnId).toBe('col-1');
   });
+
+  it('with default (empty) columns, its own success move does not re-run the issue', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { board: true },
+      // Empty columns + delegation-first: every open column is eligible, so
+      // only the dedupe hash can stop a re-run of the moved issue.
+      columns: [],
+      labels: [],
+      moveTo: 'In Review',
+    });
+    // The default agent key resolves to /me user id 1; the issue is assigned
+    // to that agent.
+    server.setBoardIssues([
+      {
+        id: 2,
+        identifier: 'APP-2',
+        title: 'Default columns issue',
+        columnId: 'col-1',
+        assigneeUserId: '1',
+        updatedAt: UPDATED_AT,
+      },
+    ]);
+
+    const first = await harness.runOnce();
+    expect(first.instances[0]!.counts).toMatchObject({ claimed: 1, started: 1, succeeded: 1 });
+    // The runner moved the issue to the review column.
+    expect(server.boardIssue(2)?.columnId).toBe('col-2');
+
+    // The move is baseline in the ledger: the second scan sees an unchanged
+    // hash and a successful last run, so the issue runs exactly once even
+    // though every open column is eligible.
+    const second = await harness.runOnce();
+    expect(second.instances[0]!.counts.claimed).toBe(0);
+    expect(harness.ledger.listRuns({ issueRef: 'work/APP:2', limit: 10 })).toHaveLength(1);
+    expect(server.commentBodies(2)).toHaveLength(1);
+  });
 });

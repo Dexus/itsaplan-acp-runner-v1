@@ -171,3 +171,111 @@ describe('e2e instance-level concurrency cap', () => {
     }
   });
 });
+
+/**
+ * Per-agent concurrency actually overlaps runs: the queue loop keeps
+ * claiming while the agent has free slots and runs claims without awaiting
+ * them. Concurrency 1 serializes; `--once` keeps its one-claim semantics.
+ */
+describe('e2e per-agent queue concurrency', () => {
+  let server: FakeItsaplanServer;
+  let remote: RemoteRepo;
+  let harness: Harness;
+
+  beforeAll(async () => {
+    server = new FakeItsaplanServer();
+    await server.start();
+    remote = await makeRemoteRepo();
+  });
+
+  afterAll(async () => {
+    await server.stop();
+    await remote.cleanup();
+  });
+
+  afterEach(async () => {
+    await harness?.cleanup();
+    server.queueResults.clear();
+    server.queueResultKeys.clear();
+    server.queueEvents.clear();
+    server.worklogs.clear();
+    server.comments.clear();
+    server.requests.length = 0;
+    delete process.env.FAKE_ACP_DELAY_MS;
+  });
+
+  async function runTwoQueueRuns(runA: string, runB: string, issues: [number, number]): Promise<void> {
+    server.enqueueRun({ id: runA, issueId: issues[0], issueIdentifier: `APP-${issues[0]}` });
+    server.enqueueRun({ id: runB, issueId: issues[1], issueIdentifier: `APP-${issues[1]}` });
+
+    const scheduler = harness.buildScheduler({ once: false, heartbeatIntervalMs: 2_000 });
+    const done = scheduler.run();
+    await waitFor(
+      () =>
+        server.queueResults.has(runA) &&
+        server.queueResults.has(runB) &&
+        harness.ledger.listRuns({ limit: 10 }).filter((run) => run.status === 'success').length >= 2,
+      60_000,
+      100,
+    );
+    scheduler.stop();
+    await done;
+  }
+
+  function successIntervals(): Array<{ startedAt: number; endedAt: number }> {
+    return harness.ledger
+      .listRuns({ limit: 10 })
+      .filter((run) => run.status === 'success')
+      .map((run) => ({ startedAt: run.startedAt ?? 0, endedAt: run.endedAt ?? 0 }));
+  }
+
+  it('overlaps two queued runs for ONE agent with concurrency 2', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { queue: true },
+      concurrency: 2,
+    });
+    process.env.FAKE_ACP_DELAY_MS = '700';
+    await runTwoQueueRuns('run_ov_a', 'run_ov_b', [1, 2]);
+
+    const intervals = successIntervals();
+    expect(intervals).toHaveLength(2);
+    const [first, second] = intervals.sort((a, b) => a.startedAt - b.startedAt);
+    // Both runs held slots at the same time: the second started before the
+    // first ended.
+    expect(second!.startedAt).toBeLessThan(first!.endedAt);
+  });
+
+  it('serializes the same two runs with concurrency 1', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { queue: true },
+      concurrency: 1,
+    });
+    process.env.FAKE_ACP_DELAY_MS = '700';
+    await runTwoQueueRuns('run_ser_a', 'run_ser_b', [3, 4]);
+
+    const intervals = successIntervals();
+    expect(intervals).toHaveLength(2);
+    const [first, second] = intervals.sort((a, b) => a.startedAt - b.startedAt);
+    expect(second!.startedAt).toBeGreaterThanOrEqual(first!.endedAt);
+  });
+
+  it('--once still claims exactly one run per pass', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { queue: true },
+      concurrency: 2,
+    });
+    server.enqueueRun({ id: 'run_once_a', issueId: 5, issueIdentifier: 'APP-5' });
+    server.enqueueRun({ id: 'run_once_b', issueId: 6, issueIdentifier: 'APP-6' });
+
+    const summary = await harness.runOnce();
+    // One claim per enabled intake per pass, fully processed before exit.
+    expect(summary.instances[0]!.counts).toMatchObject({ claimed: 1, started: 1, succeeded: 1 });
+    expect(harness.ledger.listRuns({ limit: 10 })).toHaveLength(1);
+  });
+});

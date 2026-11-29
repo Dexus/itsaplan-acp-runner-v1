@@ -30,6 +30,7 @@ export interface FakeRunOptions {
   env?: Record<string, string>;
   signal?: AbortSignal;
   loginHint?: string | null;
+  cancelGraceMs?: number;
   onSession?: (info: AcpSessionInfo) => void;
   onEvent?: (event: RunEvent) => void;
   permissions?: (request: PermissionRequest) => Promise<RequestPermissionResponse>;
@@ -55,6 +56,7 @@ export async function runFakeAgent(options: FakeRunOptions): Promise<FakeRunResu
           ...(options.mode === undefined ? {} : { FAKE_ACP_MODE: options.mode }),
         },
         ...(options.loginHint === undefined ? {} : { loginHint: options.loginHint }),
+        ...(options.cancelGraceMs === undefined ? {} : { cancelGraceMs: options.cancelGraceMs }),
       },
       {
         prompt: options.prompt ?? '# Agent handoff — APP-1\n\n- Run: `run_test`\n\nDo the work.',

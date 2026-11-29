@@ -39,7 +39,7 @@ describe('e2e cross-machine branch sharing', () => {
     server.enqueueRun({ id: 'run_a1', issueId: 1, issueIdentifier: 'APP-1', prompt: 'Machine A starts.' });
     await machineA.runOnce();
 
-    const runA = machineA.ledger.getRun('run_a1');
+    const runA = machineA.ledger.getRun('q-work-run_a1');
     expect(runA?.status).toBe('success');
     // Machine A pushed the branch to the shared bare remote.
     await expect(runGit(remote.bare, ['rev-parse', '--verify', 'refs/heads/itsaplan/APP-1'])).resolves.toContain('');
@@ -58,7 +58,7 @@ describe('e2e cross-machine branch sharing', () => {
     server.enqueueRun({ id: 'run_b1', issueId: 1, issueIdentifier: 'APP-1', prompt: 'Machine B continues.' });
     await machineB.runOnce();
 
-    const runB = machineB.ledger.getRun('run_b1');
+    const runB = machineB.ledger.getRun('q-work-run_b1');
     expect(runB?.status).toBe('success');
     expect(runB?.branch).toBe('itsaplan/APP-1');
 

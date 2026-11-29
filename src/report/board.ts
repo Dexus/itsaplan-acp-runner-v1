@@ -1,5 +1,7 @@
 import type { RunOutcome } from '../backends/types.js';
 import type { BoardReportingConfig } from '../config/schema.js';
+import { stateHash } from '../intake/eligibility.js';
+import { redactSecrets } from '../util/redact.js';
 import type { TrackerClient } from '../tracker/client.js';
 import type { TrackerRequestOptions } from '../tracker/types.js';
 import type { ReportContext } from './types.js';
@@ -50,6 +52,11 @@ export interface BoardReportContext extends ReportContext {
   issueId: number;
   /** `reporting.board` config. */
   reporting: BoardReportingConfig;
+  /**
+   * Full configured secret set. Comment bodies quote agent-controlled text
+   * (summaries, errors, checks) and are redacted with it before posting.
+   */
+  secrets?: string[];
   logger?: Logger;
   signal?: AbortSignal;
 }
@@ -242,7 +249,7 @@ export async function reportBoardStart(context: BoardReportContext): Promise<voi
 
   await context.client.post(
     issueRoute(context.issueId, '/comments'),
-    { body: formatBoardStartComment(context) },
+    { body: redactSecrets(formatBoardStartComment(context), context.secrets ?? []) },
     { signal: context.signal },
   );
 }
@@ -252,8 +259,12 @@ export async function reportBoardStart(context: BoardReportContext): Promise<voi
  * idempotently when a comment with the same run id already exists), and on
  * success only, a move to the `reporting.board.moveTo` column — never into a
  * completed/canceled column. Failure and cancel never move the issue.
+ *
+ * Returns the issue's fresh dedupe state hash when the move succeeded, so the
+ * caller can baseline the ledger: the runner's own move must not look like a
+ * human change on the next scan. Null in every other case.
  */
-export async function reportToBoard(context: BoardReportContext, outcome: RunOutcome): Promise<void> {
+export async function reportToBoard(context: BoardReportContext, outcome: RunOutcome): Promise<string | null> {
   const logger = context.logger;
 
   if (context.reporting.comment) {
@@ -275,9 +286,11 @@ export async function reportToBoard(context: BoardReportContext, outcome: RunOut
           issueId: context.issueId,
         });
       }
+      // The body quotes agent-controlled text; redact secrets before POSTing.
+      const body = redactSecrets(formatBoardRunComment(context, outcome), context.secrets ?? []);
       await context.client.post(
         issueRoute(context.issueId, '/comments'),
-        { body: formatBoardRunComment(context, outcome) },
+        { body },
         { signal: context.signal },
       );
     }
@@ -286,10 +299,10 @@ export async function reportToBoard(context: BoardReportContext, outcome: RunOut
   }
 
   // Failure and cancel are comment-only.
-  if (outcome.status !== 'success') return;
+  if (outcome.status !== 'success') return null;
   const target = context.reporting.moveTo;
-  if (target === null || target === undefined) return;
-  await moveIssueToColumn(context, target);
+  if (target === null || target === undefined) return null;
+  return await moveIssueToColumn(context, target);
 }
 
 async function readIssueColumnId(
@@ -304,7 +317,24 @@ async function readIssueColumnId(
   }
 }
 
-async function moveIssueToColumn(context: BoardReportContext, target: string): Promise<void> {
+/** Full post-move issue state, for the caller's dedupe-hash baseline. */
+async function readIssueState(
+  context: BoardReportContext,
+  request: TrackerRequestOptions,
+): Promise<{ columnId: string | null; updatedAt: string | undefined } | undefined> {
+  try {
+    const issue = (await context.client.get<unknown>(issueRoute(context.issueId), request)) as Record<string, unknown>;
+    const updatedAt = issue.updatedAt;
+    return {
+      columnId: idText(issue.columnId) ?? null,
+      updatedAt: typeof updatedAt === 'string' ? updatedAt : undefined,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+async function moveIssueToColumn(context: BoardReportContext, target: string): Promise<string | null> {
   const logger = context.logger;
   const request: TrackerRequestOptions = { signal: context.signal };
 
@@ -317,7 +347,7 @@ async function moveIssueToColumn(context: BoardReportContext, target: string): P
       project: context.project,
       error,
     });
-    return;
+    return null;
   }
 
   const match = columns.find((column) => column.name === target);
@@ -326,7 +356,7 @@ async function moveIssueToColumn(context: BoardReportContext, target: string): P
       `reporting.board.moveTo column "${target}" does not exist in project "${context.project}"; refusing to move`,
       { project: context.project, moveTo: target, available: columns.map((column) => column.name) },
     );
-    return;
+    return null;
   }
   if (match.stateType !== undefined && DONE_COLUMN_STATE_TYPES.includes(match.stateType)) {
     logger?.warn(
@@ -334,7 +364,7 @@ async function moveIssueToColumn(context: BoardReportContext, target: string): P
         'refusing to move (never mark an issue complete)',
       { issueId: context.issueId, moveTo: target, stateType: match.stateType },
     );
-    return;
+    return null;
   }
 
   const nameById = new Map<string, string>();
@@ -365,29 +395,31 @@ async function moveIssueToColumn(context: BoardReportContext, target: string): P
       moveTo: target,
       error,
     });
-    return;
+    return null;
   }
 
   // Re-read after the patch and log the actual column.
-  const after = await readIssueColumnId(context, request);
+  const after = await readIssueState(context, request);
   if (after === undefined) {
     logger?.warn('move applied but the issue could not be re-read afterwards', {
       issueId: context.issueId,
       moveTo: target,
     });
-    return;
+    return null;
   }
-  if (after !== String(match.id)) {
-    logger?.warn(`issue ${context.issueId} ended up in column "${columnName(after)}" instead of "${target}"`, {
+  if (after.columnId !== String(match.id)) {
+    logger?.warn(`issue ${context.issueId} ended up in column "${columnName(after.columnId)}" instead of "${target}"`, {
       issueId: context.issueId,
-      actual: after === null ? null : columnName(after),
+      actual: after.columnId === null ? null : columnName(after.columnId),
       requested: target,
     });
-    return;
+    return null;
   }
-  logger?.info(`moved issue ${context.issueId} to column "${columnName(after)}"`, {
+  logger?.info(`moved issue ${context.issueId} to column "${columnName(after.columnId)}"`, {
     issueId: context.issueId,
-    columnId: after,
-    column: columnName(after),
+    columnId: after.columnId,
+    column: columnName(after.columnId),
   });
+  // The runner's own move becomes the dedupe baseline (column + updatedAt).
+  return stateHash({ columnId: after.columnId ?? undefined, updatedAt: after.updatedAt });
 }

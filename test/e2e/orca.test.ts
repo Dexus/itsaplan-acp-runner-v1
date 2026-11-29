@@ -90,7 +90,7 @@ describe('e2e orca providers', () => {
     const summary = await harness.runOnce();
     expect(summary.instances[0]!.counts.succeeded).toBe(1);
     expect(server.queueResults.get('run_801')!['status']).toBe('success');
-    const run = harness.ledger.getRun('run_801');
+    const run = harness.ledger.getRun('q-work-run_801');
     expect(run?.workspacePath).toContain(path.join('work', 'APP', 'APP-1'));
   });
 
@@ -111,7 +111,7 @@ describe('e2e orca providers', () => {
     const result = server.queueResults.get('run_802');
     expect(result!['status']).toBe('success');
 
-    const run = harness.ledger.getRun('run_802');
+    const run = harness.ledger.getRun('q-work-run_802');
     expect(run?.workspacePath).toBe(worktreePath);
     expect(run?.branch).toBe('itsaplan/APP-1');
 
@@ -160,9 +160,9 @@ describe('e2e orca providers', () => {
     const tasks = Object.values(state.tasks ?? {});
     const spec = tasks[0]?.spec ?? '';
     expect(spec).toContain('# Agent handoff — APP-1');
-    expect(spec).toContain('run_803');
+    expect(spec).toContain('q-work-run_803');
     expect(spec).toContain(`Path: \`${worktreePath}\``);
-    expect(spec).toContain('ITSAPLAN_RESULT: .itsaplan/runs/run_803.json');
+    expect(spec).toContain('ITSAPLAN_RESULT: .itsaplan/runs/q-work-run_803.json');
 
     // The orca run registry pinned one orchestration run for the project.
     const registry = JSON.parse(
@@ -187,14 +187,14 @@ describe('e2e orca providers', () => {
 
     server.enqueueRun({ id: 'run_804', issueId: 1, issueIdentifier: 'APP-1' });
     await harness.runOnce({ env });
-    const first = harness.ledger.getRun('run_804');
+    const first = harness.ledger.getRun('q-work-run_804');
     expect(first?.status).toBe('success');
     // The fake orca suffixed the branch; the ledger keeps the actual name.
     expect(first?.branch).toBe('itsaplan/APP-1-2');
 
     server.enqueueRun({ id: 'run_805', issueId: 1, issueIdentifier: 'APP-1' });
     await harness.runOnce({ env });
-    const second = harness.ledger.getRun('run_805');
+    const second = harness.ledger.getRun('q-work-run_805');
     expect(second?.status).toBe('success');
     expect(second?.branch).toBe('itsaplan/APP-1-2');
 

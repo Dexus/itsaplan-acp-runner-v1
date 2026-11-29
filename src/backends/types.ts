@@ -22,7 +22,17 @@ export interface RunChatContext {
 }
 
 export interface RunTask {
+  /**
+   * Local run id (`q-<instance>-<serverId>`-shaped): the ledger primary key,
+   * the active-run map key, the lease owner, and the result-file name.
+   */
   runId: string;
+  /**
+   * The raw server-side run/message id for queue and chat claims. Every
+   * server route (result, heartbeat, events, cancel, trace) uses it;
+   * absent sources (board, manual) have no server id and use `runId`.
+   */
+  serverId?: string;
   source: RunSource;
   instanceName: string;
   projectRef: string;

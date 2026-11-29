@@ -182,8 +182,59 @@ describe('doctor hardening checks', () => {
     expect(cleanCheck?.status).toBe('pass');
   });
 
-  it('runs one /me check per agent key and names the resolved user', async () => {
-    // The e2e fake server resolves /me per api key, like real external keys.
+  it('fails the board-columns check on a typo and passes on a real name', async () => {
+    const dir = await tempDir();
+    const server = await startFakeServer({
+      columns: COLUMNS,
+      issues: [{ id: 7, identifier: 'APP-7', columnId: 1 }],
+    });
+    servers.push(server);
+    const repo = path.join(dir, 'repo');
+    await fs.mkdir(repo, { recursive: true });
+
+    async function boardConfigPath(columns: string[]): Promise<string> {
+      const configPath = await writeConfig(dir, {
+        stateDir: path.join(dir, `state-${columns.join('-') || 'none'}`),
+        repo,
+        url: server.url,
+        apiKey: server.apiKey,
+      });
+      const raw = JSON.parse(await fs.readFile(configPath, 'utf8')) as Record<string, unknown>;
+      const instance = (raw['instances'] as Array<Record<string, unknown>>)[0]!;
+      (instance['intake'] as Record<string, unknown>) = {
+        queue: { enabled: false, concurrency: 1 },
+        board: { enabled: true, columns, labels: [], intervalMs: 30000 },
+        chat: { enabled: false },
+      };
+      await fs.writeFile(configPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+      return configPath;
+    }
+
+    // A typo'd column name fails the check and names both sides.
+    const typoPath = await boardConfigPath(['Todo', 'In Revew']);
+    const typoEnvelope = await runDoctor(typoPath);
+    expect(typoEnvelope.ok).toBe(false);
+    const typoCheck = checksOf(typoEnvelope).find((check) => check.name === 'board-columns:test');
+    expect(typoCheck?.status).toBe('fail');
+    expect(typoCheck?.detail).toContain('In Revew');
+    expect(typoCheck?.detail).toContain('Todo');
+
+    // The real column names pass, and empty columns pass too (delegation
+    // reads them as "every open column").
+    const okPath = await boardConfigPath(['Todo']);
+    const okEnvelope = await runDoctor(okPath);
+    const okCheck = checksOf(okEnvelope).find((check) => check.name === 'board-columns:test');
+    expect(okCheck?.status).toBe('pass');
+    expect(okCheck?.detail).toContain('Todo');
+
+    const emptyPath = await boardConfigPath([]);
+    const emptyEnvelope = await runDoctor(emptyPath);
+    const emptyCheck = checksOf(emptyEnvelope).find((check) => check.name === 'board-columns:test');
+    expect(emptyCheck?.status).toBe('pass');
+    expect(emptyCheck?.detail).toContain('every open column');
+  });
+
+  it('runs one /me check per agent key and names the resolved user', async () => {    // The e2e fake server resolves /me per api key, like real external keys.
     const server = new E2eFakeItsaplanServer();
     await server.start();
     server.meByKey.set('q-a', { id: 'user-a', name: 'Agent A' });

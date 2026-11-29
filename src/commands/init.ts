@@ -45,7 +45,9 @@ export const initCommandDefinition: CommandDefinition = {
   name: 'init',
   summary: 'write a starter itsaplan-acp.json',
   usage: 'itsaplan-acp init [--force] [--config <path>]',
-  details: ['The template references ${ITSAPLAN_API_KEY} and ${ITSAPLAN_QUEUE_KEY}.'],
+  details: [
+    'The template references ${ITSAPLAN_AGENT_KEY} (one per agent) and optionally ${ITSAPLAN_PERSONAL_KEY} (board intake, trace reads).',
+  ],
   requiresConfig: false,
   run: initCommand,
 };

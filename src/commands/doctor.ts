@@ -4,6 +4,7 @@ import path from 'node:path';
 import { probeAcp } from '../acp/connection.js';
 import { probeOrca } from '../backends/orca.js';
 import { machineFromMarkerComment } from '../report/board.js';
+import { BoardConfigError, resolveBoardColumnNames } from '../tracker/board.js';
 import { TrackerClient, meUser } from '../tracker/client.js';
 import { ensureDir } from '../util/atomic.js';
 import { runCommand } from '../util/exec.js';
@@ -170,6 +171,38 @@ async function checkBoardMachines(
   }
 }
 
+/**
+ * Validate `intake.board.columns` against the project's columns: an unknown
+ * name is a config error at claim time, so doctor fails the check up front.
+ * Empty columns pass (delegation-first: every open column is eligible).
+ */
+async function checkBoardColumns(
+  instance: { name: string; project: string; url: string; intake: { board: { columns: string[] } } },
+  boardApiKey: string,
+  checks: DoctorCheck[],
+): Promise<void> {
+  const name = `board-columns:${instance.name}`;
+  const client = new TrackerClient({ baseUrl: instance.url, apiKey: boardApiKey, timeoutMs: 15_000 });
+  try {
+    const meta = (await client.project(instance.project)) as Record<string, unknown>;
+    resolveBoardColumnNames(instance.intake.board, meta);
+    checks.push({
+      name,
+      status: 'pass',
+      detail:
+        instance.intake.board.columns.length === 0
+          ? 'no columns configured — every open column is eligible'
+          : `columns ok: ${instance.intake.board.columns.join(', ')}`,
+    });
+  } catch (error) {
+    if (error instanceof BoardConfigError) {
+      checks.push({ name, status: 'fail', detail: error.message });
+      return;
+    }
+    checks.push({ name, status: 'skip', detail: (error as Error).message });
+  }
+}
+
 async function doctorCommand(args: string[], context: CommandContext): Promise<CommandResult> {
   const parsed = parseFlags(args, {});
   if (parsed.positionals.length > 0) {
@@ -262,6 +295,7 @@ async function doctorCommand(args: string[], context: CommandContext): Promise<C
 
       if (instance.intake.board.enabled && instance.personalApiKey !== undefined) {
         await checkBoardMachines(instance, instance.personalApiKey, localMachine, checks);
+        await checkBoardColumns(instance, instance.personalApiKey, checks);
       }
     }
   }
@@ -296,7 +330,7 @@ export const doctorCommandDefinition: CommandDefinition = {
   summary: 'check runtime, git, config, repos, state dirs, API keys, and permissions',
   usage: 'itsaplan-acp doctor [--json]',
   details: [
-    'Runs API /me for each configured key, warns when the state dir is not 0700 or the config not 0600, and warns when another machine reported board runs on the same project (board mode allows exactly one scanner per project).',
+    'Runs API /me for each configured key, validates intake.board.columns against the project, warns when the state dir is not 0700 or the config not 0600, and warns when another machine reported board runs on the same project (board mode allows exactly one scanner per project).',
   ],
   optionalConfig: true,
   run: doctorCommand,

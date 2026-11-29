@@ -2,6 +2,50 @@
 
 ## Unreleased
 
+### Correctness wave from the three audits (board loop, run ids, chat lifecycle, concurrency, shutdown)
+
+- Board success no longer re-runs itself: the report path re-reads the issue
+  after the optional `moveTo` and writes the fresh dedupe state hash back to
+  the ledger, so the runner's own move is baseline while a later human change
+  still re-triggers.
+- Local run ids are namespaced by source and instance
+  (`q-<instance>-<serverId>`, `c-<instance>-<id>`, `b-<instance>-<uuid>`,
+  `m-<instance>-<uuid>`): queue run 1 and chat message 1 can no longer
+  collide in the ledger, the active-run map, leases, or result files. Server
+  routes (result, heartbeat, events, cancel, trace) and worklog notes keep
+  the raw server id; `logs` derives it from the local id for trace reads.
+- Chat stream lifecycle: `release` closes the `AgUiStream` (a parked batch
+  no longer re-arms the flush timer forever), and a permanent 4xx on
+  `/events` disables that run's stream like the queue trace policy instead of
+  retrying.
+- Per-agent `concurrency` actually works: the queue and chat claim loops keep
+  claiming while the agent (and instance) has free slots and run claims
+  without awaiting them, tracking in-flight runs and draining them on
+  shutdown. `--once` keeps its one-claim-per-intake semantics.
+- The state-dir lock never steals a lock whose owner PID is alive on this
+  host, however old it is; a dead PID is always reclaimable and a foreign
+  host falls back to the 24h age rule.
+- Shutdown semantics: final result POSTs get their own bounded 10s deadline
+  instead of the aborted claim signal (the server still receives the
+  canceled/failed report); a board claim dropped at shutdown is deleted
+  instead of marked `canceled` (dedupe no longer skips the issue forever);
+  and a crash between run start and the report fails the run and releases the
+  issue lease instead of stranding the row `running`.
+- A redelivered run deletes the previous `.itsaplan/runs/<runId>.json` before
+  launching, so an attempt that writes nothing can never report the earlier
+  attempt's file as its own result.
+- Board report comments are redacted with the full configured secret set
+  before posting, like every other server-bound payload.
+- A chat-rejected session (stored for another agent) is final: the scheduler
+  starts a fresh session instead of falling back to the stored row.
+- ACP setup (`initialize` + session load/new) runs under the same deadline
+  and abort as the prompt, killing a silent agent at `timeoutMs` or on
+  shutdown instead of holding its slot forever.
+- Docs name the real template variables (`ITSAPLAN_AGENT_KEY`, optional
+  `ITSAPLAN_PERSONAL_KEY`) everywhere, and `doctor` validates
+  `intake.board.columns` against the project's columns, failing its
+  `board-columns:<instance>` check on unknown names.
+
 ### Security wave from the three audits (sandbox, redaction, gc, exec leases)
 
 - Permission policy: command tokens the policy cannot resolve — a leading

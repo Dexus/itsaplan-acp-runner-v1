@@ -2,6 +2,7 @@ import { NotFoundError, UsageError } from '../util/errors.js';
 import { parseFlags, numberFlag } from './args.js';
 import { requireLedger, type CommandContext, type CommandDefinition, type CommandResult } from './context.js';
 import type { RunEventRecord, RunRecord } from '../ledger/types.js';
+import { serverRunIdFromLocal } from '../ledger/runs.js';
 import { ItsaplanApiError, TrackerClient } from '../tracker/client.js';
 import type { TrackerRunTrace, TrackerTraceEvent } from '../tracker/types.js';
 import type { Config } from '../config/schema.js';
@@ -73,7 +74,8 @@ async function fetchServerTrace(
   for (const candidate of candidates) {
     try {
       const client = new TrackerClient({ baseUrl: instance.url, apiKey: candidate.apiKey });
-      return { trace: await client.runTrace(run.id), note: null };
+      // The trace route speaks the server's run id, not the local ledger id.
+      return { trace: await client.runTrace(serverRunIdFromLocal(run.id, run.source, instance.name)), note: null };
     } catch (error) {
       if (error instanceof ItsaplanApiError && error.status === 403) {
         forbidden = true;

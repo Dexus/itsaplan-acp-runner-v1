@@ -147,6 +147,125 @@ async function newSessionId(agent: ClientContext, cwd: string, options: ConnectA
   }
 }
 
+interface SetupOutcome {
+  sessionId: string;
+  loaded: boolean;
+  note: string | undefined;
+}
+
+/**
+ * `initialize` plus `session/load`/`session/new`, raced against the overall
+ * deadline and the abort signal. A silent agent cannot hold its slot past
+ * `timeoutMs` or past shutdown: no session exists yet to cancel, so the
+ * child is killed outright and the losing pending request rejects behind it.
+ */
+async function setupSession(
+  agent: ClientContext,
+  spawned: SpawnedAgent,
+  options: ConnectAcpOptions,
+  spec: AcpPromptSpec,
+  deadlineAt: number | null,
+  cancelGraceMs: number,
+): Promise<SetupOutcome> {
+  const logger = options.logger ?? silentLogger;
+  return new Promise<SetupOutcome>((resolve, reject) => {
+    let settled = false;
+    let deadlineTimer: NodeJS.Timeout | undefined;
+
+    const cleanup = (): void => {
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      spec.signal.removeEventListener('abort', onAbort);
+    };
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      void spawned.kill(cancelGraceMs);
+      reject(error);
+    };
+    const onAbort = (): void => {
+      fail(new AcpError('canceled before the agent session started', { code: 'aborted' }));
+    };
+
+    if (spec.signal.aborted) {
+      onAbort();
+      return;
+    }
+    spec.signal.addEventListener('abort', onAbort, { once: true });
+    if (deadlineAt !== null) {
+      deadlineTimer = setTimeout(
+        () =>
+          fail(
+            new AcpTimeoutError(`the agent did not finish within ${spec.timeoutMs}ms`, {
+              details: { timeoutMs: spec.timeoutMs ?? null },
+            }),
+          ),
+        Math.max(0, deadlineAt - Date.now()),
+      );
+    }
+
+    void (async (): Promise<void> => {
+      try {
+        let init;
+        try {
+          init = await agent.request('initialize', {
+            protocolVersion: 1,
+            clientCapabilities: {},
+            clientInfo: { name: options.clientName ?? PACKAGE_NAME, version: options.clientVersion ?? VERSION },
+          });
+        } catch (error) {
+          throw mapProtocolError(error, options);
+        }
+        if (init.protocolVersion !== 1) {
+          throw new AcpError(`agent requires ACP protocol version ${init.protocolVersion}; this client speaks v1`);
+        }
+        const capabilities = init.agentCapabilities ?? {};
+        if (init.agentInfo) {
+          logger.info('agent initialized', {
+            agent: `${init.agentInfo.name ?? 'unknown'} ${init.agentInfo.version ?? ''}`.trim(),
+            loadSession: capabilities.loadSession === true,
+          });
+        }
+
+        let sessionId: string;
+        let loaded = false;
+        let note: string | undefined;
+        if (spec.priorSessionId && capabilities.loadSession === true) {
+          try {
+            await agent.request('session/load', { sessionId: spec.priorSessionId, cwd: options.cwd, mcpServers: [] });
+            sessionId = spec.priorSessionId;
+            loaded = true;
+            logger.info('loaded prior ACP session', { sessionId });
+          } catch (error) {
+            note = `session/load for ${spec.priorSessionId} failed (${(error as Error).message}); started a new session`;
+            logger.warn('session/load failed; falling back to a new session', {
+              sessionId: spec.priorSessionId,
+              error: (error as Error).message,
+            });
+            sessionId = await newSessionId(agent, options.cwd, options);
+          }
+        } else {
+          if (spec.priorSessionId) {
+            note = 'the agent does not support session/load; started a new session';
+            logger.info('agent lacks loadSession; starting a new session', { prior: spec.priorSessionId });
+          }
+          sessionId = await newSessionId(agent, options.cwd, options);
+        }
+
+        if (settled) return; // lost the race to an abort or the deadline
+        settled = true;
+        cleanup();
+        resolve({ sessionId, loaded, note });
+      } catch (error) {
+        if (settled) return; // the kill behind an abort/timeout rejected us
+        settled = true;
+        cleanup();
+        reject(error instanceof AcpError ? error : mapProtocolError(error, options));
+      }
+    })();
+  });
+}
+
 async function runTurn(
   agent: ClientContext,
   spawned: SpawnedAgent,
@@ -157,63 +276,25 @@ async function runTurn(
     messages: string[];
   },
 ): Promise<AcpPromptOutcome> {
-  const logger = options.logger ?? silentLogger;
-  const clientName = options.clientName ?? PACKAGE_NAME;
-  const clientVersion = options.clientVersion ?? VERSION;
+  // One budget covers the whole run: setup plus the prompt. A silent agent
+  // that never answers `initialize` is killed at the deadline instead of
+  // holding its slot past `timeoutMs` and past shutdown.
+  const deadlineAt =
+    spec.timeoutMs !== undefined && spec.timeoutMs > 0 ? Date.now() + spec.timeoutMs : null;
+  const cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
 
-  let init;
-  try {
-    init = await agent.request('initialize', {
-      protocolVersion: 1,
-      clientCapabilities: {},
-      clientInfo: { name: clientName, version: clientVersion },
-    });
-  } catch (error) {
-    throw mapProtocolError(error, options);
-  }
-  if (init.protocolVersion !== 1) {
-    throw new AcpError(`agent requires ACP protocol version ${init.protocolVersion}; this client speaks v1`);
-  }
-  const capabilities = init.agentCapabilities ?? {};
-  if (init.agentInfo) {
-    logger.info('agent initialized', {
-      agent: `${init.agentInfo.name ?? 'unknown'} ${init.agentInfo.version ?? ''}`.trim(),
-      loadSession: capabilities.loadSession === true,
-    });
-  }
-
-  let sessionId: string;
-  let loaded = false;
-  let note: string | undefined;
-
-  if (spec.priorSessionId && capabilities.loadSession === true) {
-    try {
-      await agent.request('session/load', { sessionId: spec.priorSessionId, cwd: options.cwd, mcpServers: [] });
-      sessionId = spec.priorSessionId;
-      loaded = true;
-      logger.info('loaded prior ACP session', { sessionId });
-    } catch (error) {
-      note = `session/load for ${spec.priorSessionId} failed (${(error as Error).message}); started a new session`;
-      logger.warn('session/load failed; falling back to a new session', {
-        sessionId: spec.priorSessionId,
-        error: (error as Error).message,
-      });
-      spec.onEvent({ type: 'status', text: note, at: Date.now() });
-      sessionId = await newSessionId(agent, options.cwd, options);
-    }
-  } else {
-    if (spec.priorSessionId) {
-      note = 'the agent does not support session/load; started a new session';
-      logger.info('agent lacks loadSession; starting a new session', { prior: spec.priorSessionId });
-      spec.onEvent({ type: 'status', text: note, at: Date.now() });
-    }
-    sessionId = await newSessionId(agent, options.cwd, options);
+  const setup = await setupSession(agent, spawned, options, spec, deadlineAt, cancelGraceMs);
+  const { sessionId, loaded } = setup;
+  const note = setup.note;
+  if (note !== undefined) {
+    spec.onEvent({ type: 'status', text: note, at: Date.now() });
   }
 
   const sessionInfo: AcpSessionInfo = { sessionId, loaded, ...(note === undefined ? {} : { note }) };
   spec.onSession?.(sessionInfo);
 
-  const turn = await promptTurn(agent, spawned, options, spec, sessionId);
+  const remaining = deadlineAt === null ? undefined : Math.max(0, deadlineAt - Date.now());
+  const turn = await promptTurn(agent, spawned, options, spec, sessionId, remaining);
   await events.queue.drain(sessionId);
 
   if (turn.kind === 'timeout') {
@@ -241,6 +322,8 @@ async function promptTurn(
   options: ConnectAcpOptions,
   spec: AcpPromptSpec,
   sessionId: string,
+  /** Remaining budget for the prompt (deadline minus setup time). */
+  remainingMs?: number,
 ): Promise<TurnResult> {
   const cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
   const promptPromise = agent.request('session/prompt', {
@@ -286,8 +369,8 @@ async function promptTurn(
       spec.signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    if (spec.timeoutMs !== undefined && spec.timeoutMs > 0) {
-      timeoutTimer = setTimeout(() => escalate('timeout'), spec.timeoutMs);
+    if (remainingMs !== undefined) {
+      timeoutTimer = setTimeout(() => escalate('timeout'), Math.max(0, remainingMs));
     }
 
     promptPromise.then(
@@ -321,6 +404,9 @@ async function shutdownAgent(spawned: SpawnedAgent): Promise<void> {
  * Spawn an ACP agent, connect over ndjson stdio, initialize, resume or create
  * a session, run one prompt to completion, and shut the agent down cleanly.
  *
+ * - The whole setup (`initialize` + session load/new) runs under the same
+ *   deadline and abort as the prompt: a silent agent is killed at
+ *   `timeoutMs` or on abort while no session exists yet to cancel.
  * - `session/load` is used only when the agent advertises `loadSession` and a
  *   prior session exists; failures fall back to a new session with a note.
  * - `session/cancel` is sent on abort, with a grace period before SIGTERM.

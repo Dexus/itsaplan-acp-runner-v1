@@ -1,5 +1,7 @@
 import type { RunEvent, RunOutcome, RunSource, RunTask } from '../backends/types.js';
 import type { HeartbeatResult, Intake, IntakeFactoryContext } from '../intake/types.js';
+import { FINAL_REPORT_DEADLINE_MS } from '../intake/types.js';
+import { localRunId } from '../ledger/runs.js';
 import { outcomeToQueueResult, type QueueResultContext, type QueueResultUsage } from '../report/queue.js';
 import { AgUiStream, type AgUiBatch, type AgUiSendOutcome } from '../report/agui.js';
 import { silentLogger, type Logger } from '../util/log.js';
@@ -113,8 +115,12 @@ function queueRunToTask(run: QueueAgentRun, instanceName: string, projectRef: st
       : issueId === null
         ? undefined
         : String(issueId);
+  const serverId = String(run.id);
   const task: RunTask = {
-    runId: String(run.id),
+    // Local id: ledger rows, leases, and result files must never collide
+    // with a chat message or another instance carrying the same server id.
+    runId: localRunId('queue', instanceName, serverId),
+    serverId,
     source: 'queue',
     instanceName,
     projectRef,
@@ -144,6 +150,8 @@ interface QueueRunState {
   closed: boolean;
   /** Events sent successfully so far; the fence for the next batch. */
   offset: number;
+  /** Bounded signal for the final report; replaces the aborted claim signal. */
+  reportSignal?: AbortSignal;
   /** Last captured `usage_update` totals, when the agent reports any. */
   lastUsage: QueueResultUsage | null;
   /** Redacted text of the last `error` event. */
@@ -323,12 +331,12 @@ export class QueueIntake implements Intake {
     );
     const run = extractQueueRun(payload);
     if (run === null) return null;
+    const task = queueRunToTask(run, this.instanceName, this.projectRef);
     // A redelivery of the same run id starts fresh state (a new attempt);
     // stop any stream the previous delivery left retrying.
-    const prior = this.runs.get(String(run.id));
+    const prior = this.runs.get(task.runId);
     prior?.stream?.close();
-    this.runs.delete(String(run.id));
-    const task = queueRunToTask(run, this.instanceName, this.projectRef);
+    this.runs.delete(task.runId);
     if (task.attempt !== undefined) this.attempts.set(task.runId, task.attempt);
     this.logger.debug('claimed queue run', {
       runId: task.runId,
@@ -341,7 +349,7 @@ export class QueueIntake implements Intake {
 
   async heartbeat(task: RunTask): Promise<HeartbeatResult> {
     const attempt = this.attemptFor(task);
-    const route = `/agent-runs/${encodeURIComponent(task.runId)}/heartbeat`;
+    const route = `/agent-runs/${encodeURIComponent(this.serverIdFor(task))}/heartbeat`;
     const body: Record<string, unknown> = attempt === undefined ? {} : { attempt };
     try {
       const payload = await this.post<unknown>(route, body, { signal: this.contextSignal });
@@ -374,39 +382,50 @@ export class QueueIntake implements Intake {
    */
   async report(task: RunTask, outcome: RunOutcome, context?: QueueResultContext): Promise<void> {
     const state = this.stateFor(task);
-    await this.finishTrace(state, outcome);
-    const attempt = this.attemptFor(task);
-    const route = `/agent-runs/${encodeURIComponent(task.runId)}/result`;
-    const result = outcomeToQueueResult(outcome, {
-      ...context,
-      answer: this.redact(state.answer),
-    });
-    const body: Record<string, unknown> = {};
-    if (attempt !== undefined) body['attempt'] = attempt;
-    body['status'] = result.status;
-    body['output'] = this.redact(result.output);
-    if (result.error !== undefined) body['error'] = this.redact(result.error);
-    if (state.lastUsage !== null) body['usage'] = state.lastUsage;
+    // The claim signal is aborted on shutdown exactly when this final report
+    // must still go out; give the report its own bounded deadline instead.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FINAL_REPORT_DEADLINE_MS);
+    timer.unref?.();
+    state.reportSignal = controller.signal;
     try {
-      await this.post<unknown>(route, body, { signal: this.contextSignal });
-      this.logger.info('reported queue result', {
-        runId: task.runId,
-        status: result.status,
-        attempt,
-        usage: state.lastUsage,
+      await this.finishTrace(state, outcome);
+      const attempt = this.attemptFor(task);
+      const route = `/agent-runs/${encodeURIComponent(this.serverIdFor(task))}/result`;
+      const result = outcomeToQueueResult(outcome, {
+        ...context,
+        answer: this.redact(state.answer),
       });
-    } catch (error) {
-      if (isFencedError(error)) {
-        this.logger.warn('queue result fenced: stale attempt, not retrying', {
+      const body: Record<string, unknown> = {};
+      if (attempt !== undefined) body['attempt'] = attempt;
+      body['status'] = result.status;
+      body['output'] = this.redact(result.output);
+      if (result.error !== undefined) body['error'] = this.redact(result.error);
+      if (state.lastUsage !== null) body['usage'] = state.lastUsage;
+      try {
+        await this.post<unknown>(route, body, { signal: controller.signal });
+        this.logger.info('reported queue result', {
           runId: task.runId,
+          status: result.status,
           attempt,
-          status: error.status,
+          usage: state.lastUsage,
         });
-        return;
+      } catch (error) {
+        if (isFencedError(error)) {
+          this.logger.warn('queue result fenced: stale attempt, not retrying', {
+            runId: task.runId,
+            attempt,
+            status: error.status,
+          });
+          return;
+        }
+        throw error;
+      } finally {
+        this.attempts.delete(task.runId);
       }
-      throw error;
     } finally {
-      this.attempts.delete(task.runId);
+      clearTimeout(timer);
+      state.reportSignal = undefined;
     }
   }
 
@@ -494,10 +513,13 @@ export class QueueIntake implements Intake {
   private streamFor(state: QueueRunState): AgUiStream {
     if (state.stream !== null) return state.stream;
     const task = state.task;
+    // The wire shows the server run id (official-runner parity); local state
+    // and the result file stay keyed by the local id.
+    const serverId = this.serverIdFor(task);
     const stream = new AgUiStream({
       // The official runner labels queue traces `run-<id>`.
-      threadId: `run-${task.runId}`,
-      runId: task.runId,
+      threadId: `run-${serverId}`,
+      runId: serverId,
       sessionId: null,
       send: (batch) => this.sendTraceBatch(state, batch),
       flushIntervalMs: this.flushIntervalMs,
@@ -525,9 +547,10 @@ export class QueueIntake implements Intake {
     if (attempt !== undefined) body['attempt'] = attempt;
     if (batch.sessionId !== undefined && isUuidLike(batch.sessionId)) body['sessionId'] = batch.sessionId;
     const payload = await this.client.post<unknown>(
-      `/agent-runs/${encodeURIComponent(state.task.runId)}/events`,
+      `/agent-runs/${encodeURIComponent(this.serverIdFor(state.task))}/events`,
       body,
-      { signal: this.contextSignal },
+      // The final flush runs under the report deadline, not the claim signal.
+      { signal: state.reportSignal ?? this.contextSignal },
     );
     state.offset += batch.events.length;
     return { canceled: isCanceledPayload(payload) ? true : undefined };
@@ -606,7 +629,7 @@ export class QueueIntake implements Intake {
     stream.finish(failed ? 'failed' : 'success', error, fallback);
     await stream.flush();
     if (!stream.closed && stream.pendingCount > 0) {
-      await this.sleep(this.flushIntervalMs, this.contextSignal).catch(() => {});
+      await this.sleep(this.flushIntervalMs, state.reportSignal ?? this.contextSignal).catch(() => {});
       await stream.flush();
     }
   }
@@ -617,6 +640,11 @@ export class QueueIntake implements Intake {
     const stored = this.attempts.get(task.runId);
     if (stored !== undefined) return stored;
     return typeof task.attempt === 'number' && Number.isFinite(task.attempt) ? task.attempt : undefined;
+  }
+
+  /** The server-side run id: every server route speaks it, never the local id. */
+  private serverIdFor(task: RunTask): string {
+    return task.serverId ?? task.runId;
   }
 
   private redact(text: string): string {

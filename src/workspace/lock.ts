@@ -27,9 +27,11 @@ export function isProcessAlive(pid: number): boolean {
 }
 
 /**
- * PID lock for the state directory. A lock is stale when its PID is gone or it
- * is older than `staleAfterMs` (default 24h). Release only removes a lock owned
- * by this process.
+ * PID lock for the state directory. A live owner PID never loses its lock —
+ * age alone must not steal it. A dead PID is always stale; when the recorded
+ * host differs (the PID cannot be verified as the owner here), only the age
+ * fallback (`staleAfterMs`, default 24h) decides. Release only removes a lock
+ * owned by this process.
  */
 export class StateLock {
   readonly path: string;
@@ -72,11 +74,16 @@ export class StateLock {
   }
 
   private async isStale(info: LockInfo | null): Promise<boolean> {
-    const age = await this.ageMs();
-    if (age !== null && age > this.staleAfterMs) return true;
-    if (!info) return true;
+    if (info === null) return true;
     if (info.pid === process.pid) return false;
-    return !isProcessAlive(info.pid);
+    // A dead owner is stale whatever the recorded host or age.
+    if (!isProcessAlive(info.pid)) return true;
+    // The PID is alive. On this host it is the owner: never steal its lock,
+    // however old. On a foreign host it cannot be verified as the owner, so
+    // only the age fallback may reclaim the lock.
+    if (info.host === (process.env.HOSTNAME ?? 'localhost')) return false;
+    const age = await this.ageMs();
+    return age === null || age > this.staleAfterMs;
   }
 
   async acquire(): Promise<LockInfo> {
