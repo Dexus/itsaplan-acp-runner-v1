@@ -1,13 +1,119 @@
-import type { AgentConfig } from '../config/schema.js';
-import { NotImplementedError } from '../util/errors.js';
-import type { Backend, BackendRunInput, RunOutcome } from './types.js';
+import path from 'node:path';
+import type { AgentConfig, PermissionsConfig } from '../config/schema.js';
+import { defaultAgent, defaultPermissions } from '../config/schema.js';
+import type { Ledger } from '../ledger/db.js';
+import type { RunRecord } from '../ledger/types.js';
+import { readResultFile } from '../report/result.js';
+import type { ResultFile } from '../report/types.js';
+import { connectAcp } from '../acp/connection.js';
+import { resolvePreset, type AcpPreset } from '../acp/presets.js';
+import { createPermissionHandler } from '../acp/permissions.js';
+import { buildHandoff, resultFilePath, type HandoffComment, type HandoffRun } from '../workspace/handoff.js';
+import {
+  aheadBehind,
+  commitsBetween,
+  diffStat,
+  headSha,
+  logOneline,
+  statusPorcelain,
+} from '../workspace/git.js';
+import type { WorkspaceStatus } from '../workspace/worktree.js';
+import { silentLogger, type Logger } from '../util/log.js';
+import type { Backend, BackendRunInput, RunOutcome, RunStatus, Workspace } from './types.js';
 
 export interface AcpBackendOptions {
+  /** Agent config (preset/command/args/env); defaults to the claude preset. */
   agent?: AgentConfig;
+  /** Permission policy; defaults to workspace mode. */
+  permissions?: PermissionsConfig;
+  /** Prompt timeout in ms; undefined disables the timeout. */
   timeoutMs?: number;
+  logger?: Logger;
+  /** Resolved preset; resolved from `agent` when omitted. */
+  preset?: AcpPreset;
+  /** Grace between session/cancel and SIGKILL (default 5s). */
+  cancelGraceMs?: number;
+  /** Supplies the ledger context for the handoff pack. */
+  handoff?: AcpHandoffProvider;
 }
 
-/** Default execution backend. Phase 2 replaces the body of `run`. */
+export interface AcpHandoffProvider {
+  /** Last runs for the issue, newest first (max 5 are rendered). */
+  priorRuns?: (task: BackendRunInput['task']) => HandoffRun[];
+  /** Structured issue comments, oldest first. */
+  comments?: (task: BackendRunInput['task']) => HandoffComment[];
+}
+
+function toHandoffRun(run: RunRecord): HandoffRun {
+  return {
+    id: run.id,
+    status: run.status,
+    startedAt: run.startedAt,
+    endedAt: run.endedAt,
+    resultJson: run.resultJson,
+    error: run.error,
+  };
+}
+
+/** Ledger-backed handoff provider (used by exec and, later, the scheduler). */
+export function ledgerHandoff(ledger: Ledger, issueRef: string): AcpHandoffProvider {
+  return {
+    priorRuns: () => ledger.listRuns({ issueRef, limit: 20 }).map(toHandoffRun),
+  };
+}
+
+async function readWorkspaceStatus(workspace: Workspace): Promise<WorkspaceStatus> {
+  const base = workspace.base;
+  const empty: WorkspaceStatus = {
+    path: workspace.path,
+    branch: workspace.branch,
+    base,
+    ahead: 0,
+    behind: 0,
+    dirty: false,
+    commits: [],
+    log: [],
+    statusPorcelain: '',
+    diffStat: '',
+    head: null,
+    reused: !workspace.created,
+  };
+  try {
+    const [counts, porcelain, log, stat, head, commits] = await Promise.all([
+      aheadBehind(base, workspace.branch, workspace.path),
+      statusPorcelain(workspace.path),
+      logOneline(`${base}..${workspace.branch}`, workspace.path, 30),
+      diffStat(`${base}...${workspace.branch}`, workspace.path),
+      headSha(workspace.path),
+      commitsBetween(base, workspace.branch, workspace.path),
+    ]);
+    return {
+      path: workspace.path,
+      branch: workspace.branch,
+      base,
+      ahead: counts.ahead,
+      behind: counts.behind,
+      dirty: porcelain.length > 0,
+      commits,
+      log,
+      statusPorcelain: porcelain,
+      diffStat: stat,
+      head,
+      reused: !workspace.created,
+    };
+  } catch {
+    // A missing base ref or an unborn branch must not sink the run; the
+    // handoff simply reports less context.
+    return empty;
+  }
+}
+
+/**
+ * Default execution backend: runs one prompt against an ACP agent inside the
+ * issue's worktree, streams `session/update` as RunEvents, and reads the
+ * agent-written result file. It never marks an issue complete and never
+ * pushes; the scheduler owns both.
+ */
 export class AcpBackend implements Backend {
   readonly name = 'acp';
   readonly options: AcpBackendOptions;
@@ -16,7 +122,110 @@ export class AcpBackend implements Backend {
     this.options = options;
   }
 
-  async run(_input: BackendRunInput): Promise<RunOutcome> {
-    throw new NotImplementedError('backends.acp.run');
+  async run(input: BackendRunInput): Promise<RunOutcome> {
+    const logger = this.options.logger ?? silentLogger;
+    const agent = this.options.agent ?? defaultAgent();
+    const permissions = this.options.permissions ?? defaultPermissions();
+    const preset = this.options.preset ?? (await resolvePreset(agent));
+    logger.info('starting acp run', {
+      runId: input.task.runId,
+      agent: preset.preset,
+      command: preset.command,
+      workspace: input.workspace.path,
+    });
+
+    const status = await readWorkspaceStatus(input.workspace);
+    const task = input.task;
+    const priorRuns = this.options.handoff?.priorRuns?.(task) ?? [];
+    const comments = this.options.handoff?.comments?.(task) ?? [];
+    // The handoff pack embeds the task prompt and the result-file protocol.
+    const promptText = buildHandoff({ task, workspace: input.workspace, status, priorRuns, comments });
+
+    const permissionHandler = createPermissionHandler(permissions, input.workspace.path, {
+      logger,
+      signal: input.signal,
+    });
+
+    const acp = await connectAcp(
+      {
+        command: preset.command,
+        args: preset.args,
+        cwd: input.workspace.path,
+        env: agent.env,
+        loginHint: preset.loginCommand,
+        logger,
+        ...(this.options.cancelGraceMs === undefined ? {} : { cancelGraceMs: this.options.cancelGraceMs }),
+      },
+      {
+        prompt: promptText,
+        priorSessionId: input.priorSessionId ?? null,
+        signal: input.signal,
+        ...(this.options.timeoutMs === undefined ? {} : { timeoutMs: this.options.timeoutMs }),
+        onEvent: input.onEvent,
+        permissions: permissionHandler,
+      },
+    );
+
+    if (acp.canceled) {
+      return {
+        status: 'canceled',
+        summary: 'run canceled before the agent finished',
+        checks: [],
+        prs: [],
+        commits: [],
+        sessionId: acp.sessionId,
+      };
+    }
+
+    const resultPath = path.join(input.workspace.path, resultFilePath(task.runId));
+    let resultFile: ResultFile | null = null;
+    let resultError: string | null = null;
+    try {
+      resultFile = await readResultFile(resultPath);
+    } catch (error) {
+      resultError = (error as Error).message;
+      input.onEvent({ type: 'error', text: `result file: ${resultError}`, at: Date.now() });
+    }
+
+    const lastMessage = acp.lastMessage.trim();
+    let runStatus: RunStatus;
+    let summary: string;
+    let error: string | undefined;
+
+    if (resultFile !== null) {
+      runStatus = resultFile.status;
+      summary = resultFile.summary.length > 0 ? resultFile.summary : lastMessage || `agent stopped (${acp.stopReason})`;
+      if (runStatus === 'failed') {
+        error = summary;
+      }
+    } else {
+      runStatus = acp.stopReason === 'end_turn' ? 'success' : 'failed';
+      summary = lastMessage || `agent stopped (${acp.stopReason})`;
+      if (runStatus === 'failed') {
+        error = lastMessage || `agent stopped with reason ${acp.stopReason}`;
+      }
+      if (resultError !== null) {
+        input.onEvent({ type: 'status', text: `no usable result file: ${resultError}`, at: Date.now() });
+      }
+    }
+
+    let commits = resultFile?.commits ?? [];
+    if (commits.length === 0) {
+      try {
+        commits = await commitsBetween(input.workspace.base, input.workspace.branch, input.workspace.path);
+      } catch {
+        commits = [];
+      }
+    }
+
+    return {
+      status: runStatus,
+      summary,
+      checks: resultFile?.checks ?? [],
+      prs: resultFile?.prs ?? [],
+      commits,
+      ...(error === undefined ? {} : { error }),
+      sessionId: acp.sessionId,
+    };
   }
 }

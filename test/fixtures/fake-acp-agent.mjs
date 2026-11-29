@@ -1,0 +1,351 @@
+#!/usr/bin/env node
+/**
+ * Fake ACP agent for tests. Dependency-free: speaks ACP v1 over newline
+ * delimited JSON-RPC on stdio using only Node builtins.
+ *
+ * FAKE_ACP_MODE selects the behavior:
+ *   ok (default)      message chunks, file edit, best-effort commit, result file
+ *   permission         asks session/request_permission before the write
+ *   crash              exits non-zero right after session/prompt starts
+ *   slow               keeps the prompt pending until session/cancel
+ *   no-load            advertises agentCapabilities.loadSession: false
+ *   auth-required      fails session/new with -32000
+ *   tool-calls         emits tool_call + tool_call_update + usage_update
+ *   plan               emits a plan update
+ *   silent             no updates, just end_turn
+ *
+ * Extra env knobs:
+ *   FAKE_ACP_TARGET       path used by permission mode (default: inside cwd)
+ *   FAKE_ACP_SKIP_RESULT  skip writing the result file (ok/permission modes)
+ *   FAKE_ACP_LOAD_FAIL    make session/load fail with -32002
+ *   FAKE_ACP_LOG          append one JSON line per request to this file
+ */
+
+import { spawnSync } from 'node:child_process';
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+
+const MODE = process.env.FAKE_ACP_MODE ?? 'ok';
+
+/** @type {Map<string, {id: string, cwd: string, pendingCancel: {id: unknown} | null}>} */
+const sessions = new Map();
+const clientRequests = new Map(); // id -> resolve(result)
+let sessionCounter = 0;
+let requestCounter = 0;
+
+function send(message) {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+}
+
+function respond(id, result) {
+  send({ jsonrpc: '2.0', id, result });
+}
+
+function respondError(id, code, message, data) {
+  send({ jsonrpc: '2.0', id, error: { code, message, ...(data ? { data } : {}) } });
+}
+
+function notify(sessionId, update) {
+  send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } });
+}
+
+function messageChunk(sessionId, text) {
+  notify(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+}
+
+function logRequest(method, params) {
+  const file = process.env.FAKE_ACP_LOG;
+  if (!file) return;
+  try {
+    appendFileSync(file, `${JSON.stringify({ method, params })}\n`);
+  } catch {
+    // logging is best-effort
+  }
+}
+
+function requestPermission(sessionId, params) {
+  return new Promise((resolve) => {
+    requestCounter += 1;
+    const id = `perm-${requestCounter}`;
+    clientRequests.set(id, resolve);
+    send({ jsonrpc: '2.0', id, method: 'session/request_permission', params });
+  });
+}
+
+function git(cwd, args) {
+  return spawnSync(
+    'git',
+    [
+      '-c',
+      'user.name=Fake ACP Agent',
+      '-c',
+      'user.email=fake-agent@example.com',
+      '-c',
+      'commit.gpgsign=false',
+      ...args,
+    ],
+    {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_TERMINAL_PROMPT: '0',
+      },
+    },
+  );
+}
+
+function doWork(sessionId, promptText) {
+  const session = sessions.get(sessionId);
+  const cwd = session?.cwd ?? process.cwd();
+  messageChunk(sessionId, `Fake agent working in ${cwd}.\n`);
+
+  const identifier = /^# Agent handoff — (.+)$/m.exec(promptText)?.[1] ?? 'unknown-issue';
+  const runId = /^- Run: `(run_[0-9A-Za-z-]+)`/m.exec(promptText)?.[1];
+
+  // Edit a file in the worktree (best-effort).
+  const filePath = path.join(cwd, 'fake-agent.txt');
+  writeFileSync(filePath, `fake agent output for ${identifier} at ${new Date().toISOString()}\n`);
+
+  // Commit it when the workspace is a git repo.
+  let sha = null;
+  if (existsSync(path.join(cwd, '.git'))) {
+    git(cwd, ['add', 'fake-agent.txt']);
+    const commit = git(cwd, ['commit', '-m', `fake agent change for ${identifier}`]);
+    if (commit.status === 0) {
+      const rev = git(cwd, ['rev-parse', 'HEAD']);
+      if (rev.status === 0) sha = rev.stdout.trim();
+    }
+  }
+
+  // Write the result file the runner parses.
+  if (runId && !process.env.FAKE_ACP_SKIP_RESULT) {
+    const relative = `.itsaplan/runs/${runId}.json`;
+    const absolute = path.join(cwd, relative);
+    mkdirSync(path.dirname(absolute), { recursive: true });
+    writeFileSync(
+      absolute,
+      `${JSON.stringify(
+        {
+          status: 'success',
+          summary: `Fake agent completed work for ${identifier}.`,
+          checks: [{ name: 'fake-check', status: 'pass', detail: 'always passes' }],
+          prs: [],
+          commits: sha ? [sha] : [],
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    messageChunk(sessionId, `Committed ${sha ?? 'nothing'} and wrote ${relative}.\n`);
+    messageChunk(sessionId, `ITSAPLAN_RESULT: ${relative}\n`);
+  } else {
+    messageChunk(sessionId, 'Fake agent completed without writing a result file.\n');
+  }
+  return sha;
+}
+
+async function handlePrompt(id, params) {
+  const sessionId = params.sessionId;
+  const session = sessions.get(sessionId);
+  const text = (params.prompt ?? [])
+    .map((block) => (block?.type === 'text' ? block.text : ''))
+    .join('');
+
+  switch (MODE) {
+    case 'crash': {
+      messageChunk(sessionId, 'about to crash\n');
+      process.exit(1);
+    }
+    case 'slow': {
+      messageChunk(sessionId, 'working slowly; send session/cancel to stop\n');
+      if (session) session.pendingCancel = { id };
+      return;
+    }
+    case 'silent': {
+      respond(id, { stopReason: 'end_turn' });
+      return;
+    }
+    case 'tool-calls': {
+      notify(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tool-1',
+        title: 'Bash command: echo hello',
+        kind: 'execute',
+        status: 'pending',
+        rawInput: { command: 'echo hello' },
+      });
+      notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tool-1', status: 'in_progress' });
+      notify(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tool-1',
+        status: 'completed',
+        rawOutput: 'hello\n',
+      });
+      notify(sessionId, {
+        sessionUpdate: 'usage_update',
+        used: 1000,
+        size: 200000,
+        cost: { amount: 0.01, currency: 'USD' },
+      });
+      messageChunk(sessionId, 'Ran echo hello.\n');
+      respond(id, { stopReason: 'end_turn' });
+      return;
+    }
+    case 'plan': {
+      notify(sessionId, {
+        sessionUpdate: 'plan',
+        entries: [
+          { content: 'Understand the request', priority: 'high', status: 'completed' },
+          { content: 'Finish the work', priority: 'medium', status: 'in_progress' },
+        ],
+      });
+      messageChunk(sessionId, 'Planned two steps.\n');
+      respond(id, { stopReason: 'end_turn' });
+      return;
+    }
+    case 'permission': {
+      const cwd = session?.cwd ?? process.cwd();
+      const target = process.env.FAKE_ACP_TARGET ?? path.join(cwd, 'fake-agent.txt');
+      notify(sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tool-perm-1',
+        title: `Edit file: ${target}`,
+        kind: 'edit',
+        status: 'pending',
+        rawInput: { path: target, content: 'x' },
+      });
+      const answer = await requestPermission(sessionId, {
+        sessionId,
+        toolCall: {
+          toolCallId: 'tool-perm-1',
+          title: `Edit file: ${target}`,
+          kind: 'edit',
+          rawInput: { path: target },
+        },
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'allow-always', name: 'Always allow', kind: 'allow_always' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+      });
+      const outcome = answer?.outcome ?? {};
+      if (outcome.outcome === 'cancelled') {
+        respond(id, { stopReason: 'cancelled' });
+        return;
+      }
+      const allowed = outcome.outcome === 'selected' && /^allow/.test(String(outcome.optionId ?? ''));
+      notify(sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tool-perm-1',
+        status: allowed ? 'in_progress' : 'failed',
+        title: `Edit file: ${target}`,
+      });
+      if (!allowed) {
+        messageChunk(sessionId, 'Permission denied by the client; nothing was changed.\n');
+        respond(id, { stopReason: 'end_turn' });
+        return;
+      }
+      doWork(sessionId, text);
+      notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tool-perm-1', status: 'completed' });
+      respond(id, { stopReason: 'end_turn' });
+      return;
+    }
+    default: {
+      // ok and no-load behave the same once a session exists.
+      doWork(sessionId, text);
+      respond(id, { stopReason: 'end_turn' });
+      return;
+    }
+  }
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+
+rl.on('line', (line) => {
+  if (line.trim().length === 0) return;
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (!message || typeof message !== 'object') return;
+
+  // Response to a client-side request we issued (permissions).
+  if (!('method' in message) && 'id' in message && clientRequests.has(String(message.id))) {
+    const resolve = clientRequests.get(String(message.id));
+    clientRequests.delete(String(message.id));
+    resolve(message.error ? { outcome: { outcome: 'cancelled' } } : message.result);
+    return;
+  }
+
+  if (typeof message.method !== 'string') return;
+  const { method, params = {} } = message;
+  const id = 'id' in message ? message.id : undefined;
+  logRequest(method, params);
+
+  switch (method) {
+    case 'initialize': {
+      respond(id, {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: MODE !== 'no-load' },
+        agentInfo: { name: 'fake-acp-agent', title: 'Fake ACP Agent', version: '1.0.0' },
+      });
+      return;
+    }
+    case 'session/new': {
+      if (MODE === 'auth-required') {
+        respondError(id, -32000, 'Authentication required', {
+          authMethods: [{ id: 'fake-login', type: 'agent', name: 'Fake agent login' }],
+        });
+        return;
+      }
+      sessionCounter += 1;
+      const sessionId = `fake-sess-${sessionCounter}`;
+      sessions.set(sessionId, { id: sessionId, cwd: params.cwd ?? process.cwd(), pendingCancel: null });
+      respond(id, { sessionId });
+      return;
+    }
+    case 'session/load': {
+      if (process.env.FAKE_ACP_LOAD_FAIL) {
+        respondError(id, -32002, 'Resource not found', { sessionId: params.sessionId });
+        return;
+      }
+      const sessionId = params.sessionId;
+      if (!sessions.has(sessionId)) {
+        sessions.set(sessionId, { id: sessionId, cwd: params.cwd ?? process.cwd(), pendingCancel: null });
+      }
+      respond(id, {});
+      return;
+    }
+    case 'session/prompt': {
+      void handlePrompt(id, params);
+      return;
+    }
+    case 'session/cancel': {
+      const session = sessions.get(params.sessionId);
+      if (session?.pendingCancel) {
+        const pending = session.pendingCancel;
+        session.pendingCancel = null;
+        respond(pending.id, { stopReason: 'cancelled' });
+      }
+      return;
+    }
+    case 'session/close': {
+      respond(id, {});
+      return;
+    }
+    default: {
+      if (id !== undefined) respondError(id, -32601, `Method not found: ${method}`);
+      return;
+    }
+  }
+});
+
+rl.on('close', () => {
+  process.exit(0);
+});

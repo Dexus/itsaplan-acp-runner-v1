@@ -1,0 +1,244 @@
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Writable } from 'node:stream';
+import { afterEach, describe, expect, it } from 'vitest';
+import { main, type CliIo } from '../../src/cli.js';
+import { Ledger } from '../../src/ledger/db.js';
+import { createTempRepo, makeTempDir, type TempRepo } from '../fixtures/tmp-repo.js';
+import { FAKE_AGENT } from './helpers.js';
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+});
+
+interface Capture {
+  io: CliIo;
+  stdout(): string;
+  stderr(): string;
+}
+
+function capture(cwd: string, env: NodeJS.ProcessEnv = {}): Capture {
+  let out = '';
+  let err = '';
+  const stdout = new Writable({
+    write(chunk, _encoding, callback): void {
+      out += chunk.toString();
+      callback();
+    },
+  });
+  const stderr = new Writable({
+    write(chunk, _encoding, callback): void {
+      err += chunk.toString();
+      callback();
+    },
+  });
+  return { io: { stdout, stderr, cwd, env }, stdout: () => out, stderr: () => err };
+}
+
+interface TestEnv {
+  repo: TempRepo;
+  stateDir: string;
+  worktreeRoot: string;
+  configPath: string;
+}
+
+async function setupConfig(agentEnv: Record<string, string>): Promise<TestEnv> {
+  const repo = await createTempRepo('itsaplan-exec-');
+  const stateDir = await makeTempDir('itsaplan-exec-state-');
+  const worktreeRoot = path.join(stateDir, 'worktrees');
+  const config = {
+    stateDir,
+    logLevel: 'error',
+    instances: [
+      {
+        name: 'test',
+        url: 'http://127.0.0.1:9',
+        project: 'APP',
+        repo: repo.path,
+        apiKeys: { board: 'test-key' },
+        agent: {
+          preset: 'custom',
+          command: process.execPath,
+          args: [FAKE_AGENT],
+          model: null,
+          effort: null,
+          env: agentEnv,
+        },
+        workspace: {
+          provider: 'git',
+          branchTemplate: 'itsaplan/{identifier}',
+          base: 'main',
+          root: worktreeRoot,
+          sync: 'none',
+          push: 'never',
+        },
+        execution: {
+          provider: 'acp',
+          orca: { mode: 'worker', runPerProject: true },
+          timeoutMs: 60_000,
+        },
+        permissions: { mode: 'workspace', allow: [], deny: [] },
+        reporting: { queue: false, board: { comment: true, moveTo: null }, chat: false },
+      },
+    ],
+  };
+  const configPath = path.join(stateDir, 'itsaplan-acp.json');
+  await fs.mkdir(path.dirname(configPath), { recursive: true });
+  await fs.writeFile(configPath, JSON.stringify(config, null, 2), 'utf8');
+  cleanups.push(() => repo.cleanup());
+  cleanups.push(() => fs.rm(stateDir, { recursive: true, force: true }));
+  return { repo, stateDir, worktreeRoot, configPath };
+}
+
+interface ExecResult {
+  code: number;
+  json: {
+    ok: boolean;
+    result: {
+      run: {
+        id: string;
+        status: string;
+        summary: string;
+        error: string | null;
+        attempt: number;
+        agent: { preset: string; command: string; args: string[]; source: string };
+        branch: string;
+        base: string;
+        worktree: string;
+        created: boolean;
+        commits: string[];
+        checks: Array<{ name: string; status: string }>;
+        prs: Array<{ url: string }>;
+        sessionId: string | null;
+        priorSessionId: string | null;
+      };
+    };
+  };
+}
+
+async function execOnce(env: TestEnv, extraArgs: string[] = []): Promise<ExecResult> {
+  const io = capture(env.stateDir, {});
+  const code = await main(['exec', '--issue', 'APP-1', '--config', env.configPath, '--json', ...extraArgs], io.io);
+  return { code, json: JSON.parse(io.stdout()) as ExecResult['json'] };
+}
+
+describe('exec command (E2E with the fake agent)', () => {
+  it('creates the workspace, runs the agent, and persists the result', async () => {
+    const env = await setupConfig({});
+    const { code, json } = await execOnce(env);
+
+    expect(code).toBe(0);
+    expect(json.ok).toBe(true);
+    const run = json.result.run;
+    expect(run.status).toBe('success');
+    expect(run.branch).toBe('itsaplan/APP-1');
+    expect(run.agent.preset).toBe('custom');
+    expect(run.agent.command).toBe(process.execPath);
+    expect(run.agent.source).toBe('custom');
+    expect(run.sessionId).toMatch(/^fake-sess-\d+$/);
+
+    // The workspace was created and the agent edited and committed a file.
+    const worktree = run.worktree;
+    expect(worktree.startsWith(env.worktreeRoot)).toBe(true);
+    const edited = await fs.readFile(path.join(worktree, 'fake-agent.txt'), 'utf8');
+    expect(edited).toContain('fake agent output for APP-1');
+    expect(run.commits.length).toBe(1);
+
+    // The result file exists inside the worktree.
+    const resultFile = path.join(worktree, '.itsaplan', 'runs', `${run.id}.json`);
+    expect(JSON.parse(await fs.readFile(resultFile, 'utf8'))).toMatchObject({ status: 'success' });
+
+    // The ledger run is persisted with the outcome and the ACP session.
+    const ledger = new Ledger(path.join(env.stateDir, 'ledger.db'));
+    try {
+      const record = ledger.getRun(run.id);
+      expect(record?.status).toBe('success');
+      expect(record?.source).toBe('manual');
+      expect(record?.agent).toBe('custom');
+      expect(record?.acpSessionId).toBe(run.sessionId);
+      expect(record?.resultJson).toContain('Fake agent completed work for APP-1');
+      expect(record?.endedAt).toBeGreaterThan(0);
+
+      const events = ledger.listEvents(run.id);
+      expect(events.some((event) => event.kind === 'message')).toBe(true);
+
+      const issue = ledger.getIssueByIdentifier('test/APP', 'APP-1');
+      expect(issue?.branch).toBe('itsaplan/APP-1');
+      expect(issue?.worktreePath).toBe(worktree);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('reuses the workspace and the prior ACP session on a second run', async () => {
+    const env = await setupConfig({});
+    const first = await execOnce(env);
+    expect(first.json.result.run.status).toBe('success');
+    expect(first.json.result.run.created).toBe(true);
+
+    const second = await execOnce(env);
+    expect(second.code).toBe(0);
+    const run = second.json.result.run;
+    expect(run.created).toBe(false);
+    expect(run.worktree).toBe(first.json.result.run.worktree);
+    expect(run.priorSessionId).toBe(first.json.result.run.sessionId);
+    expect(run.sessionId).toBe(first.json.result.run.sessionId);
+    expect(run.attempt).toBe(2);
+  });
+
+  it('reports a failed run with a clear auth error and exit code 1', async () => {
+    const env = await setupConfig({ FAKE_ACP_MODE: 'auth-required' });
+    const io = capture(env.stateDir);
+    const code = await main(['exec', '--issue', 'APP-1', '--config', env.configPath, '--json'], io.io);
+    expect(code).toBe(1);
+    const json = JSON.parse(io.stdout()) as ExecResult['json'];
+    expect(json.ok).toBe(true);
+    expect(json.result.run.status).toBe('failed');
+    expect(json.result.run.error).toContain('authentication');
+
+    const ledger = new Ledger(path.join(env.stateDir, 'ledger.db'));
+    try {
+      const record = ledger.getRun(json.result.run.id);
+      expect(record?.status).toBe('failed');
+      expect(record?.error).toContain('authentication');
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('prints a human summary without --json', async () => {
+    const env = await setupConfig({});
+    const io = capture(env.stateDir);
+    const code = await main(['exec', '--issue', 'APP-1', '--config', env.configPath], io.io);
+    expect(code).toBe(0);
+    const text = io.stdout();
+    expect(text).toContain('status: success');
+    expect(text).toContain('branch: itsaplan/APP-1');
+    expect(text).toContain(`worktree: ${path.join(env.worktreeRoot, 'test', 'APP', 'APP-1')}`);
+    expect(text).toContain('Fake agent completed work for APP-1');
+  });
+
+  it('rejects unknown flags and a missing --issue', async () => {
+    const env = await setupConfig({});
+    const missing = capture(env.stateDir);
+    expect(await main(['exec', '--config', env.configPath, '--json'], missing.io)).toBe(2);
+
+    const unknown = capture(env.stateDir);
+    expect(await main(['exec', '--issue', 'APP-1', '--wat', '--config', env.configPath], unknown.io)).toBe(2);
+  });
+
+  it('streams agent events to stderr with --print-events', async () => {
+    const env = await setupConfig({});
+    const io = capture(env.stateDir);
+    const code = await main(
+      ['exec', '--issue', 'APP-1', '--config', env.configPath, '--print-events'],
+      io.io,
+    );
+    expect(code).toBe(0);
+    expect(io.stderr()).toContain('Fake agent working');
+    expect(io.stdout()).toContain('status: success');
+  });
+});
