@@ -155,6 +155,10 @@ async function handlePrompt(id, params) {
     .map((block) => (block?.type === 'text' ? block.text : ''))
     .join('');
 
+  // Test hook: hold the turn so timing (instance caps, overlap) is observable.
+  const delayMs = Number.parseInt(process.env.FAKE_ACP_DELAY_MS ?? '0', 10);
+  if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+
   switch (MODE) {
     case 'crash': {
       messageChunk(sessionId, 'about to crash\n');

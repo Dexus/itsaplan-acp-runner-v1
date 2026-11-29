@@ -73,6 +73,8 @@ export interface HarnessOptions {
   stateDir?: string;
   worktreeRoot?: string;
   machine?: string;
+  /** Instance-level intake.concurrency cap (total runs across all agents). */
+  intakeConcurrency?: number;
   enable?: { queue?: boolean; board?: boolean; chat?: boolean };
   /** Per-channel API key overrides; distinct keys enable fallback tests. */
   apiKeys?: { queue?: string; board?: string; chat?: string };
@@ -178,6 +180,7 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
               },
             }),
         intake: {
+          ...(options.intakeConcurrency !== undefined ? { concurrency: options.intakeConcurrency } : {}),
           queue: { enabled: enable.queue ?? false, concurrency: options.concurrency ?? 1 },
           board: {
             enabled: enable.board ?? false,

@@ -69,6 +69,23 @@ export interface TrackerListOptions {
   offset?: number;
 }
 
+/** One stored AG-UI event of a run trace, as the server kept it. */
+export interface TrackerTraceEvent {
+  event: Record<string, unknown>;
+  receivedAt: string;
+}
+
+/** `GET /agent-runs/{id}/trace`. Reading requires an agent-manager or run
+ * initiator key; a plain agent key gets 403. */
+export interface TrackerRunTrace {
+  attempt: number;
+  previousAttempt: number | null;
+  sessionId: string | null;
+  sessionUrl: string | null;
+  truncated: boolean;
+  events: TrackerTraceEvent[];
+}
+
 export interface TrackerClientOptions {
   baseUrl: string;
   apiKey: string;

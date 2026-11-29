@@ -136,6 +136,11 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Instance-level cap on total concurrent runs across every agent and intake of this instance. Unset means no cap beyond the per-agent limits."
+        },
         "queue": {
           "type": "object",
           "additionalProperties": false,

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { FakeItsaplanServer } from './server.js';
 import { buildHarness, makeRemoteRepo, waitFor, type Harness, type RemoteRepo } from './harness.js';
 
@@ -65,5 +65,109 @@ describe('e2e queue wins over board for the same issue', () => {
     expect(server.count('/projects/APP/issues/board')).toBeGreaterThanOrEqual(1);
     expect(server.commentBodies(1)).toHaveLength(0);
     expect(server.boardIssue(1)?.columnId).toBe('col-1');
+  });
+});
+
+/**
+ * Instance-level cap: `intake.concurrency` bounds total concurrent runs
+ * across every agent of the instance, on top of the per-agent limits.
+ */
+describe('e2e instance-level concurrency cap', () => {
+  let server: FakeItsaplanServer;
+  let remote: RemoteRepo;
+  let harness: Harness;
+
+  beforeAll(async () => {
+    server = new FakeItsaplanServer();
+    await server.start();
+    remote = await makeRemoteRepo();
+  });
+
+  afterAll(async () => {
+    await server.stop();
+    await remote.cleanup();
+  });
+
+  afterEach(async () => {
+    await harness?.cleanup();
+    server.queueResults.clear();
+    server.queueResultKeys.clear();
+    server.queueEvents.clear();
+    server.worklogs.clear();
+    server.comments.clear();
+    server.requests.length = 0;
+    server.meByKey.clear();
+  });
+
+  function twoAgentHarness(intakeConcurrency: number): Promise<Harness> {
+    server.meByKey.set('key-a', { id: 'user-a', name: 'Agent A' });
+    server.meByKey.set('key-b', { id: 'user-b', name: 'Agent B' });
+    return buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { queue: true },
+      intakeConcurrency,
+      agents: [
+        { name: 'claude-primary', preset: 'claude', queueKey: 'key-a', env: { FAKE_ACP_SESSION_ID: 'cap-a' } },
+        { name: 'codex-reviewer', preset: 'codex', queueKey: 'key-b', env: { FAKE_ACP_SESSION_ID: 'cap-b' } },
+      ],
+    });
+  }
+
+  async function runTwoDelegatedIssues(
+    runA: string,
+    runB: string,
+    issues: [number, number],
+  ): Promise<Array<{ startedAt: number; endedAt: number }>> {
+    server.enqueueRun({ id: runA, issueId: issues[0], issueIdentifier: `APP-${issues[0]}`, apiKey: 'key-a' });
+    server.enqueueRun({ id: runB, issueId: issues[1], issueIdentifier: `APP-${issues[1]}`, apiKey: 'key-b' });
+
+    const scheduler = harness.buildScheduler({ once: false, heartbeatIntervalMs: 2_000 });
+    const done = scheduler.run();
+    // Wait for the results AND the ledger rows: stopping on the report alone
+    // races the ledger's status update.
+    await waitFor(
+      () =>
+        server.queueResults.has(runA) &&
+        server.queueResults.has(runB) &&
+        harness.ledger.listRuns({ limit: 10 }).filter((run) => run.status === 'success').length >= 2,
+      60_000,
+      100,
+    );
+    scheduler.stop();
+    await done;
+
+    return harness.ledger
+      .listRuns({ limit: 10 })
+      .filter((run) => run.status === 'success')
+      .map((run) => ({ startedAt: run.startedAt ?? 0, endedAt: run.endedAt ?? 0 }));
+  }
+
+  it('serializes runs across agents when intake.concurrency is 1', async () => {
+    harness = await twoAgentHarness(1);
+    process.env.FAKE_ACP_DELAY_MS = '700';
+    try {
+      const intervals = await runTwoDelegatedIssues('run_cap_a', 'run_cap_b', [1, 2]);
+      expect(intervals).toHaveLength(2);
+      const [first, second] = intervals.sort((a, b) => a.startedAt - b.startedAt);
+      // The second run may only start once the first has ended.
+      expect(second!.startedAt).toBeGreaterThanOrEqual(first!.endedAt);
+    } finally {
+      delete process.env.FAKE_ACP_DELAY_MS;
+    }
+  });
+
+  it('runs the same two agents in parallel without the cap', async () => {
+    harness = await twoAgentHarness(0 + 2);
+    process.env.FAKE_ACP_DELAY_MS = '700';
+    try {
+      const intervals = await runTwoDelegatedIssues('run_cap_c', 'run_cap_d', [3, 4]);
+      expect(intervals).toHaveLength(2);
+      const [first, second] = intervals.sort((a, b) => a.startedAt - b.startedAt);
+      // Uncapped, the two agents overlap (the same delay runs concurrently).
+      expect(second!.startedAt).toBeLessThan(first!.endedAt);
+    } finally {
+      delete process.env.FAKE_ACP_DELAY_MS;
+    }
   });
 });

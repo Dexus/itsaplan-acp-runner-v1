@@ -1,7 +1,23 @@
 import path from 'node:path';
-import { expandHome, identifierIssueRef, projectRef } from '../config/schema.js';
+import { expandHome, identifierIssueRef, projectRef, type AgentConfig, type InstanceConfig } from '../config/schema.js';
 import { AcpSessionStore } from '../acp/sessions.js';
 import { agentFromOverride, resolvePreset } from '../acp/presets.js';
+
+/**
+ * Resolve `--agent`: a configured `agents[]` entry name wins (so multi-agent
+ * configs can be exec'd by name); otherwise the legacy reading — a preset
+ * name or an explicit command overriding the default agent.
+ */
+export function resolveAgentSelection(
+  instance: InstanceConfig,
+  override: string | undefined,
+): { agent: AgentConfig; name: string } {
+  const value = override?.trim();
+  const entry = value ? instance.agents.find((candidate) => candidate.name === value) : undefined;
+  if (entry) return { agent: entry, name: entry.name };
+  const agent = agentFromOverride(instance.agent, override);
+  return { agent, name: agent.preset };
+}
 import { AcpBackend, ledgerHandoff } from '../backends/acp.js';
 import type { RunOutcome, RunTask } from '../backends/types.js';
 import { WorkspaceManager } from '../workspace/worktree.js';
@@ -32,7 +48,7 @@ function summarizeOutcome(outcome: RunOutcome, workspace: { path: string; branch
 async function execCommand(args: string[], context: CommandContext): Promise<CommandResult> {
   const parsed = parseFlags(args, {
     issue: { type: 'string', description: 'issue identifier (e.g. APP-42)' },
-    agent: { type: 'string', description: 'preset name (claude, codex, opencode) or explicit command' },
+    agent: { type: 'string', description: 'agent entry name from agents[], a preset (claude, codex, opencode), or an explicit command' },
     prompt: { type: 'string', description: 'additional task prompt' },
     instance: { type: 'string', description: 'select a configured instance' },
     'print-events': { type: 'boolean', description: 'stream agent events to stderr' },
@@ -49,8 +65,9 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
   const instance = requireInstance(context, stringFlag(parsed, 'instance'));
   const ledger = requireLedger(context);
   const logger = context.logger;
-  const agentConfig = agentFromOverride(instance.agent, stringFlag(parsed, 'agent'));
-  const agentName = agentConfig.preset;
+  const selection = resolveAgentSelection(instance, stringFlag(parsed, 'agent'));
+  const agentConfig = selection.agent;
+  const agentName = selection.name;
   const preset = await resolvePreset(agentConfig, { env: context.env });
 
   const repo = path.resolve(context.cwd, expandHome(instance.repo));
@@ -235,10 +252,10 @@ export const execCommandDefinition: CommandDefinition = {
   name: 'exec',
   summary: 'run one agent against one issue',
   usage:
-    'itsaplan-acp exec --issue <IDENTIFIER> [--agent <claude|codex|opencode|command>] [--prompt <text>] [--instance <name>] [--print-events]',
+    'itsaplan-acp exec --issue <IDENTIFIER> [--agent <agents-entry|preset|command>] [--prompt <text>] [--instance <name>] [--print-events]',
   details: [
     'Resolves the instance and workspace, creates a manual ledger run, executes the ACP backend, and persists the result.',
-    '--agent overrides the configured preset for this run; a non-preset value is used as an explicit command.',
+    '--agent: a configured agents[] entry name (recommended), a preset name (claude, codex, opencode), or an explicit command overriding the default.',
     'Exit code is 0 on success, 1 on failure or cancellation.',
   ],
   run: execCommand,

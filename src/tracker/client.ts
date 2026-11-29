@@ -9,6 +9,7 @@ import type {
   TrackerListOptions,
   TrackerProject,
   TrackerRequestOptions,
+  TrackerRunTrace,
   TrackerUser,
 } from './types.js';
 
@@ -227,6 +228,12 @@ export class TrackerClient {
     const data = await this.get<unknown>(`/projects/${encodeURIComponent(String(project))}/issues/board`, options);
     if (data && typeof data === 'object') return data as TrackerBoard;
     return { columns: [] };
+  }
+
+  /** Run trace as the server stored it. Agent keys get 403: only agent
+   * managers or the run initiator may read a trace. */
+  async runTrace(runId: string | number, options: TrackerRequestOptions = {}): Promise<TrackerRunTrace> {
+    return this.get<TrackerRunTrace>(`/agent-runs/${encodeURIComponent(String(runId))}/trace`, options);
   }
 
   async issues(

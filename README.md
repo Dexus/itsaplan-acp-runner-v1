@@ -125,6 +125,7 @@ below). `agent` and `agents` are mutually exclusive.
 | `agents[].apiKeys.queue` | instance key | Required per agent when queue intake is on; this key claims only the runs delegated to that agent. |
 | `apiKeys.*` | — | Instance-level keys: the board/personal key for the one scanner, and the fallback channels for shorthand configs. |
 | `intake.queue.concurrency` | `1` | Default per-agent concurrency; an entry's `concurrency` overrides it. |
+| `intake.concurrency` | unset | Instance-level cap on total concurrent runs across every agent and intake. Unset means no cap beyond the per-agent limits. |
 | `intake.board.enabled` | `false` | Delegation-first default: agents work only on what the server hands them. Board users must set `enabled: true`. |
 | `intake.board.columns` | `[]` | Eligible column names; unknown names are a config error. With delegation-first, empty means every open column. |
 | `intake.board.labels` | `[]` | When non-empty, the issue needs one of these labels. |
@@ -262,7 +263,7 @@ every line, error, and JSON envelope.
 | `run [--once] [--instance <name>]` | Run the intake scheduler until SIGINT/SIGTERM, or one pass per intake with `--once`. |
 | `exec --issue <KEY> [--agent …] [--prompt …]` | One-off ACP run on the issue's branch/worktree. |
 | `branch <IDENTIFIER> [--print-path]` | Ensure (and report) the issue branch/worktree; nothing is reset or forced. |
-| `status` / `runs` / `logs <run>` | Ledger state, run history, and streamed events; `status` lists each configured agent (name, preset, keys, last run). |
+| `status` / `runs` / `logs <run>` | Ledger state, run history, and streamed events; `status` lists each configured agent (name, preset, keys, last run). For queue runs, `logs` also fetches the server-side trace (`GET /agent-runs/{id}/trace`) with the board key first and the agent key as fallback — agent keys get 403 (only agent managers or the run initiator may read a trace), so configure `apiKeys.board` to read traces locally. |
 | `cancel <run>` | Set the cancel flag; the scheduler stops the run within ~2s and reports it. |
 | `gc [--force]` | Reap leases, clear stale records, prune old runs; `--force` removes clean worktrees and merged branches. |
 

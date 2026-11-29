@@ -1,7 +1,13 @@
 import { NotFoundError, UsageError } from '../util/errors.js';
 import { parseFlags, numberFlag } from './args.js';
 import { requireLedger, type CommandContext, type CommandDefinition, type CommandResult } from './context.js';
-import type { RunEventRecord } from '../ledger/types.js';
+import type { RunEventRecord, RunRecord } from '../ledger/types.js';
+import { ItsaplanApiError, TrackerClient } from '../tracker/client.js';
+import type { TrackerRunTrace, TrackerTraceEvent } from '../tracker/types.js';
+import type { Config } from '../config/schema.js';
+
+/** How many trace events `logs` prints; the server may hold many more. */
+const TRACE_DISPLAY_LIMIT = 200;
 
 function eventText(event: RunEventRecord): string {
   const payload = event.payload;
@@ -28,6 +34,61 @@ function parseResultJson(value: string | null): unknown {
   }
 }
 
+function traceEventText(entry: TrackerTraceEvent): string {
+  const event = entry.event ?? {};
+  const type = typeof event['type'] === 'string' ? event['type'] : '?';
+  let text = '';
+  for (const key of ['delta', 'text', 'title', 'message']) {
+    const value = event[key];
+    if (typeof value === 'string' && value.length > 0) {
+      text = value;
+      break;
+    }
+  }
+  return `${type}${text ? ` ${text}` : ''}`;
+}
+
+/**
+ * Fetch the server-side trace for a queue run. The board/personal key reads
+ * traces; agent keys get 403 (only agent managers or the run initiator may),
+ * so it is tried first and the agent key is the fallback.
+ */
+async function fetchServerTrace(
+  run: RunRecord,
+  config: Config | null,
+): Promise<{ trace: TrackerRunTrace | null; note: string | null }> {
+  if (run.source !== 'queue' || !config) return { trace: null, note: null };
+  const instance = config.instances.find((candidate) => run.issueRef.startsWith(`${candidate.name}/`));
+  if (!instance) return { trace: null, note: null };
+
+  const candidates: Array<{ label: string; apiKey: string }> = [];
+  if (instance.apiKeys.board !== undefined) candidates.push({ label: 'board', apiKey: instance.apiKeys.board });
+  const entry = instance.agents.find((agent) => agent.name === run.agent);
+  if (entry?.apiKeys.queue !== undefined) candidates.push({ label: 'agent', apiKey: entry.apiKeys.queue });
+  if (candidates.length === 0) return { trace: null, note: 'server trace: skipped (no API key configured for this instance)' };
+
+  let forbidden = false;
+  for (const candidate of candidates) {
+    try {
+      const client = new TrackerClient({ baseUrl: instance.url, apiKey: candidate.apiKey });
+      return { trace: await client.runTrace(run.id), note: null };
+    } catch (error) {
+      if (error instanceof ItsaplanApiError && error.status === 403) {
+        forbidden = true;
+        continue;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      return { trace: null, note: `server trace: unavailable (${message})` };
+    }
+  }
+  return {
+    trace: null,
+    note: forbidden
+      ? 'server trace: not readable with the configured keys (403 — agent keys cannot read traces; only agent managers or the run initiator can)'
+      : 'server trace: not readable with the configured keys',
+  };
+}
+
 async function logsCommand(args: string[], context: CommandContext): Promise<CommandResult> {
   const parsed = parseFlags(args, {
     limit: { type: 'string', alias: 'n', description: 'maximum number of events' },
@@ -41,7 +102,8 @@ async function logsCommand(args: string[], context: CommandContext): Promise<Com
   const run = ledger.getRun(runId);
   if (!run) throw new NotFoundError(`run not found: ${runId}`, { runId });
   const events = ledger.listEvents(runId, numberFlag(parsed, 'after') ?? 0, numberFlag(parsed, 'limit') ?? 10_000);
-  const result = { run, events, result: parseResultJson(run.resultJson) };
+  const { trace, note } = await fetchServerTrace(run, context.config);
+  const result = { run, events, result: parseResultJson(run.resultJson), trace };
 
   const lines: string[] = [
     `run: ${run.id}`,
@@ -63,6 +125,21 @@ async function logsCommand(args: string[], context: CommandContext): Promise<Com
     lines.push('');
     lines.push('result:');
     lines.push(run.resultJson);
+  }
+  if (trace) {
+    lines.push('');
+    const head = trace.events.length > TRACE_DISPLAY_LIMIT
+      ? `… ${trace.events.length - TRACE_DISPLAY_LIMIT} earlier events\n`
+      : '';
+    lines.push(
+      `server trace (attempt ${trace.attempt}${trace.sessionUrl ? `, ${trace.sessionUrl}` : ''}${trace.truncated ? ', truncated' : ''}):\n${head}${trace.events
+        .slice(-TRACE_DISPLAY_LIMIT)
+        .map((entry) => `${entry.receivedAt} ${traceEventText(entry)}`)
+        .join('\n')}`,
+    );
+  } else if (note) {
+    lines.push('');
+    lines.push(note);
   }
   return { result, output: lines.join('\n') };
 }

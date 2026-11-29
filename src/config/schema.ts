@@ -46,6 +46,12 @@ export interface ChatIntakeConfig {
 }
 
 export interface IntakeConfig {
+  /**
+   * Instance-level cap on the total number of runs executing at once across
+   * every agent and intake of this instance. Unset means no cap beyond the
+   * per-agent limits.
+   */
+  concurrency?: number;
   queue: QueueIntakeConfig;
   board: BoardIntakeConfig;
   chat: ChatIntakeConfig;

@@ -113,6 +113,8 @@ interface AgentRunner {
   logger: Logger;
   machine: string;
   gate: Semaphore;
+  /** Shared instance-level cap (`intake.concurrency`); null when uncapped. */
+  instanceGate: Semaphore | null;
   queueIntake?: Intake;
   chatIntake?: Intake;
   sessions: AcpSessionStore;
@@ -506,6 +508,12 @@ export class Scheduler {
     const worklogClients = new Map<string, TrackerClient>();
     const identities = new Map<string, string | null>();
 
+    // One shared gate per instance caps total in-flight runs across agents.
+    const instanceGate =
+      instance.intake.concurrency !== undefined
+        ? new Semaphore(Math.max(1, instance.intake.concurrency))
+        : null;
+
     const agents: AgentRunner[] = instance.agents.map((agent) => {
       const agentLogger = logger.child({ agent: agent.name });
       const runner: AgentRunner = {
@@ -516,6 +524,7 @@ export class Scheduler {
         logger: agentLogger,
         machine,
         gate: new Semaphore(Math.max(1, agent.concurrency ?? instance.intake.queue.concurrency)),
+        instanceGate,
         sessions,
         worklogClients,
         counts: { claimed: 0, started: 0, succeeded: 0, failed: 0, canceled: 0, dropped: 0 },
@@ -778,6 +787,7 @@ export class Scheduler {
     let worktreeLeaseHeld = false;
     let worktreeResource: string | null = null;
     let slotAcquired = false;
+    let instanceSlotAcquired = false;
 
     try {
       const issueRef = this.issueRefFor(runner.instance, task);
@@ -795,6 +805,15 @@ export class Scheduler {
         return;
       }
 
+      if (runner.instanceGate) {
+        instanceSlotAcquired = await runner.instanceGate.acquire(runSignal);
+        if (!instanceSlotAcquired) {
+          runner.counts.dropped += 1;
+          log.info('shutting down before start; releasing claim', {});
+          await this.releaseClaim(runner, intake, task, issueRef, 'shutting down');
+          return;
+        }
+      }
       slotAcquired = await runner.gate.acquire(runSignal);
       if (!slotAcquired) {
         runner.counts.dropped += 1;
@@ -904,6 +923,7 @@ export class Scheduler {
         this.ledger.releaseLease(worktreeResource, task.runId);
       }
       if (slotAcquired) runner.gate.release();
+      if (instanceSlotAcquired && runner.instanceGate) runner.instanceGate.release();
     }
   }
 

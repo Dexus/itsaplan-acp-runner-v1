@@ -245,6 +245,9 @@ function parseIntake(value: unknown, jsonPath: string): IntakeConfig {
   const object = optionalObject(value, jsonPath);
   if (!object) return defaults;
 
+  const concurrency = optionalPositiveInteger(object, 'concurrency', `${jsonPath}.concurrency`, Number.NaN);
+  if (!Number.isNaN(concurrency)) defaults.concurrency = concurrency;
+
   const queueObject = optionalObject(object.queue, `${jsonPath}.queue`) ?? {};
   const queue: QueueIntakeConfig = {
     enabled: optionalBoolean(queueObject, 'enabled', `${jsonPath}.queue.enabled`) ?? defaults.queue.enabled,
@@ -290,7 +293,12 @@ function parseIntake(value: unknown, jsonPath: string): IntakeConfig {
     enabled: optionalBoolean(chatObject, 'enabled', `${jsonPath}.chat.enabled`) ?? defaults.chat.enabled,
   };
 
-  return { queue, board, chat };
+  return {
+    ...(defaults.concurrency !== undefined ? { concurrency: defaults.concurrency } : {}),
+    queue,
+    board,
+    chat,
+  };
 }
 
 function parseAgent(value: unknown, jsonPath: string): AgentConfig {
