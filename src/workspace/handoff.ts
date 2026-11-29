@@ -201,7 +201,12 @@ export function buildHandoff(input: HandoffInput): string {
   lines.push('```');
   lines.push('');
   lines.push(`5. Print \`ITSAPLAN_RESULT: ${resultPath}\` as the last line of your output.`);
-  lines.push('6. Never mark the issue complete yourself. Never force-push, reset --hard, or clean the worktree.');
+  lines.push(
+    '6. Never mark the issue complete yourself. Never force-push, reset --hard, or clean the worktree.',
+  );
+  lines.push(
+    '7. Write the result file atomically: create a sibling temp file first, then rename it onto the path.',
+  );
   lines.push('');
   return lines.join('\n');
 }

@@ -42,6 +42,9 @@ import {
 export const CONFIG_ENV_VAR = 'ITSAPLAN_ACP_CONFIG';
 export const CONFIG_FILE_NAME = 'itsaplan-acp.json';
 
+/** Published JSON Schema for `itsaplan-acp.json`; written as `$schema` by init. */
+export const SCHEMA_URL = 'https://raw.githubusercontent.com/itsaplan/itsapan-acp-runner/main/schema/itsaplan-acp.schema.json';
+
 export interface LoadConfigOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
@@ -481,6 +484,7 @@ export async function loadConfigWithSource(configPath?: string, options: LoadCon
 /** Render the JSON config template written by `itsaplan-acp init`. */
 export function configTemplate(): string {
   const template = {
+    $schema: SCHEMA_URL,
     stateDir: DEFAULT_STATE_DIR,
     logLevel: 'info',
     instances: [

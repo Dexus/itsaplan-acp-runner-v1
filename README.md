@@ -1,75 +1,77 @@
-# itsaplan-acp-runner
+# itsaplan-acp
 
-Standalone TypeScript CLI that runs coding agents over the [Agent Client Protocol
-(ACP)](https://agentclientprotocol.com) against **It's a Plan** (Community and
-Pro). One issue maps to one reusable branch and one reusable git worktree, so a
-second agent run sees the first run's commits.
+`itsaplan-acp` is a standalone CLI that runs coding agents over the
+[Agent Client Protocol (ACP)](https://agentclientprotocol.com) against
+**It's a Plan** (Community and Pro). One issue maps to one reusable branch and
+one reusable git worktree, so a second agent run — another attempt, another
+agent, or another machine — sees the first run's commits.
 
-This repository implements the full runner: project scaffold, config, shared
-contracts, HTTP client, SQLite ledger, workspace/branch manager, handoff pack,
-the CLI, ACP execution, queue/board/chat intake, reporting, and the optional
-Orca workspace/execution providers.
+- **Intake**: external-agent queue, board scanning, and chat, all against the
+  same SQLite-backed scheduler.
+- **Execution**: ACP agents (Claude Code, Codex, OpenCode) or an optional
+  Orca worker backend.
+- **Safety**: workspace-confined permissions, redacted logs, no force-push,
+  no `reset --hard`, never marks an issue complete.
 
-## Requirements
+## Install
 
-- Node.js >= 24 (built-in `node:sqlite`), or Bun for the single-file binary.
-- `git` on `PATH`.
-- pnpm for development.
-
-## Install and build
+Requirements: Node.js >= 24 (built-in `node:sqlite`) and `git` on `PATH`.
+The [single-file Bun binaries](#single-file-binary-bun) need nothing else.
 
 ```sh
+# from source
+git clone https://github.com/itsaplan/itsapan-acp-runner.git
+cd itsapan-acp-runner
 pnpm install
-pnpm build        # tsc -> dist/
-pnpm test         # vitest
-pnpm typecheck    # tsc --noEmit
+pnpm build          # tsc -> dist/
 node dist/cli.js --help
+
+# or install the published package (Node >= 24)
+npm i -g itsaplan-acp-runner
 ```
 
-## Commands
+## Quickstart
 
-| Command | Status | Purpose |
-| --- | --- | --- |
-| `init` | implemented | Write a starter `itsaplan-acp.json` (refuses overwrite without `--force`). |
-| `doctor` | implemented | Check runtime, git, config, repos, state dirs, worktree roots, and API `/me` per key. |
-| `branch <IDENTIFIER>` | implemented | Ensure the issue branch/worktree; `--print-path` prints only the path. |
-| `status` | implemented | Config, ledger counts, leases, and PID lock. |
-| `runs` | implemented | List ledger runs (`--status`, `--issue`, `--source`, `--limit`). |
-| `logs <run>` | implemented | Show a run and its recorded events. |
-| `cancel <run>` | implemented | Set the run's `cancel_requested` flag; the scheduler stops the run within ~2s. |
-| `gc [--force]` | implemented | Reap expired leases, clear stale worktree records; `--force` also clears dirty-worktree records and prunes old rows. Never deletes worktree directories. |
-| `run [--once]` | implemented | Run the intake scheduler (queue, board, chat) until SIGINT/SIGTERM, or one pass with `--once`. |
-| `exec --issue <KEY>` | implemented | One-off ACP run against an issue's branch/worktree. |
+```sh
+# 1. Write a starter config (0600) in the current directory
+itsaplan-acp init
 
-Global options: `--config <path>`, `--json`, `--help`, `--version`.
+# 2. Point it at your instance, project, and repo; set machine if you like
+$EDITOR itsaplan-acp.json
 
-`--json` always prints one envelope on stdout:
+# 3. Export the keys the template references
+export ITSAPLAN_API_KEY=…        # board / chat
+export ITSAPLAN_QUEUE_KEY=…      # external-agent queue
 
-```json
-{ "ok": true, "result": { } }
+# 4. Verify the whole stack
+itsaplan-acp doctor --json       # runtime, git, keys, permissions, collisions
+
+# 5. Run the scheduler (Ctrl-C stops; claims and runs settle cleanly)
+itsaplan-acp run
+
+# …or a single pass per enabled intake, for cron or testing
+itsaplan-acp run --once --json
+
+# One-off run against an issue without the scheduler
+itsaplan-acp exec --issue APP-7 --prompt "investigate the flaky login test"
 ```
 
-```json
-{ "ok": false, "error": { "code": "config", "message": "instances[0].repo: is required", "details": { "path": "instances[0].repo" } } }
-```
+State lives in `~/.itsaplan-acp` (override with `stateDir`): the SQLite
+ledger, the rotating logs (`logs/runner.log`, 5 files), the PID lock, and by
+default the worktrees under `worktrees/`.
 
-Human output goes to stdout; logs and errors go to stderr. API keys and values
-from `agent.env` are redacted from every log line and error.
+## Config reference
 
-## Config
-
-Discovery order:
-
-1. `--config <path>`
-2. `ITSAPLAN_ACP_CONFIG`
-3. `./itsaplan-acp.json`
-4. `~/.itsaplan-acp/config.json`
-
-Every string value supports `${VAR}` interpolation. A missing variable is an
-error naming the JSON path. Example:
+Discovery order: `--config <path>`, `$ITSAPLAN_ACP_CONFIG`,
+`./itsaplan-acp.json`, `~/.itsaplan-acp/config.json`. Every string value
+supports `${VAR}` interpolation; a missing variable is an error naming the
+JSON path. The schema is published at
+[`schema/itsaplan-acp.schema.json`](schema/itsaplan-acp.schema.json) and `init`
+writes the `$schema` reference, so editors validate the file.
 
 ```json
 {
+  "$schema": "https://raw.githubusercontent.com/itsaplan/itsapan-acp-runner/main/schema/itsaplan-acp.schema.json",
   "stateDir": "~/.itsaplan-acp",
   "logLevel": "info",
   "instances": [
@@ -78,30 +80,19 @@ error naming the JSON path. Example:
       "url": "https://itsaplan.example.com",
       "project": "APP",
       "repo": "~/src/app",
-      "apiKeys": {
-        "queue": "${ITSAPLAN_QUEUE_KEY}",
-        "board": "${ITSAPLAN_API_KEY}",
-        "chat": "${ITSAPLAN_API_KEY}"
-      },
+      "machine": null,
+      "apiKeys": { "queue": "${ITSAPLAN_QUEUE_KEY}", "board": "${ITSAPLAN_API_KEY}", "chat": "${ITSAPLAN_API_KEY}" },
       "intake": {
         "queue": { "enabled": true, "concurrency": 1 },
-        "board": { "enabled": true, "columns": ["To Do"], "labels": ["agent"], "intervalMs": 30000 },
+        "board": { "enabled": true, "columns": ["To Do"], "labels": ["agent"], "intervalMs": 30000, "assignee": null },
         "chat": { "enabled": true }
       },
-      "agent": { "preset": "claude", "command": null, "args": [], "model": null, "effort": null, "env": {} },
+      "agent": { "preset": "claude", "command": null, "args": [], "model": null, "effort": null, "orcaAgent": null, "env": {} },
       "workspace": {
-        "provider": "git",
-        "branchTemplate": "itsaplan/{identifier}",
-        "base": "main",
-        "root": "~/.itsaplan-acp/worktrees",
-        "sync": "ff",
-        "push": "on-success"
+        "provider": "git", "branchTemplate": "itsaplan/{identifier}", "base": "main",
+        "root": "~/.itsaplan-acp/worktrees", "sync": "ff", "push": "on-success"
       },
-      "execution": {
-        "provider": "acp",
-        "orca": { "mode": "worker", "runPerProject": true },
-        "timeoutMs": 1800000
-      },
+      "execution": { "provider": "acp", "orca": { "mode": "worker", "runPerProject": true }, "timeoutMs": 1800000 },
       "permissions": { "mode": "workspace", "allow": [], "deny": [] },
       "reporting": { "queue": true, "board": { "comment": true, "moveTo": "In Review" }, "chat": true }
     }
@@ -109,71 +100,169 @@ error naming the JSON path. Example:
 }
 ```
 
-Defaults: `stateDir` `~/.itsaplan-acp`, `logLevel` `info`, concurrency `1`,
-board interval `30000`, execution timeout `1800000`, branch template
-`itsaplan/{identifier}`, base `main`, sync `ff`, push `on-success`, permissions
-`workspace`. At least one of `apiKeys.queue`, `apiKeys.board`, `apiKeys.chat` is
-required. `workspace.provider` is `git` or `orca`; `execution.provider` is `acp`
-or `orca`; permission mode is `workspace`, `strict`, or `ask`.
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `stateDir` | `~/.itsaplan-acp` | Ledger, logs, lock. Warned about unless `0700`. |
+| `logLevel` | `info` | `debug`, `info`, `warn`, `error`. |
+| `machine` | hostname | Included in logs, comments, and queue output. |
+| `apiKeys.*` | — | One key per channel; at least one required. Treated as secrets. |
+| `intake.queue.concurrency` | `1` | Max simultaneous runs per instance across all intakes. |
+| `intake.board.columns` | `[]` | Eligible column names; unknown names are a config error. |
+| `intake.board.labels` | `[]` | When non-empty, the issue needs one of these labels. |
+| `intake.board.assignee` | — | Optional assignee/delegate filter (id or name). |
+| `agent.preset` | `claude` | `claude`, `codex`, `opencode` (local binary, else `npx`), or `custom` (requires `command`). |
+| `agent.model` / `agent.effort` | — | Used by the Orca backend; ACP v1 has no standard switch for these. |
+| `workspace.branchTemplate` | `itsaplan/{identifier}` | Must contain `{identifier}`. |
+| `workspace.root` | `~/.itsaplan-acp/worktrees` | Where worktrees are created. |
+| `workspace.sync` | `ff` | Fast-forward only; never rewrites. |
+| `workspace.push` | `on-success` | `on-success`, `never`, `always`. Never `--force`. |
+| `execution.provider` | `acp` | `acp` or `orca` (see [docs/orca-backend.md](docs/orca-backend.md)). |
+| `permissions.mode` | `workspace` | See [Permissions](#permissions). |
+| `reporting.board.moveTo` | `In Review` | Success only; completed/canceled columns are always refused. |
 
-`stateDir`, `repo`, and `workspace.root` are expanded from `~` at load time.
-`branchTemplate` must contain `{identifier}`. Instance names match
-`[A-Za-z0-9][A-Za-z0-9._-]*`.
+## Queue vs board vs chat
 
-## Worktrees
+All three may be enabled at once; a per-issue lease means an issue is only
+ever worked by one run locally, and the queue wins when the same issue
+surfaces twice.
 
-Worktree path: `<workspace.root>/<instance>/<project>/<IDENTIFIER>`. Resolution
-order is:
+| | Queue | Board | Chat |
+| --- | --- | --- | --- |
+| Who decides | **The server** hands each claim to exactly one runner (long poll + heartbeat). | **Your scanner** polls `GET /projects/{key}/issues/board` every `intervalMs` and picks eligible issues. | **The server** hands a chat message to one runner. |
+| Eligibility | The server routes runs to the external agent. | Configured `columns` (plus `labels`, `assignee`); dedupe by state hash; never assumes a truncated scan is complete. | Any message addressed to the external agent. |
+| Fan-out | Safe on any number of machines (one key per machine). | **Exactly one scanner per project** — the server does not arbitrate. | Safe on any number of machines. |
+| Result | `POST /agent-runs/{id}/result`, fenced by the claimed attempt. | Structured comment with a machine-tagged marker; optional column move on success. | AG-UI streamed events + result. |
+| Cancel | Heartbeat reports server cancels; `cancel <run>` works locally. | Dedupe prevents re-runs until the issue changes. | Server close and local cancel both work. |
+
+If a board claim and a queue claim race for the same issue, the queue loop's
+first pass acquires the issue lease first and the board claim defers.
+
+## Branch and worktree model
+
+One issue → branch `itsaplan/<IDENTIFIER>` → worktree
+`<workspace.root>/<instance>/<project>/<IDENTIFIER>`.
 
 1. A ledger-known worktree whose current branch matches is reused.
-2. A matching branch checked out in another worktree under the root is adopted.
-3. A matching branch checked out outside the root is a hard error naming the
-   path; nothing is moved or forced.
-4. An existing local branch gets `git worktree add <path> <branch>`.
+2. A matching branch checked out in another worktree under the root is
+   adopted.
+3. A matching branch checked out **outside** the root is a hard error naming
+   the path; nothing is moved or forced.
+4. An existing branch gets `git worktree add <path> <branch>`.
 5. With `sync: "ff"` and an `origin` remote, a branch that already exists on
-   the remote is created at the remote tip (`git worktree add -b <branch>
-   <path> origin/<branch>`), so a second machine continues the shared branch
-   instead of diverging.
+   the remote is created at the remote tip, so a second machine continues the
+   shared branch instead of diverging.
 6. Otherwise `git worktree add -b <branch> <path> <base>`.
 
-The manager never resets, cleans, or force-pushes. Dirty worktrees are reused and
-their status/diff are included in the handoff pack. Pushes follow the `push`
-policy and never use `--force`.
+Dirty worktrees are reused; their status and diffstat are part of the next
+handoff. Pushes follow the `push` policy and never use `--force`. The handoff
+pack the agent receives carries issue metadata, `base..branch` history,
+prior runs, structured issue comments, and the
+[result protocol](docs/result-protocol.md).
+
+`gc` reaps leases and stale records by default; `gc --force` additionally
+removes **clean** worktrees under the root, prints the status diff for dirty
+ones, and deletes a branch only when it is fully merged — a branch with
+unmerged commits is never deleted.
+
+## Permissions
+
+- `workspace` (default): agent edits/commands inside the worktree are
+  auto-approved. Anything resolving outside the worktree root — absolute
+  paths, `../` escapes, symlink targets — is denied. Destructive git is denied
+  wherever it points: `push --force`, `reset --hard`, `clean -f`,
+  `checkout --`, working-tree `restore`, `branch -D`. Unverifiable tool calls
+  are denied.
+- `strict`: allow-list only (tool names or `title*` prefixes); deny-list wins.
+- `ask`: the same analysis, then a terminal prompt (non-interactive denies).
+
+The runner itself never force-pushes, resets, or cleans, and never marks an
+issue complete: `reporting.board.moveTo` refuses completed/canceled columns.
+Details in [docs/security.md](docs/security.md).
+
+## Multi-machine
+
+Every machine runs its own binary, state dir, and ledger. Queue and chat are
+server-arbitrated and safe to fan out; board mode must run exactly one
+scanner per project. Branches cross machines via push/fetch; ACP sessions are
+machine-local and the handoff pack rebuilds context from git history and
+issue comments. `doctor` warns when another machine's run markers appear on
+the same project in board mode.
+
+Full rules and a per-machine checklist: [docs/multi-machine.md](docs/multi-machine.md).
+
+## Logging and secrets
+
+Logs go to stderr and to `<stateDir>/logs/runner.log` (size-based rotation,
+5 × 5 MiB, `0600`) with timestamps, level, machine, and run id. API keys,
+`agent.env` values, bearer tokens, and `${VAR}` placeholders are redacted from
+every line, error, and JSON envelope.
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `init [--force]` | Write a starter config (`0600`, refuses overwrite). |
+| `doctor [--json]` | Runtime, git, keys (`/me`), repos, state-dir/config permissions, board cross-machine collisions. |
+| `run [--once] [--instance <name>]` | Run the intake scheduler until SIGINT/SIGTERM, or one pass per intake with `--once`. |
+| `exec --issue <KEY> [--agent …] [--prompt …]` | One-off ACP run on the issue's branch/worktree. |
+| `branch <IDENTIFIER> [--print-path]` | Ensure (and report) the issue branch/worktree; nothing is reset or forced. |
+| `status` / `runs` / `logs <run>` | Ledger state, run history, and streamed events. |
+| `cancel <run>` | Set the cancel flag; the scheduler stops the run within ~2s and reports it. |
+| `gc [--force]` | Reap leases, clear stale records, prune old runs; `--force` removes clean worktrees and merged branches. |
+
+Global options: `--config <path>`, `--json`, `--help`, `--version`. `--json`
+always prints one envelope: `{ "ok": true, "result": … }` or
+`{ "ok": false, "error": { "code", "message", "details" } }`.
 
 ## Single-file binary (Bun)
 
-Node remains the development/test runtime; Bun is the distribution runtime. The
-same source (including `node:sqlite`) works under both.
+Node stays the dev/test runtime; Bun is the distribution runtime (the same
+source, including `node:sqlite`, runs under both — no runtime
+`package.json`, no native addons).
 
 ```sh
-pnpm build:bun       # host binary -> dist/itsaplan-acp
-pnpm build:bun:all   # cross-compile all targets -> dist/bin/<os>-<arch>/
-pnpm smoke:bun       # compile host binary; smoke --help, doctor --json, branch
+pnpm build:bun        # host binary -> dist/itsaplan-acp
+pnpm build:bun:all    # all five targets -> dist/bin/<os>-<arch>/
+pnpm smoke:bun        # compile + smoke --help, doctor --json, branch, no-config envelope
 ```
 
-Supported targets: `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`,
-`windows-x64`. Cross-compilation downloads the target Bun runtime. Built
-binaries live under `dist/` and are never committed. The version is a
-compile-time constant in `src/version.ts`; compiled binaries do not read
-`package.json` at runtime.
+Targets: `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`,
+`windows-x64`. Cross-compilation downloads the target Bun runtime; binaries
+are 85–105 MB and never committed.
 
-## Layout
+## Troubleshooting
 
-```text
-src/
-  cli.ts
-  commands/     init doctor run exec branch status runs logs cancel gc
-  config/       schema + load/interpolate/validate
-  ledger/       node:sqlite migrations + issues/runs/leases/events/chat
-  tracker/      x-api-key HTTP client + queue/board/chat intakes
-  workspace/    git helpers, branch, worktree, sync, lock, handoff, orca
-  acp/          ACP connection, presets, permissions, updates, sessions
-  backends/     shared contracts + acp/orca backends
-  intake/       scheduler + eligibility
-  report/       result, queue, board (comments/markers), chat AG-UI
-  util/         log, redact, errors, exec, atomic
-test/           unit tests, fixtures (fake ACP agent, temp repos), e2e suite
+- **`no config file found`** — run `init`, or pass `--config`/`ITSAPLAN_ACP_CONFIG`.
+- **`missing environment variable "ITSAPLAN_QUEUE_KEY"`** — the config
+  interpolates `${…}`; export the variable or inline the value.
+- **`unknown column name(s)`** — `intake.board.columns` names must match the
+  project's board exactly; `doctor` loads the project to check.
+- **`another runner is active (pid …)`** — one scheduler per state dir; the
+  stale lock clears itself when the PID is gone (or after 24h).
+- **Runs stay `running` after a crash** — the next start reconciles: they are
+  marked failed with `runner restarted`, leases reaped, worktrees kept.
+  Look for `startup recovery:` in `run` output.
+- **`branch is checked out in a worktree outside the root`** — deliberate
+  hard error; move the worktree or raise the `workspace.root`.
+- **Push fails after success** — a note is logged and the run status is
+  unchanged; check `origin` access. The branch stays local.
+- **Agent not found (`claude-agent-acp` etc.)** — presets fall back to
+  `npx -y @agentclientprotocol/<preset>-agent-acp`; install the adapter or
+  set `agent.command`.
+- **Board results not visible** — board scans report `complete: false` (with
+  the reason) whenever the flat board route fails and the fallback list is
+  used; never assume coverage from an incomplete scan.
+
+## Development
+
+```sh
+pnpm install
+pnpm build && pnpm typecheck && pnpm test   # 270+ tests incl. e2e with a fake ACP agent and server
 ```
+
+Layout and design notes: [docs/](docs/) — [Community vs Pro](docs/community-vs-pro.md),
+[multi-machine](docs/multi-machine.md), [result protocol](docs/result-protocol.md),
+[Orca backend](docs/orca-backend.md), [security](docs/security.md).
 
 ## License
 

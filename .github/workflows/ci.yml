@@ -1,0 +1,81 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    name: node 24 — typecheck, test, build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Enable corepack / pnpm
+        run: corepack enable && pnpm --version
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
+
+      - name: CLI smoke (node dist)
+        run: |
+          node dist/cli.js --version
+          node dist/cli.js --help >/dev/null
+          tmp=$(mktemp -d)
+          cd "$tmp"
+          node "$GITHUB_WORKSPACE/dist/cli.js" init
+          set +e
+          node "$GITHUB_WORKSPACE/dist/cli.js" doctor --json > doctor.json
+          code=$?
+          set -e
+          cat doctor.json
+          # Checks may fail (no repo, no server); the envelope must be valid JSON.
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "ok" in d and isinstance(d["ok"], bool)' doctor.json
+          test $code -eq 1 || test $code -eq 0
+
+      - name: Package contents check
+        run: npm pack --dry-run
+
+  pack:
+    name: npm pack includes dist, schema, docs; no tests or state
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Enable corepack / pnpm
+        run: corepack enable
+
+      - name: Install and build
+        run: pnpm install --frozen-lockfile && pnpm build
+
+      - name: npm pack --dry-run
+        run: |
+          npm pack --dry-run > pack.txt 2>&1
+          cat pack.txt
+          for expect in 'dist/cli.js' 'schema/itsaplan-acp.schema.json' 'docs/security.md' 'README.md' 'CHANGELOG.md' 'LICENSE'; do
+            grep -q "$expect" pack.txt || { echo "package is missing $expect"; exit 1; }
+          done
+          for reject in 'test/' 'node_modules' 'ledger.db' 'runner.log' 'dist/bin'; do
+            if grep -q "$reject" pack.txt; then echo "package must not include $reject"; exit 1; fi
+          done

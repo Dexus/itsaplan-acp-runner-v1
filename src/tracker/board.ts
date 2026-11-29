@@ -407,6 +407,8 @@ export interface BoardIntakeOptions extends IntakeFactoryContext {
   ledger?: Ledger;
   /** Agent name recorded on claimed runs. */
   agent?: string;
+  /** Machine label included in report comments. */
+  machine?: string;
   logger?: Logger;
   /** Pre-built client; defaults to `TrackerClient(baseUrl, apiKey)`. */
   client?: TrackerClient;
@@ -434,6 +436,7 @@ export class BoardIntake implements Intake {
   private readonly reporting: BoardReportingConfig;
   private readonly ledger: Ledger;
   private readonly agent: string;
+  private readonly machine?: string;
   private readonly logger?: Logger;
   private readonly baseSignal?: AbortSignal;
   private readonly scanner: BoardScanner;
@@ -457,6 +460,7 @@ export class BoardIntake implements Intake {
     this.project = options.project;
     this.projectRefValue = options.projectRef;
     this.agent = options.agent ?? 'unknown';
+    this.machine = options.machine;
     this.reporting = options.reporting ?? { comment: true, moveTo: null };
     this.logger = options.logger;
     this.baseSignal = options.signal;
@@ -547,6 +551,7 @@ export class BoardIntake implements Intake {
       issueId,
       reporting: this.reporting,
       logger: this.logger,
+      ...(this.machine === undefined ? {} : { machine: this.machine }),
     };
     await reportToBoard(context, outcome);
   }

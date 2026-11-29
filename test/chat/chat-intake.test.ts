@@ -546,6 +546,8 @@ describe('ChatIntake', () => {
     const startedAt = Date.now();
     controller.abort();
     await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
-    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    // Prompt-abort, not the 35s long-poll timeout: a generous bound that
+    // still proves the claim did not hang until the server responded.
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
   });
 });

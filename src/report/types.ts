@@ -21,6 +21,8 @@ export interface ReportContext {
   workspacePath: string;
   pushed: boolean;
   commits: string[];
+  /** Machine that executed the run; included in report output when set. */
+  machine?: string;
 }
 
 export interface ReportTarget {

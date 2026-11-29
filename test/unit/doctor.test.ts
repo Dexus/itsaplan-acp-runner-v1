@@ -1,0 +1,183 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { Writable } from 'node:stream';
+import { afterEach, describe, expect, it } from 'vitest';
+import { main, type CliIo } from '../../src/cli.js';
+import { TrackerClient } from '../../src/tracker/client.js';
+import { buildTestConfig, makeTempDir, writeJsonFile, type TestConfigOptions } from '../fixtures/tmp-repo.js';
+import { startFakeServer, type FakeColumn, type FakeItsaplanServer } from '../board/server.js';
+
+const cleanups: Array<() => Promise<void>> = [];
+const servers: FakeItsaplanServer[] = [];
+
+afterEach(async () => {
+  await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+  await Promise.all(servers.splice(0).map((server) => server.stop()));
+});
+
+interface Capture {
+  io: CliIo;
+  stdout(): string;
+  stderr(): string;
+}
+
+function capture(cwd: string, env: NodeJS.ProcessEnv = {}): Capture {
+  let out = '';
+  let err = '';
+  const stdout = new Writable({
+    write(chunk, _encoding, callback) {
+      out += chunk.toString();
+      callback();
+    },
+  });
+  const stderr = new Writable({
+    write(chunk, _encoding, callback) {
+      err += chunk.toString();
+      callback();
+    },
+  });
+  return { io: { stdout, stderr, cwd, env }, stdout: () => out, stderr: () => err };
+}
+
+async function tempDir(): Promise<string> {
+  const dir = await makeTempDir('itsaplan-doctor-');
+  cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+interface DoctorEnvelope {
+  ok: boolean;
+  result?: { checks: Array<{ name: string; status: string; detail?: string }> };
+  error?: { details: { checks: Array<{ name: string; status: string; detail?: string }> } };
+}
+
+function checksOf(envelope: DoctorEnvelope): Array<{ name: string; status: string; detail?: string }> {
+  return envelope.result?.checks ?? envelope.error?.details.checks ?? [];
+}
+
+async function runDoctor(configPath: string): Promise<DoctorEnvelope> {
+  const run = capture(path.dirname(configPath));
+  await main(['doctor', '--config', configPath, '--json'], run.io);
+  return JSON.parse(run.stdout()) as DoctorEnvelope;
+}
+
+async function writeConfig(dir: string, options: TestConfigOptions): Promise<string> {
+  const file = path.join(dir, 'itsaplan-acp.json');
+  await writeJsonFile(file, buildTestConfig(options));
+  return file;
+}
+
+const COLUMNS: FakeColumn[] = [{ id: 1, name: 'Todo', stateType: 'start' }];
+
+describe('doctor hardening checks', () => {
+  it('warns when the state dir is not 0700 and the config is not 0600', async () => {
+    const dir = await tempDir();
+    const stateDir = path.join(dir, 'state');
+    const repo = path.join(dir, 'repo');
+    await fs.mkdir(repo, { recursive: true });
+    const configPath = await writeConfig(dir, { stateDir, repo });
+
+    await fs.mkdir(stateDir, { recursive: true });
+    await fs.chmod(stateDir, 0o755);
+    await fs.chmod(configPath, 0o644);
+
+    const envelope = await runDoctor(configPath);
+    const stateCheck = checksOf(envelope).find((check) => check.name === 'state-dir-permissions');
+    expect(stateCheck?.status).toBe('warn');
+    expect(stateCheck?.detail).toContain('0700');
+    const configCheck = checksOf(envelope).find((check) => check.name === 'config-permissions');
+    expect(configCheck?.status).toBe('warn');
+    expect(configCheck?.detail).toContain('0600');
+
+    // Tight modes clear both warnings.
+    await fs.chmod(stateDir, 0o700);
+    await fs.chmod(configPath, 0o600);
+    const tight = await runDoctor(configPath);
+    expect(checksOf(tight).find((check) => check.name === 'state-dir-permissions')?.status).toBe('pass');
+    expect(checksOf(tight).find((check) => check.name === 'config-permissions')?.status).toBe('pass');
+  });
+
+  it('warns when board run markers show another machine on the same project', async () => {
+    const dir = await tempDir();
+    const server = await startFakeServer({
+      columns: COLUMNS,
+      issues: [{ id: 7, identifier: 'APP-7', columnId: 1 }],
+    });
+    servers.push(server);
+    const repo = path.join(dir, 'repo');
+    await fs.mkdir(repo, { recursive: true });
+
+    // A foreign machine left a run marker on the board issue.
+    const client = new TrackerClient({ baseUrl: server.url, apiKey: server.apiKey });
+    await client.post(
+      '/issues/7/comments',
+      {
+        body:
+          '<!-- itsaplan-acp:run id=run_x agent=claude status=success branch=itsaplan/APP-7 commits= machine=other-box -->\n\ndone',
+      },
+    );
+
+    const configPath = await writeConfig(dir, {
+      stateDir: path.join(dir, 'state'),
+      repo,
+      url: server.url,
+      apiKey: server.apiKey,
+    });
+    const raw = JSON.parse(await fs.readFile(configPath, 'utf8')) as Record<string, unknown>;
+    const instance = (raw['instances'] as Array<Record<string, unknown>>)[0]!;
+    instance['machine'] = 'local-box';
+    (instance['intake'] as Record<string, unknown>) = {
+      queue: { enabled: false, concurrency: 1 },
+      board: { enabled: true, columns: ['Todo'], labels: [], intervalMs: 30000 },
+      chat: { enabled: false },
+    };
+    await fs.writeFile(configPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+
+    const envelope = await runDoctor(configPath);
+    const boardCheck = checksOf(envelope).find((check) => check.name === 'board-machines:test');
+    expect(boardCheck?.status).toBe('warn');
+    expect(boardCheck?.detail).toContain('other-box');
+    expect(boardCheck?.detail).toContain('exactly one board scanner');
+
+    // A marker from the local machine itself is fine.
+    await client.post(
+      '/issues/7/comments',
+      {
+        body:
+          '<!-- itsaplan-acp:run id=run_y agent=claude status=success branch=itsaplan/APP-7 commits= machine=local-box -->',
+      },
+    );
+    // The local run's doctor still warns about the other machine's marker,
+    // but a project with only local markers passes.
+    const cleanServer = await startFakeServer({
+      columns: COLUMNS,
+      issues: [{ id: 8, identifier: 'APP-8', columnId: 1 }],
+    });
+    servers.push(cleanServer);
+    const cleanClient = new TrackerClient({ baseUrl: cleanServer.url, apiKey: cleanServer.apiKey });
+    await cleanClient.post(
+      '/issues/8/comments',
+      {
+        body: '<!-- itsaplan-acp:run-start id=run_z agent=claude branch=itsaplan/APP-8 machine=local-box -->',
+      },
+    );
+    const cleanConfig = await writeConfig(dir, {
+      stateDir: path.join(dir, 'state2'),
+      repo,
+      url: cleanServer.url,
+      apiKey: cleanServer.apiKey,
+    });
+    const cleanRaw = JSON.parse(await fs.readFile(cleanConfig, 'utf8')) as Record<string, unknown>;
+    const cleanInstance = (cleanRaw['instances'] as Array<Record<string, unknown>>)[0]!;
+    cleanInstance['machine'] = 'local-box';
+    (cleanInstance['intake'] as Record<string, unknown>) = {
+      queue: { enabled: false, concurrency: 1 },
+      board: { enabled: true, columns: ['Todo'], labels: [], intervalMs: 30000 },
+      chat: { enabled: false },
+    };
+    await fs.writeFile(cleanConfig, `${JSON.stringify(cleanRaw, null, 2)}\n`, 'utf8');
+    const cleanEnvelope = await runDoctor(cleanConfig);
+    const cleanCheck = checksOf(cleanEnvelope).find((check) => check.name === 'board-machines:test');
+    expect(cleanCheck?.status).toBe('pass');
+  });
+});

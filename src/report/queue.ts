@@ -34,6 +34,8 @@ export interface QueueResultContext {
   pushed?: boolean;
   /** Path to `.itsaplan/runs/<runId>.json` when the agent wrote one. */
   resultPath?: string;
+  /** Machine that executed the run; included in the output facts. */
+  machine?: string;
 }
 
 const MAX_SUMMARY_CHARS = 2_000;
@@ -91,6 +93,9 @@ export function formatQueueOutput(outcome: RunOutcome, context?: QueueResultCont
   }
   if (context?.resultPath !== undefined && context.resultPath.trim() !== '') {
     facts.push(`- **Result file**: \`${context.resultPath}\``);
+  }
+  if (context?.machine !== undefined && context.machine.trim() !== '') {
+    facts.push(`- **Machine**: ${context.machine}`);
   }
   if (facts.length > 0) {
     lines.push('');
@@ -151,5 +156,6 @@ export async function reportToQueue(context: ReportContext, outcome: RunOutcome)
     branch: context.branch,
     base: context.base,
     pushed: context.pushed,
+    machine: context.machine,
   });
 }

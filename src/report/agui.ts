@@ -317,17 +317,28 @@ export class AgUiStream {
   }
 
   /**
-   * Send everything pending now. Best-effort: a batch that fails stays
-   * queued for replay and the error is swallowed (never fails the run).
+   * Send everything pending now and do not resolve until every batch has
+   * actually gone out. Best-effort: a batch that fails stays queued for
+   * replay and the error is swallowed (never fails the run) — flush then
+   * returns and the flush timer owns retries, so a failing server cannot
+   * block the result.
    */
   async flush(): Promise<void> {
-    this.ensurePump();
-    if (this.pumpPromise !== null) {
+    for (;;) {
+      if (this.closed) return;
+      this.ensurePump();
+      const pump = this.pumpPromise;
+      // Idle: either nothing is queued, or a failed batch is parked for the
+      // timer to retry. Both mean flush has done all it can.
+      if (pump === null) return;
       try {
-        await this.pumpPromise;
+        await pump;
       } catch {
-        // best-effort; the failed batch stays for replay
+        return;
       }
+      if (this.failed !== null) return;
+      // Loop: the pump may have handed off to a new round started by its
+      // finally handler; only return once the queue is truly drained.
     }
   }
 

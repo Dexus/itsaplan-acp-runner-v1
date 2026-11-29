@@ -11,6 +11,9 @@ const GENERIC_PATTERNS: Array<[RegExp, string]> = [
   [/(authorization\s*[:=]\s*bearer\s+)[^\s,;'"]+/gi, `$1${REDACTED}`],
   [/(bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, `$1${REDACTED}`],
   [/((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;'"]+/gi, `$1${REDACTED}`],
+  // Interpolated config values: both the `${VAR}` placeholder and anything
+  // still in placeholder form never reach a log line.
+  [/\$\{[^}\s]{1,256}\}/g, REDACTED],
 ];
 
 /** Collect the concrete secret values that must never be printed. */

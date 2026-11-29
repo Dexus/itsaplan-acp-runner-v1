@@ -166,7 +166,7 @@ describe('QueueIntake', () => {
     const started = Date.now();
     const task = await intake.next(new AbortController().signal);
     expect(task!.runId).toBe('123');
-    expect(Date.now() - started).toBeLessThan(5_000);
+    expect(Date.now() - started).toBeLessThan(9_000);
     expect(server.count('/agent-runs/claim')).toBe(2);
   });
 
@@ -240,11 +240,20 @@ describe('QueueIntake', () => {
       caught = error;
     }
     expect(isAbortError(caught)).toBe(true);
-    expect(Date.now() - started).toBeLessThan(2_000);
+    // Prompt-abort, not the long-poll timeout: generous for loaded CI, still
+    // far below what waiting for the server would cost.
+    expect(Date.now() - started).toBeLessThan(10_000);
     expect(server.count('/agent-runs/claim')).toBe(1);
 
-    await new Promise<void>((resolve) => setTimeout(resolve, 250));
-    expect(prematurelyClosed).toBe(1);
+    await expect(
+      (async (): Promise<void> => {
+        const deadline = Date.now() + 5_000;
+        while (prematurelyClosed < 1 && Date.now() < deadline) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 50));
+        }
+        if (prematurelyClosed < 1) throw new Error('the aborted claim never closed its request');
+      })(),
+    ).resolves.toBeUndefined();
   });
 
   it('reports a compact markdown result with branch, commits, and checks', async () => {

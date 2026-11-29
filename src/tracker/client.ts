@@ -245,6 +245,71 @@ export class TrackerClient {
     return asArray<TrackerComment>(data, 'comments');
   }
 
+  /**
+   * Issue-scoped comment listing (`GET /issues/{id}/comments`), the route
+   * the API documents. Use this first; `comments()` covers deployments that
+   * only expose the project-scoped shape.
+   */
+  async issueComments(issueId: string | number, options: TrackerRequestOptions = {}): Promise<TrackerComment[]> {
+    const data = await this.get<unknown>(`/issues/${encodeURIComponent(String(issueId))}/comments`, options);
+    return asArray<TrackerComment>(data, 'comments');
+  }
+
+  /**
+   * Comments through the issue feed (`GET /issues/{id}/feed`), where comment
+   * items carry `kind: "comment"`. Some deployments (the Community REST API)
+   * expose no direct comment-listing route; the feed is their listing.
+   */
+  async issueFeedComments(issueId: string | number, options: TrackerRequestOptions = {}): Promise<TrackerComment[]> {
+    const data = await this.get<unknown>(`/issues/${encodeURIComponent(String(issueId))}/feed`, options);
+    const items = Array.isArray(data)
+      ? data
+      : data !== null && typeof data === 'object' && Array.isArray((data as Record<string, unknown>)['items'])
+        ? ((data as Record<string, unknown>)['items'] as unknown[])
+        : [];
+    const comments: TrackerComment[] = [];
+    for (const item of items) {
+      if (typeof item !== 'object' || item === null) continue;
+      const record = item as Record<string, unknown>;
+      if (record['kind'] !== undefined && record['kind'] !== 'comment') continue;
+      if (typeof record['body'] !== 'string') continue;
+      const comment: TrackerComment = { body: record['body'] as string };
+      if (typeof record['id'] === 'number' || typeof record['id'] === 'string') comment.id = record['id'];
+      if (typeof record['actorName'] === 'string') comment.author = record['actorName'];
+      if (typeof record['createdAt'] === 'string') comment.createdAt = record['createdAt'];
+      comments.push(comment);
+    }
+    return comments;
+  }
+
+  /**
+   * List an issue's comments across route generations, tolerating builds
+   * that lack one or both direct routes: the issue-scoped comments route
+   * first, then the issue feed, then the project-scoped route. Transport and
+   * non-404 failures are not swallowed — only "route absent" moves on.
+   */
+  async commentsForIssue(
+    issueId: string | number,
+    project?: string | number,
+    options: TrackerRequestOptions = {},
+  ): Promise<TrackerComment[]> {
+    const attempts: Array<() => Promise<TrackerComment[]>> = [
+      () => this.issueComments(issueId, options),
+      () => this.issueFeedComments(issueId, options),
+      ...(project === undefined ? [] : [() => this.comments(project, issueId, options)]),
+    ];
+    let last: unknown;
+    for (const attempt of attempts) {
+      try {
+        return await attempt();
+      } catch (error) {
+        last = error;
+        if (!(error instanceof ItsaplanApiError) || error.status !== 404) throw error;
+      }
+    }
+    throw last;
+  }
+
   addComment(
     project: string | number,
     issueId: string | number,

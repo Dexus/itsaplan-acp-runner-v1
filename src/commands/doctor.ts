@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { probeAcp } from '../acp/connection.js';
 import { probeOrca } from '../backends/orca.js';
+import { machineFromMarkerComment } from '../report/board.js';
 import { TrackerClient } from '../tracker/client.js';
 import { ensureDir } from '../util/atomic.js';
 import { runCommand } from '../util/exec.js';
@@ -11,13 +12,16 @@ import { isInsideWorkTree } from '../workspace/git.js';
 import { parseFlags } from './args.js';
 import type { CommandContext, CommandDefinition, CommandResult } from './context.js';
 
-export type DoctorStatus = 'pass' | 'fail' | 'skip';
+export type DoctorStatus = 'pass' | 'fail' | 'skip' | 'warn';
 
 export interface DoctorCheck {
   name: string;
   status: DoctorStatus;
   detail?: string;
 }
+
+/** How many board issues doctor scans for foreign machine markers. */
+const BOARD_MACHINE_SCAN_LIMIT = 10;
 
 function runtimeInfo(): { name: 'bun' | 'node'; version: string; major: number } {
   const bun = (globalThis as { Bun?: { version?: string } }).Bun;
@@ -69,6 +73,103 @@ async function checkOrca(checks: DoctorCheck[], orcaBinaryOverride?: string): Pr
   checks.push({ name: 'orca', status: 'skip', detail: probe.error ?? 'not installed' });
 }
 
+function formatMode(mode: number): string {
+  return `0${(mode & 0o777).toString(8)}`;
+}
+
+/** Warn when the state dir is readable by group/others (expected 0700). */
+async function checkStateDirPermissions(dir: string, checks: DoctorCheck[]): Promise<void> {
+  try {
+    const stat = await fs.stat(dir);
+    const mode = stat.mode & 0o777;
+    if ((mode & 0o077) !== 0) {
+      checks.push({
+        name: 'state-dir-permissions',
+        status: 'warn',
+        detail: `${dir} is ${formatMode(stat.mode)}; expected 0700 (the ledger and logs live here)`,
+      });
+      return;
+    }
+    checks.push({ name: 'state-dir-permissions', status: 'pass', detail: `${dir} (${formatMode(stat.mode)})` });
+  } catch {
+    // A missing state dir is reported by the writable check.
+  }
+}
+
+/** Warn when the config file is readable by group/others (expected 0600). */
+async function checkConfigPermissions(configPath: string | null, checks: DoctorCheck[]): Promise<void> {
+  if (configPath === null) return;
+  try {
+    const stat = await fs.stat(configPath);
+    const mode = stat.mode & 0o777;
+    if ((mode & 0o077) !== 0) {
+      checks.push({
+        name: 'config-permissions',
+        status: 'warn',
+        detail: `${configPath} is ${formatMode(stat.mode)}; expected 0600 (it holds API keys)`,
+      });
+      return;
+    }
+    checks.push({ name: 'config-permissions', status: 'pass', detail: `${configPath} (${formatMode(stat.mode)})` });
+  } catch {
+    // A missing config is reported by the config check.
+  }
+}
+
+function boardRowId(row: unknown): number | null {
+  if (typeof row !== 'object' || row === null) return null;
+  const id = (row as Record<string, unknown>).id;
+  if (typeof id === 'number' && Number.isInteger(id)) return id;
+  return null;
+}
+
+/**
+ * Board mode has no server-side claim: doctor warns when run markers on the
+ * project's issues show a different machine scanning the same project, since
+ * exactly one board scanner per project is allowed.
+ */
+async function checkBoardMachines(
+  instance: { name: string; project: string; url: string },
+  boardApiKey: string,
+  localMachine: string,
+  checks: DoctorCheck[],
+): Promise<void> {
+  const name = `board-machines:${instance.name}`;
+  const client = new TrackerClient({ baseUrl: instance.url, apiKey: boardApiKey, timeoutMs: 15_000 });
+  try {
+    const board = await client.board(instance.project);
+    const rows = Array.isArray(board.issues) ? board.issues.slice(0, BOARD_MACHINE_SCAN_LIMIT) : [];
+    const foreign = new Set<string>();
+    for (const row of rows) {
+      const issueId = boardRowId(row);
+      if (issueId === null) continue;
+      let comments: Awaited<ReturnType<TrackerClient['commentsForIssue']>>;
+      try {
+        comments = await client.commentsForIssue(issueId, instance.project);
+      } catch {
+        comments = [];
+      }
+      for (const comment of comments) {
+        const machine = machineFromMarkerComment(String(comment.body ?? comment.content ?? ''));
+        if (machine !== null && machine !== localMachine) foreign.add(machine);
+      }
+    }
+    if (foreign.size === 0) {
+      checks.push({ name, status: 'pass', detail: `no other machine reported runs on ${instance.project}` });
+      return;
+    }
+    checks.push({
+      name,
+      status: 'warn',
+      detail:
+        `machines ${[...foreign].join(', ')} reported board runs on ${instance.project}; ` +
+        'run exactly one board scanner per project (queue intake is server-arbitrated and safe to fan out)',
+    });
+  } catch (error) {
+    checks.push({ name, status: 'skip', detail: (error as Error).message });
+  }
+}
+
 async function doctorCommand(args: string[], context: CommandContext): Promise<CommandResult> {
   const parsed = parseFlags(args, {});
   if (parsed.positionals.length > 0) {
@@ -96,13 +197,17 @@ async function doctorCommand(args: string[], context: CommandContext): Promise<C
     checks.push({ name: 'config', status: 'fail', detail: 'no config file found' });
   } else {
     checks.push({ name: 'config', status: 'pass', detail: context.configPath ?? 'loaded' });
+    await checkConfigPermissions(context.configPath, checks);
 
     try {
       await writableCheck(context.config.stateDir);
       checks.push({ name: 'state-dir', status: 'pass', detail: context.config.stateDir });
+      await checkStateDirPermissions(context.config.stateDir, checks);
     } catch (error) {
       checks.push({ name: 'state-dir', status: 'fail', detail: (error as Error).message });
     }
+
+    const localMachine = context.config.instances.find((instance) => instance.machine)?.machine ?? os.hostname();
 
     for (const instance of context.config.instances) {
       const repoCheck = `repo:${instance.name}`;
@@ -136,6 +241,10 @@ async function doctorCommand(args: string[], context: CommandContext): Promise<C
           checks.push({ name: apiCheck, status: 'fail', detail: (error as Error).message });
         }
       }
+
+      if (instance.intake.board.enabled && instance.apiKeys.board !== undefined) {
+        await checkBoardMachines(instance, instance.apiKeys.board, localMachine, checks);
+      }
     }
   }
 
@@ -143,10 +252,12 @@ async function doctorCommand(args: string[], context: CommandContext): Promise<C
   await checkOrca(checks, context.env['ITSAPLAN_ORCA_BINARY']);
 
   const failed = checks.filter((check) => check.status === 'fail');
+  const warned = checks.filter((check) => check.status === 'warn');
   const success = failed.length === 0;
   const machine = context.config?.instances.find((instance) => instance.machine)?.machine ?? os.hostname();
   const lines = checks.map((check) => `[${check.status}] ${check.name}${check.detail ? ` — ${check.detail}` : ''}`);
   lines.push('', success ? 'doctor: ok' : `doctor: ${failed.length} check(s) failed`);
+  if (warned.length > 0) lines.push(`doctor: ${warned.length} warning(s)`);
 
   return {
     result: {
@@ -164,9 +275,11 @@ async function doctorCommand(args: string[], context: CommandContext): Promise<C
 
 export const doctorCommandDefinition: CommandDefinition = {
   name: 'doctor',
-  summary: 'check runtime, git, config, repos, state dirs, and API keys',
+  summary: 'check runtime, git, config, repos, state dirs, API keys, and permissions',
   usage: 'itsaplan-acp doctor [--json]',
-  details: ['Runs API /me for each configured key. ACP and Orca probes are reported as skipped until their phases land.'],
+  details: [
+    'Runs API /me for each configured key, warns when the state dir is not 0700 or the config not 0600, and warns when another machine reported board runs on the same project (board mode allows exactly one scanner per project).',
+  ],
   optionalConfig: true,
   run: doctorCommand,
 };

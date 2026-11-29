@@ -94,7 +94,9 @@ describe('comment formatting', () => {
       commits: [],
       machine: 'coordinator.local',
     });
-    expect(body).toContain('<!-- itsaplan-acp:run-start id=run_test1 agent=claude branch=itsaplan/APP-1 -->');
+    expect(body).toContain(
+      '<!-- itsaplan-acp:run-start id=run_test1 agent=claude branch=itsaplan/APP-1 machine=coordinator.local -->',
+    );
     expect(body).toContain('run started');
     expect(body).toContain('claude');
     expect(body).toContain('itsaplan/APP-1');

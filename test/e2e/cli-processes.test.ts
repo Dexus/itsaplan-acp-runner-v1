@@ -116,7 +116,7 @@ describe('e2e CLI process lifecycle', () => {
         // The orphan is failed with the restart reason; the lease was swept.
         const orphan = ledger.getRun('run_601');
         expect(orphan?.status).toBe('failed');
-        expect(orphan?.error).toContain('orphaned by restart');
+        expect(orphan?.error).toBe('runner restarted');
         expect(ledger.leases.get('issue:work/APP:1')?.runId).toBeUndefined();
 
         // The follow-up run reused the same worktree and branch, not a copy.

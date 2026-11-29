@@ -59,6 +59,70 @@ describe('workspace permission mode', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
+  it('denies relative ../ escapes from the worktree', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    for (const candidate of [
+      path.join(root, '..', 'itsaplan-escape-parent.txt'),
+      path.join(root, 'src', '..', '..', 'itsaplan-escape-up.txt'),
+    ]) {
+      const decision = await decide(workspace, root, {
+        title: `Edit file: ${candidate}`,
+        kind: 'edit',
+        rawInput: { path: candidate },
+      });
+      expect(decision.outcome, candidate).toBe('deny');
+      expect(decision.reason, candidate).toContain('outside the worktree root');
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('denies targets that escape through a symlink inside the worktree', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const outsideDir = await makeTempDir('itsaplan-perm-outside-');
+    await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'secret\n');
+    // The link lives inside the worktree but points outside it.
+    await fs.symlink(outsideDir, path.join(root, 'link-out'));
+
+    const throughLink = await decide(workspace, root, {
+      title: `Edit file: ${path.join(root, 'link-out', 'secret.txt')}`,
+      kind: 'edit',
+      rawInput: { path: path.join(root, 'link-out', 'secret.txt') },
+    });
+    expect(throughLink.outcome).toBe('deny');
+    expect(throughLink.reason).toContain('outside the worktree root');
+
+    // A symlink chain: link-in -> link-out -> outside.
+    await fs.symlink(path.join(root, 'link-out'), path.join(root, 'link-in'));
+    const chained = await decide(workspace, root, {
+      title: `Edit file: ${path.join(root, 'link-in', 'secret.txt')}`,
+      kind: 'edit',
+      rawInput: { path: path.join(root, 'link-in', 'secret.txt') },
+    });
+    expect(chained.outcome).toBe('deny');
+
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(outsideDir, { recursive: true, force: true });
+  });
+
+  it('allows a target inside the worktree even when the root itself is reached through a symlink', async () => {
+    const realRoot = await makeTempDir('itsaplan-perm-');
+    const linkDir = await makeTempDir('itsaplan-perm-link-');
+    const aliasedRoot = path.join(linkDir, 'aliased-root');
+    await fs.symlink(realRoot, aliasedRoot);
+    const target = path.join(realRoot, 'src', 'x.ts');
+    await fs.mkdir(path.dirname(target), { recursive: true });
+
+    const decision = await decide(workspace, aliasedRoot, {
+      title: `Edit file: ${target}`,
+      kind: 'edit',
+      rawInput: { path: target },
+    });
+    expect(decision.outcome).toBe('allow');
+
+    await fs.rm(realRoot, { recursive: true, force: true });
+    await fs.rm(linkDir, { recursive: true, force: true });
+  });
+
   it('denies reads outside the worktree', async () => {
     const root = await makeTempDir('itsaplan-perm-');
     const outside = path.join(os.tmpdir(), 'itsaplan-secrets.txt');
@@ -78,6 +142,11 @@ describe('workspace permission mode', () => {
       'git push -f origin main',
       'git reset --hard HEAD~1',
       'git clean -fdx',
+      'git checkout -- .',
+      'git checkout -- src/x.ts',
+      'git restore src/x.ts',
+      'git branch -D itsaplan/APP-1',
+      'sudo git reset --hard HEAD',
     ]) {
       const decision = await decide(workspace, root, {
         title: `Bash command: ${command}`,
@@ -85,6 +154,16 @@ describe('workspace permission mode', () => {
         rawInput: { command },
       });
       expect(decision.outcome, command).toBe('deny');
+    }
+
+    // Non-destructive git stays allowed inside the worktree.
+    for (const command of ['git checkout main', 'git restore --staged src/x.ts', 'git branch -d merged-name']) {
+      const decision = await decide(workspace, root, {
+        title: `Bash command: ${command}`,
+        kind: 'execute',
+        rawInput: { command },
+      });
+      expect(decision.outcome, command).toBe('allow');
     }
     await fs.rm(root, { recursive: true, force: true });
   });

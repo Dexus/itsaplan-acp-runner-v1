@@ -162,6 +162,12 @@ export class AcpBackend implements Backend {
         signal: input.signal,
         ...(this.options.timeoutMs === undefined ? {} : { timeoutMs: this.options.timeoutMs }),
         onEvent: input.onEvent,
+        // Announce the session the moment it exists: the chat intake binds
+        // the AG-UI stream to it from this hint, so even an early terminal
+        // batch carries the session id instead of waiting for the result.
+        onSession: (info) => {
+          input.onEvent({ type: 'status', data: { sessionId: info.sessionId }, at: Date.now() });
+        },
         permissions: permissionHandler,
       },
     );

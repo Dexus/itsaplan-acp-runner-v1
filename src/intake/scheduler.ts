@@ -306,10 +306,14 @@ export class Scheduler {
       this.ledger.updateRun(run.id, {
         status: 'failed',
         endedAt: this.now(),
-        error: 'orphaned by restart',
+        error: 'runner restarted',
       });
-      this.ledger.appendEvent(run.id, 'error', { text: 'orphaned by restart' });
-      this.logger.warn('marked orphaned running run failed', { runId: run.id, issueRef: run.issueRef });
+      this.ledger.appendEvent(run.id, 'error', { text: 'runner restarted' });
+      this.logger.warn('marked orphaned running run failed', {
+        runId: run.id,
+        issueRef: run.issueRef,
+        error: 'runner restarted',
+      });
       runningMarkedFailed += 1;
     }
 
@@ -319,9 +323,14 @@ export class Scheduler {
       this.ledger.updateRun(run.id, {
         status: 'failed',
         endedAt: this.now(),
-        error: 'orphaned by restart',
+        error: 'runner restarted',
       });
-      this.logger.warn('marked orphaned pending run failed', { runId: run.id, issueRef: run.issueRef });
+      this.ledger.appendEvent(run.id, 'error', { text: 'runner restarted' });
+      this.logger.warn('marked orphaned pending run failed', {
+        runId: run.id,
+        issueRef: run.issueRef,
+        error: 'runner restarted',
+      });
       pendingMarkedFailed += 1;
     }
 
@@ -411,6 +420,7 @@ export class Scheduler {
           reporting: instance.reporting.board,
           ledger: this.ledger,
           agent: runner.agentName,
+          machine,
           logger,
           client: new TrackerClient({
             baseUrl: instance.url,
@@ -844,7 +854,9 @@ export class Scheduler {
     const issueId = task.issue?.id;
     if (issueId === null || issueId === undefined) return [];
     try {
-      const comments = await runner.client.comments(runner.instance.project, issueId);
+      // Route-generation tolerant: issue-scoped comments route, the issue
+      // feed, then the project-scoped shape.
+      const comments = await runner.client.commentsForIssue(issueId, runner.instance.project);
       return comments.map((comment) => ({
         body: comment.body ?? comment.content,
         author:
@@ -975,6 +987,7 @@ export class Scheduler {
           ...(workspace?.base ? { base: workspace.base } : {}),
           ...(workspace ? { pushed: workspace.pushed } : {}),
           ...(resultPath ? { resultPath } : {}),
+          machine: runner.machine,
         });
       } else if (task.source === 'board') {
         const boardIntake = intake as unknown as {

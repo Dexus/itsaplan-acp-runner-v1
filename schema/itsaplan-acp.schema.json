@@ -1,0 +1,235 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/itsaplan/itsapan-acp-runner/main/schema/itsaplan-acp.schema.json",
+  "title": "itsaplan-acp runner config",
+  "description": "Configuration for itsaplan-acp, the CLI that runs coding agents over ACP against It's a Plan issues. Every string value supports ${VAR} interpolation from the environment; a missing variable is a load error.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["instances"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "stateDir": {
+      "type": "string",
+      "description": "State directory holding the SQLite ledger, PID lock, and rotating logs. Leading ~ is expanded. Default ~/.itsaplan-acp.",
+      "default": "~/.itsaplan-acp"
+    },
+    "logLevel": {
+      "type": "string",
+      "enum": ["debug", "info", "warn", "error"],
+      "default": "info"
+    },
+    "instances": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/definitions/instance" }
+    }
+  },
+  "definitions": {
+    "instance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "url", "project", "repo", "apiKeys"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "description": "Instance label used in ledger refs and log lines."
+        },
+        "url": {
+          "type": "string",
+          "pattern": "^https?://",
+          "description": "Base URL of the It's a Plan instance (Community or Pro)."
+        },
+        "project": { "type": "string", "description": "Project key, e.g. APP." },
+        "repo": {
+          "type": "string",
+          "description": "Local clone of the project repository; leading ~ is expanded."
+        },
+        "machine": {
+          "type": ["string", "null"],
+          "description": "Machine label included in logs, comments, and queue output. Defaults to the hostname."
+        },
+        "apiKeys": { "$ref": "#/definitions/apiKeys" },
+        "intake": { "$ref": "#/definitions/intake" },
+        "agent": { "$ref": "#/definitions/agent" },
+        "workspace": { "$ref": "#/definitions/workspace" },
+        "execution": { "$ref": "#/definitions/execution" },
+        "permissions": { "$ref": "#/definitions/permissions" },
+        "reporting": { "$ref": "#/definitions/reporting" }
+      }
+    },
+    "apiKeys": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "External-agent API keys per channel. At least one is required. Secrets are redacted from every log line.",
+      "anyOf": [
+        { "required": ["queue"] },
+        { "required": ["board"] },
+        { "required": ["chat"] }
+      ],
+      "properties": {
+        "queue": { "type": "string" },
+        "board": { "type": "string" },
+        "chat": { "type": "string" }
+      }
+    },
+    "intake": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "queue": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "concurrency": { "type": "integer", "minimum": 1, "default": 1 }
+          }
+        },
+        "board": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "columns": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Column names whose issues are eligible. Unknown names are a config error."
+            },
+            "labels": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "When non-empty, an issue must carry at least one of these labels."
+            },
+            "intervalMs": { "type": "integer", "minimum": 1, "default": 30000 },
+            "assignee": {
+              "type": ["string", "integer", "null"],
+              "description": "Optional assignee/delegate filter (id or name)."
+            }
+          }
+        },
+        "chat": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": true }
+          }
+        }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "preset": {
+          "type": "string",
+          "enum": ["claude", "codex", "opencode", "custom"],
+          "default": "claude"
+        },
+        "command": {
+          "type": ["string", "null"],
+          "description": "Required when preset is custom; overrides the preset lookup otherwise."
+        },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "model": {
+          "type": ["string", "null"],
+          "description": "Used by the Orca execution backend; ACP has no standard model switch in v1."
+        },
+        "effort": {
+          "type": ["string", "null"],
+          "description": "Used by the Orca execution backend; ACP has no standard effort switch in v1."
+        },
+        "orcaAgent": {
+          "type": ["string", "null"],
+          "description": "Explicit Orca agent id for execution.provider=orca; wins over the preset mapping."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Extra environment for the agent process. Values are treated as secrets."
+        }
+      }
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": { "type": "string", "enum": ["git", "orca"], "default": "git" },
+        "branchTemplate": {
+          "type": "string",
+          "pattern": "\\{identifier\\}",
+          "default": "itsaplan/{identifier}"
+        },
+        "base": { "type": "string", "default": "main" },
+        "root": {
+          "type": "string",
+          "description": "Worktree root; leading ~ is expanded. Default ~/.itsaplan-acp/worktrees."
+        },
+        "sync": { "type": "string", "enum": ["ff", "none"], "default": "ff" },
+        "push": {
+          "type": "string",
+          "enum": ["on-success", "never", "always"],
+          "default": "on-success",
+          "description": "Pushes never use --force."
+        }
+      }
+    },
+    "execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": { "type": "string", "enum": ["acp", "orca"], "default": "acp" },
+        "orca": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mode": { "type": "string", "enum": ["worker"], "default": "worker" },
+            "runPerProject": { "type": "boolean", "default": true }
+          }
+        },
+        "timeoutMs": { "type": "integer", "minimum": 1, "default": 1800000 }
+      }
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["workspace", "strict", "ask"],
+          "default": "workspace",
+          "description": "workspace: auto-approve inside the worktree, deny outside and destructive git. strict: allow-list only. ask: prompt."
+        },
+        "allow": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Strict-mode tool names or title prefixes (trailing *)."
+        },
+        "deny": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "reporting": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "queue": { "type": "boolean", "default": true },
+        "board": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "comment": {
+              "type": "boolean",
+              "default": true,
+              "description": "Post a structured run comment with a machine-tagged marker."
+            },
+            "moveTo": {
+              "type": ["string", "null"],
+              "default": "In Review",
+              "description": "Column for successful runs only. Completed/canceled columns are always refused; issues are never marked complete."
+            }
+          }
+        },
+        "chat": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}

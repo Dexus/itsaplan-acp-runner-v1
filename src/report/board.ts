@@ -22,6 +22,25 @@ export const BOARD_RUN_START_MARKER_PREFIX = 'itsaplan-acp:run-start';
 /** Column state types that must never be the target of a move. */
 export const DONE_COLUMN_STATE_TYPES: readonly string[] = ['completed', 'canceled'];
 
+/** Marker prefixes the doctor scans for cross-machine board detection. */
+export const BOARD_MARKER_PREFIXES: readonly string[] = [
+  BOARD_RUN_MARKER_PREFIX,
+  BOARD_RUN_START_MARKER_PREFIX,
+];
+
+const MACHINE_IN_MARKER = /(?:^|\s)machine=([^\s>]+)/;
+
+/**
+ * Read the machine name out of an `itsaplan-acp` run marker comment.
+ * Returns null for comments without a machine tag (older runners) and for
+ * non-marker comments.
+ */
+export function machineFromMarkerComment(body: string): string | null {
+  if (!BOARD_MARKER_PREFIXES.some((prefix) => body.includes(`<!-- ${prefix} `))) return null;
+  const match = MACHINE_IN_MARKER.exec(body);
+  return match === null ? null : match[1]!;
+}
+
 export interface BoardReportContext extends ReportContext {
   /** Client used for comment, move, and metadata calls. */
   client: TrackerClient;
@@ -32,8 +51,6 @@ export interface BoardReportContext extends ReportContext {
   /** `reporting.board` config. */
   reporting: BoardReportingConfig;
   logger?: Logger;
-  /** Included in comment bodies when set. */
-  machine?: string;
   signal?: AbortSignal;
 }
 
@@ -116,12 +133,9 @@ async function findMarkerComment(
   signal?: AbortSignal,
 ): Promise<MarkerLookup> {
   try {
-    const data = await client.get<unknown>(issueRoute(issueId, '/comments'), { signal });
-    const list = Array.isArray(data)
-      ? data
-      : isRecord(data) && Array.isArray(data.comments)
-        ? data.comments
-        : [];
+    // Route-generation tolerant: issue-scoped comments, the issue feed, then
+    // the project-scoped shape.
+    const list = await client.commentsForIssue(issueId, undefined, { signal });
     const pattern = new RegExp(`${escapeRegExp(prefix)} id=${escapeRegExp(runId)}\\b`);
     return list.some((comment) => pattern.test(commentBody(comment))) ? 'found' : 'absent';
   } catch {
@@ -133,7 +147,9 @@ async function findMarkerComment(
 export function formatBoardStartComment(context: ReportContext & { machine?: string }): string {
   const marker =
     `<!-- ${BOARD_RUN_START_MARKER_PREFIX} id=${context.runId} agent=${context.agent}` +
-    ` branch=${context.branch} -->`;
+    ` branch=${context.branch}` +
+    (context.machine === undefined ? '' : ` machine=${context.machine}`) +
+    ' -->';
   let line = `run started — agent **${context.agent}** on branch \`${context.branch}\``;
   if (context.base.length > 0) line += ` (base \`${context.base}\`)`;
   if (context.machine !== undefined) line += ` from ${context.machine}`;
@@ -142,12 +158,15 @@ export function formatBoardStartComment(context: ReportContext & { machine?: str
 
 /**
  * The finish comment: an HTML marker with the run id, agent, status, branch,
- * and commits, followed by a human summary, checks, PRs, and pushed yes/no.
+ * machine, and commits, followed by a human summary, checks, PRs, and pushed
+ * yes/no.
  */
 export function formatBoardRunComment(context: ReportContext & { machine?: string }, outcome: RunOutcome): string {
   const marker =
     `<!-- ${BOARD_RUN_MARKER_PREFIX} id=${context.runId} agent=${context.agent}` +
-    ` status=${outcome.status} branch=${context.branch} commits=${context.commits.join(',')} -->`;
+    ` status=${outcome.status} branch=${context.branch} commits=${context.commits.join(',')}` +
+    (context.machine === undefined ? '' : ` machine=${context.machine}`) +
+    ' -->';
   const lines: string[] = [
     marker,
     '',

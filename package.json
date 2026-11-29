@@ -9,13 +9,27 @@
   "main": "dist/cli.js",
   "files": [
     "dist",
+    "!dist/bin",
+    "!dist/itsaplan-acp",
+    "!dist/itsaplan-acp.exe",
+    "schema",
+    "docs",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "engines": {
     "node": ">=24"
   },
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/itsaplan/itsapan-acp-runner.git"
+  },
+  "homepage": "https://github.com/itsaplan/itsapan-acp-runner#readme",
+  "bugs": {
+    "url": "https://github.com/itsaplan/itsapan-acp-runner/issues"
+  },
   "keywords": [
     "itsaplan",
     "acp",

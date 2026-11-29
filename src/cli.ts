@@ -6,7 +6,15 @@ import type { Config } from './config/schema.js';
 import { Ledger } from './ledger/db.js';
 import { commandHelp, findCommand, generalHelp, type CommandContext } from './commands/index.js';
 import { AppError, UsageError, toAppError, toErrorEnvelope } from './util/errors.js';
-import { createLogger } from './util/log.js';
+import { ensureDir } from './util/atomic.js';
+import {
+  createLogger,
+  createRotatingFileWriter,
+  logFilePath,
+  teeWriters,
+  type LineWriter,
+} from './util/log.js';
+import os from 'node:os';
 import { collectSecrets } from './util/redact.js';
 import { BIN_NAME, VERSION } from './version.js';
 
@@ -117,10 +125,27 @@ async function buildContext(
   }
 
   const secrets = config ? configSecrets(config) : [];
+  // Every log line goes to the console and to a size-based rotating file in
+  // the state dir (5 files, 0600, redacted). The file sink is best-effort:
+  // an unwritable state dir never breaks the command.
+  const writers: LineWriter[] = [io.stderr];
+  let closeLog = (): void => {};
+  if (config) {
+    try {
+      const filePath = logFilePath(config.stateDir);
+      await ensureDir(path.dirname(filePath));
+      const file = createRotatingFileWriter({ filePath });
+      writers.push(file);
+      closeLog = () => file.close();
+    } catch {
+      // No file logging; console only.
+    }
+  }
   const logger = createLogger({
     level: config?.logLevel ?? 'info',
     secrets,
-    stream: io.stderr,
+    stream: teeWriters(writers),
+    machine: config?.instances.find((instance) => instance.machine)?.machine ?? os.hostname(),
   });
 
   let ledger: Ledger | null = null;
@@ -140,7 +165,10 @@ async function buildContext(
       stderr: io.stderr,
       env: io.env,
     },
-    close: () => ledger?.close(),
+    close: () => {
+      ledger?.close();
+      closeLog();
+    },
   };
 }
 

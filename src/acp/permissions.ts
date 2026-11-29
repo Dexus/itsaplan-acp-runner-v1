@@ -60,6 +60,28 @@ const DESTRUCTIVE_COMMAND_PATTERNS: Array<{ test: (tokens: string[]) => boolean;
     test: (tokens) => tokens[0] === 'git' && tokens[1] === 'clean' && tokens.slice(2).some((t) => t.startsWith('-') && t.includes('f')),
     label: 'git clean -f',
   },
+  {
+    // `git checkout -- <path>` discards uncommitted worktree changes.
+    test: (tokens) => tokens[0] === 'git' && tokens[1] === 'checkout' && tokens.slice(2).includes('--'),
+    label: 'git checkout -- (discards worktree changes)',
+  },
+  {
+    // `git restore` rewrites working-tree files from another source; there is
+    // no non-destructive form except `--staged`, which just unstages.
+    test: (tokens) =>
+      tokens[0] === 'git' &&
+      tokens[1] === 'restore' &&
+      !(tokens.slice(2).includes('--staged') && !tokens.slice(2).includes('--worktree')),
+    label: 'git restore (rewrites working-tree files)',
+  },
+  {
+    test: (tokens) =>
+      tokens[0] === 'git' &&
+      tokens[1] === 'branch' &&
+      tokens.slice(2).some((t) => t === '-D' || t === '-d' || t === '--delete' || t === '--force-delete') &&
+      tokens.slice(2).some((t) => t === '-D' || t === '--force' || t === '--force-delete'),
+    label: 'git branch -D (deletes branches)',
+  },
 ];
 
 function tokenize(command: string): string[] {
