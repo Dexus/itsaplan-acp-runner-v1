@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import { parseConfig } from '../../src/config/load.js';
 import { buildTestConfig } from '../fixtures/tmp-repo.js';
 import { resolveAgentSelection } from '../../src/commands/exec.js';

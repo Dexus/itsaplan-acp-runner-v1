@@ -268,7 +268,7 @@ export async function gitLog(repo: string, ref: string, limit = 20): Promise<str
   return out.split('\n').filter((line) => line.length > 0);
 }
 
-/** Spawn the compiled CLI (`dist/cli.js`); throws when it exits non-zero. */
+/** Spawn the CLI from source (`src/cli.ts`); throws when it exits non-zero. */
 export function spawnCli(
   args: string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv; expectFailure?: boolean } = {},
@@ -276,7 +276,7 @@ export function spawnCli(
   return new Promise((resolve, reject) => {
     execFile(
       process.execPath,
-      [path.resolve('dist/cli.js'), ...args],
+      [path.resolve('src/cli.ts'), ...args],
       {
         cwd: options.cwd ?? process.cwd(),
         env: { ...process.env, ...(options.env ?? {}) },

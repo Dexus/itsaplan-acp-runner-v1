@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import type { RunOutcome, RunTask } from '../../src/backends/types.js';
 import { QueueIntake } from '../../src/tracker/queue.js';
 import { FakeQueueServer, respondJson } from './server.js';

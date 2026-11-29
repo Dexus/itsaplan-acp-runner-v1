@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import { AcpSessionStore } from '../../src/acp/sessions.js';
 import { Ledger } from '../../src/ledger/db.js';
 

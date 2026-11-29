@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { BoardConfigError, BoardScanner } from '../../src/tracker/board.js';
 import { TrackerClient } from '../../src/tracker/client.js';
 import type { BoardIntakeConfig } from '../../src/config/schema.js';

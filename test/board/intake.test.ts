@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { Ledger } from '../../src/ledger/db.js';
 import { stateHash } from '../../src/intake/eligibility.js';
 import { BoardIntake, createBoardIntake, type BoardIntakeOptions } from '../../src/tracker/board.js';
@@ -131,7 +131,7 @@ describe('createBoardIntake', () => {
     const issueRow = ledger.getIssue('work/APP:1');
     expect(issueRow?.identifier).toBe('APP-1');
     expect(issueRow?.stateHash).toBe('1:2026-11-01T10:00:00Z');
-    expect(stateHash({ columnId: '1', updatedAt: '2026-11-01T10:00:00Z' })).toBe(issueRow?.stateHash);
+    expect<string | null | undefined>(stateHash({ columnId: '1', updatedAt: '2026-11-01T10:00:00Z' })).toBe(issueRow?.stateHash);
 
     const lease = ledger.leases.get('issue:work/APP:1');
     expect(lease?.runId).toBe(task!.runId);

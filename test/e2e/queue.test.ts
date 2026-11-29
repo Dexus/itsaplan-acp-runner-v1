@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { runGit } from '../fixtures/tmp-repo.js';
 import { FakeItsaplanServer } from './server.js';
 import { buildHarness, makeRemoteRepo, type Harness, type RemoteRepo } from './harness.js';
@@ -57,11 +57,11 @@ describe('e2e queue intake', () => {
 
     // The agent wrote its result file inside the worktree.
     const resultFile = path.join(run!.workspacePath!, '.itsaplan', 'runs', 'q-work-run_101~1.json');
-    await expect(fs.readFile(resultFile, 'utf8')).resolves.toContain('Fake agent completed work');
+    expect(await fs.readFile(resultFile, 'utf8')).toContain('Fake agent completed work');
 
     // The branch was pushed to the bare remote without force.
     const bareHead = await runGit(remote.bare, ['rev-parse', '--verify', 'refs/heads/itsaplan/APP-1']);
-    expect(bareHead.trim()).toBe(parsed.commits[0]);
+    expect<string | undefined>(bareHead.trim()).toBe(parsed.commits[0]);
   });
 
   it('reports a failed run when the workspace cannot be prepared', async () => {
@@ -106,11 +106,11 @@ describe('e2e queue intake', () => {
     // The server routes still saw the raw id 1 on both surfaces.
     expect(server.queueResults.get('1')!['status']).toBe('success');
     expect(server.chatResults.get('1')!['status']).toBe('success');
-    await expect(
-      fs.readFile(
+    expect(
+      await fs.readFile(
         path.join(harness.ledger.getRun('q-work-1~1')!.workspacePath!, '.itsaplan', 'runs', 'q-work-1~1.json'),
         'utf8',
       ),
-    ).resolves.toContain('Fake agent completed work');
+    ).toContain('Fake agent completed work');
   });
 });

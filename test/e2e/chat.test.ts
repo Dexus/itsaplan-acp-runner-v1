@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { FakeItsaplanServer } from './server.js';
 import { buildHarness, fakeAgentPath, makeRemoteRepo, type Harness, type RemoteRepo } from './harness.js';
 

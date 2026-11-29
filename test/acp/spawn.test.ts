@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import { childEnvironment, spawnAcpAgent } from '../../src/acp/spawn.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
 

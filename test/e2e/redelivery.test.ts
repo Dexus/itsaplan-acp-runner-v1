@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { FakeItsaplanServer } from './server.js';
 import { buildHarness, makeRemoteRepo, type Harness, type RemoteRepo } from './harness.js';
 
@@ -71,7 +71,7 @@ describe('e2e queue redelivery and the stale result file', () => {
     expect(firstResult.summary).toContain('Fake agent completed work for APP-1');
     const worktree = firstRun!.workspacePath!;
     const resultFile = path.join(worktree, '.itsaplan', 'runs', 'q-work-run_9~1.json');
-    await expect(fs.readFile(resultFile, 'utf8')).resolves.toContain('Fake agent completed work');
+    expect(await fs.readFile(resultFile, 'utf8')).toContain('Fake agent completed work');
 
     // Attempt 2 (same server run id, same worktree): the agent writes
     // nothing. The previous result file must not be accepted for this attempt.
@@ -89,7 +89,7 @@ describe('e2e queue redelivery and the stale result file', () => {
     expect(secondResult.summary).toContain('without writing a result file');
 
     // The previous attempt's artifact remains isolated from the new attempt.
-    await expect(fs.readFile(resultFile, 'utf8')).resolves.toContain('Fake agent completed work');
+    expect(await fs.readFile(resultFile, 'utf8')).toContain('Fake agent completed work');
     expect(harnessA.ledger.getRun('q-work-run_9~1')?.status).toBe('success');
 
     // The server result carries no stale result-file path either.

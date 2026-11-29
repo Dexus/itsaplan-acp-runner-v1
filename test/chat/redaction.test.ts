@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { Ledger } from '../../src/ledger/db.js';
 import { ChatIntake } from '../../src/tracker/chat.js';
 import { FakeChatServer, respondJson } from './server.js';

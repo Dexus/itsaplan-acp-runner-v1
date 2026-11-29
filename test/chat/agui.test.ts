@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import { mapSessionUpdate } from '../../src/acp/updates.js';
 import { AgUiStream, type AgUiBatch, type AgUiEvent, type AgUiSendOutcome } from '../../src/report/agui.js';
 

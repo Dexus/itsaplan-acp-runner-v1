@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'bun:test';
 import type { Backend, BackendRunInput, RunEvent, RunOutcome, RunTask } from '../../src/backends/types.js';
 import { Ledger } from '../../src/ledger/db.js';
 import { ChatIntake, type ChatIntakeOptions } from '../../src/tracker/chat.js';
+import { rejection } from '../fixtures/assertions.js';
 import { FakeChatServer, respondJson } from './server.js';
 
 const API_KEY = 'test-chat-api-key';
@@ -20,6 +21,20 @@ async function waitFor(predicate: () => boolean, timeoutMs = 3_000): Promise<voi
     if (predicate()) return;
     if (Date.now() - startedAt > timeoutMs) throw new Error('waitFor timeout');
     await delay(25);
+  }
+}
+
+/**
+ * Bun has no `advanceTimersByTimeAsync`: advance fake timers in 10ms steps,
+ * yielding to real `setImmediate` so pending microtasks settle between steps,
+ * stopping early once `condition` holds or after a fixed number of rounds.
+ */
+async function advanceTimers(ms: number, condition?: () => boolean): Promise<void> {
+  const rounds = Math.max(1, Math.ceil(ms / 10));
+  for (let round = 0; round < rounds; round += 1) {
+    vi.advanceTimersByTime(10);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (condition?.()) return;
   }
 }
 
@@ -600,7 +615,7 @@ describe('ChatIntake', () => {
 
     const startedAt = Date.now();
     controller.abort();
-    await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await rejection(promise)).toMatchObject({ name: 'AbortError' });
     // Prompt-abort, not the 35s long-poll timeout: a generous bound that
     // still proves the claim did not hang until the server responded.
     expect(Date.now() - startedAt).toBeLessThan(10_000);
@@ -610,27 +625,27 @@ describe('ChatIntake', () => {
     server.on('/agent-chats/claim', (_request, response) =>
       respondJson(response, 200, chatMessage(161, 'thread-16', 'flaky stream', null)),
     );
-    const postEvents = vi.fn<typeof fetch>(async () => Response.json({ error: 'boom' }, { status: 500 }));
+    const postEvents = vi.fn<(...args: unknown[]) => Promise<Response>>(async () => Response.json({ error: 'boom' }, { status: 500 }));
 
     const intake = makeIntake(server, ledger, {
       flushIntervalMs: 20,
-      fetch: (input, init) => String(input).endsWith('/agent-chats/161/events')
+      fetch: ((input, init) => String(input).endsWith('/agent-chats/161/events')
         ? postEvents(input, init)
-        : fetch(input, init),
+        : fetch(input, init)) as typeof fetch,
     });
     const task = (await intake.next(new AbortController().signal))!;
 
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.useFakeTimers();
     try {
       await intake.progress(task, { type: 'message', text: 'Part one.', at: 1 });
       // Settle each failed POST before advancing to the next flush timer.
-      await vi.advanceTimersByTimeAsync(40);
+      await advanceTimers(40, () => postEvents.mock.calls.length >= 2);
       expect(postEvents.mock.calls.length).toBeGreaterThanOrEqual(2);
 
       // Release closes the stream; no further POSTs may leave.
       await intake.release(task);
       const settled = postEvents.mock.calls.length;
-      await vi.advanceTimersByTimeAsync(150);
+      await advanceTimers(150);
       expect(postEvents).toHaveBeenCalledTimes(settled);
     } finally {
       await intake.release(task);

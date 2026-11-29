@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Writable } from 'node:stream';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'bun:test';
 import { main, type CliIo } from '../../src/cli.js';
 import { Ledger } from '../../src/ledger/db.js';
 import { WorkspaceManager } from '../../src/workspace/worktree.js';

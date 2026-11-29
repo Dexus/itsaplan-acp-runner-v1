@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { configTemplate, loadConfig, SCHEMA_URL } from '../../src/config/load.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
 

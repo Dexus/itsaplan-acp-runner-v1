@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { Ledger } from '../../src/ledger/db.js';
 import { parseConfig } from '../../src/config/load.js';
 import { buildTestConfig } from '../fixtures/tmp-repo.js';

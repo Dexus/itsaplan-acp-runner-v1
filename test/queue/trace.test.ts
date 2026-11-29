@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import type { RunOutcome, RunTask } from '../../src/backends/types.js';
 import { Ledger } from '../../src/ledger/db.js';
 import { QueueIntake, type QueueIntakeOptions } from '../../src/tracker/queue.js';
@@ -272,7 +272,7 @@ describe('QueueIntake trace events', () => {
     const result = resultBody(server);
     expect(result['status']).toBe('success');
     expect(String(result['output'])).toContain('Working more');
-    await expect(intake.heartbeat(task)).resolves.toEqual({ canceled: false });
+    expect(await intake.heartbeat(task)).toEqual({ canceled: false });
   });
 
   it('ends a failed run with RUN_ERROR and the partial text, never RUN_FINISHED', async () => {

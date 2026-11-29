@@ -1,8 +1,8 @@
-import { vi } from 'vitest';
+import { vi } from 'bun:test';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { ServerResponse } from 'node:http';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { Scheduler } from '../../src/intake/scheduler.js';
 import { WorkspaceManager } from '../../src/workspace/worktree.js';
 import { FakeItsaplanServer, type BoardIssueSpec, type RecordedRequest } from './server.js';

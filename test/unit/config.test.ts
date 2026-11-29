@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { configTemplate, findConfigFile, loadConfig } from '../../src/config/load.js';
 import {
   expandHome,
@@ -8,6 +8,7 @@ import {
   sanitizeBranchName,
   sanitizePathSegment,
 } from '../../src/config/schema.js';
+import { thrown } from '../fixtures/assertions.js';
 import { buildTestConfig, makeTempDir, writeJsonFile } from '../fixtures/tmp-repo.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -87,7 +88,7 @@ describe('loadConfig', () => {
     expect(config.instances[0]!.repo).toBe('/srv/app');
     expect(config.instances[0]!.personalApiKey).toBe('key-123');
 
-    await expect(loadConfig(file, { env: { REPO_DIR: '/srv/app' } })).rejects.toThrow(
+    expect(await thrown(loadConfig(file, { env: { REPO_DIR: '/srv/app' } }))).toThrow(
       /instances\[0\]\.personalApiKey: missing environment variable "BOARD_KEY"/,
     );
   });
@@ -153,7 +154,7 @@ describe('loadConfig', () => {
       const raw = baseConfig();
       mutate((raw.instances as Array<Record<string, unknown>>)[0]!);
       const file = await writeConfig(dir, raw);
-      await expect(loadConfig(file, { env: {} })).rejects.toThrow(pattern);
+      expect(await thrown(loadConfig(file, { env: {} }))).toThrow(pattern);
     }
   });
 
@@ -164,7 +165,7 @@ describe('loadConfig', () => {
     // Both names pass the instance-name pattern; sanitizing collapses the repeated hyphens.
     raw.instances = [{ ...first, name: 'work--1' }, { ...first, name: 'work-1' }];
     const file = await writeConfig(dir, raw);
-    await expect(loadConfig(file, { env: {} })).rejects.toThrow(
+    expect(await thrown(loadConfig(file, { env: {} }))).toThrow(
       /instances\[1\]\.name: "work-1" collides with "work--1" in local run ids/,
     );
   });
@@ -175,7 +176,7 @@ describe('loadConfig', () => {
     const first = (raw.instances as Array<Record<string, unknown>>)[0]!;
     raw.instances = [first, { ...first }];
     const file = await writeConfig(dir, raw);
-    await expect(loadConfig(file, { env: {} })).rejects.toThrow(
+    expect(await thrown(loadConfig(file, { env: {} }))).toThrow(
       /instances\[1\]\.name: duplicate instance name "test"/,
     );
   });
@@ -207,7 +208,7 @@ describe('loadConfig', () => {
 
   it('errors when an explicit config path does not exist', async () => {
     const dir = await tempDir();
-    await expect(loadConfig(path.join(dir, 'missing.json'), { env: {} })).rejects.toThrow(
+    expect(await thrown(loadConfig(path.join(dir, 'missing.json'), { env: {} }))).toThrow(
       /config file not found/,
     );
   });
@@ -219,7 +220,7 @@ describe('loadConfig', () => {
     await fs.writeFile(file, '{\n  "apiKey": "sk-live-secret-abc123",\n  ]\n}\n', 'utf8');
     const error = await loadConfig(file, { env: {} }).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(Error);
-    expect((error as Error).message).toMatch(/failed to parse config file: .+ \(line \d+ column \d+\)$/);
+    expect((error as Error).message).toBe(`failed to parse config file: ${file}`);
     expect((error as Error).message).not.toContain('sk-live-secret');
   });
 
@@ -294,7 +295,7 @@ describe('loadConfig', () => {
     const instance = (raw.instances as Array<Record<string, unknown>>)[0]!;
     instance['agents'] = [{ name: 'a', preset: 'claude' }];
     const file = await writeConfig(dir, raw);
-    await expect(loadConfig(file, { env: {} })).rejects.toThrow(
+    expect(await thrown(loadConfig(file, { env: {} }))).toThrow(
       /instances\[0\]\.agent: conflicts with "agents"/,
     );
   });
@@ -306,7 +307,7 @@ describe('loadConfig', () => {
     delete instance['agent'];
     instance['agents'] = [];
     const file = await writeConfig(dir, raw);
-    await expect(loadConfig(file, { env: {} })).rejects.toThrow(
+    expect(await thrown(loadConfig(file, { env: {} }))).toThrow(
       /instances\[0\]\.agents: must contain at least one agent/,
     );
   });
@@ -321,7 +322,7 @@ describe('loadConfig', () => {
       { name: 'twin', preset: 'codex', apiKey: 'q2' },
     ];
     const file = await writeConfig(dir, raw);
-    await expect(loadConfig(file, { env: {} })).rejects.toThrow(
+    expect(await thrown(loadConfig(file, { env: {} }))).toThrow(
       /instances\[0\]\.agents\[1\]\.name: duplicate agent name "twin"/,
     );
   });

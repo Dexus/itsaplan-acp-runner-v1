@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import type { RunOutcome } from '../../src/backends/types.js';
 import { ItsaplanApiError } from '../../src/tracker/client.js';
 import { createQueueIntake, QueueIntake, type QueueIntakeOptions } from '../../src/tracker/queue.js';
@@ -85,7 +85,7 @@ describe('QueueIntake', () => {
     expect(claim.body).toBe('');
     expect(claim.headers['content-type']).toBeUndefined();
 
-    await expect(intake.heartbeat(task!)).resolves.toEqual({ canceled: false });
+    expect(await intake.heartbeat(task!)).toEqual({ canceled: false });
     expect(server.last('/agent-runs/123/heartbeat').json()).toEqual({ attempt: 2 });
 
     await intake.report(task!, OUTCOME);
@@ -130,7 +130,7 @@ describe('QueueIntake', () => {
 
     const intake = makeIntake(server);
     const task = await intake.next(new AbortController().signal);
-    await expect(intake.heartbeat(task!)).resolves.toEqual({ canceled: true });
+    expect(await intake.heartbeat(task!)).toEqual({ canceled: true });
   });
 
   it('treats a stale attempt (409/410) as fenced without retrying', async () => {
@@ -141,8 +141,8 @@ describe('QueueIntake', () => {
     const intake = makeIntake(server);
     const task = await intake.next(new AbortController().signal);
 
-    await expect(intake.heartbeat(task!)).resolves.toEqual({ canceled: true });
-    await expect(intake.report(task!, OUTCOME)).resolves.toBeUndefined();
+    expect(await intake.heartbeat(task!)).toEqual({ canceled: true });
+    expect(await intake.report(task!, OUTCOME)).toBeUndefined();
     expect(server.count('/agent-runs/123/heartbeat')).toBe(1);
     expect(server.count('/agent-runs/123/result')).toBe(1);
     expect(server.last('/agent-runs/123/result').json()).toMatchObject({ attempt: 2, status: 'success' });
@@ -215,7 +215,7 @@ describe('QueueIntake', () => {
 
     // No event was streamed, and the run keeps beating and reporting.
     expect(server.requests.filter((request) => request.path === '/agent-runs/123/events')).toHaveLength(0);
-    await expect(intake.heartbeat(task)).resolves.toEqual({ canceled: false });
+    expect(await intake.heartbeat(task)).toEqual({ canceled: false });
     const body = resultBody(server);
     expect(body['status']).toBe('success');
     expect(body['usage']).toBeUndefined();
@@ -248,15 +248,15 @@ describe('QueueIntake', () => {
     expect(Date.now() - started).toBeLessThan(10_000);
     expect(server.count('/agent-runs/claim')).toBe(1);
 
-    await expect(
-      (async (): Promise<void> => {
+    expect(
+      await (async (): Promise<void> => {
         const deadline = Date.now() + 5_000;
         while (prematurelyClosed < 1 && Date.now() < deadline) {
           await new Promise<void>((resolve) => setTimeout(resolve, 50));
         }
         if (prematurelyClosed < 1) throw new Error('the aborted claim never closed its request');
       })(),
-    ).resolves.toBeUndefined();
+    ).toBeUndefined();
   });
 
   it('reports a compact markdown result with branch, commits, and checks', async () => {
@@ -328,7 +328,7 @@ describe('QueueIntake', () => {
       apiKey: API_KEY,
       project: 'APP',
     });
-    await expect(intake.next(new AbortController().signal)).resolves.toBeNull();
+    expect(await intake.next(new AbortController().signal)).toBeNull();
     expect(intake.source).toBe('queue');
     expect(server.requests[0]!.headers['x-api-key']).toBe(API_KEY);
   });

@@ -1,6 +1,7 @@
 import http, { type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
+import { rejection } from '../fixtures/assertions.js';
 import { ItsaplanApiError, TrackerClient, meUser } from '../../src/tracker/client.js';
 
 function listen(server: Server): Promise<number> {
@@ -104,7 +105,7 @@ describe('TrackerClient', () => {
       throw new Error(`socket failed with ${key}`);
     });
     const client = new TrackerClient({ baseUrl: 'https://itsaplan.test', apiKey: key, fetch });
-    await expect(client.me()).rejects.toMatchObject({
+    expect(await rejection(client.me())).toMatchObject({
       name: 'ItsaplanApiError',
       status: 0,
       code: 'network_error',
@@ -131,7 +132,7 @@ describe('TrackerClient', () => {
       timeoutMs: 10,
       fetch,
     });
-    await expect(client.me()).rejects.toMatchObject({
+    expect(await rejection(client.me())).toMatchObject({
       name: 'ItsaplanApiError',
       code: 'timeout',
       status: 0,
@@ -151,7 +152,7 @@ describe('TrackerClient', () => {
     const client = new TrackerClient({ baseUrl: 'https://itsaplan.test', apiKey: 'k', fetch });
     const promise = client.me({ signal: controller.signal });
     controller.abort();
-    await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+    expect(await rejection(promise)).toMatchObject({ name: 'AbortError' });
   });
 });
 
@@ -170,7 +171,7 @@ describe('TrackerClient redirects', () => {
     const originPort = await listen(origin);
     try {
       const client = new TrackerClient({ baseUrl: `http://127.0.0.1:${originPort}`, apiKey: 'sk-planted-key' });
-      await expect(client.get('/me')).rejects.toMatchObject({ status: 302 });
+      expect(await rejection(client.get('/me'))).toMatchObject({ status: 302 });
       expect(leaked).toEqual([]);
     } finally {
       origin.close();

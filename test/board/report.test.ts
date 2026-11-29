@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'bun:test';
 import type { RunOutcome } from '../../src/backends/types.js';
 import type { BoardReportingConfig } from '../../src/config/schema.js';
 import {

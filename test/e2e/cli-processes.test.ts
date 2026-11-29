@@ -3,8 +3,7 @@ import { once } from 'node:events';
 import { pathToFileURL } from 'node:url';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { Ledger } from '../../src/ledger/db.js';
 import { FakeItsaplanServer } from './server.js';
 import {
@@ -16,7 +15,7 @@ import {
   type RemoteRepo,
 } from './harness.js';
 
-const CLI = path.resolve('dist/cli.js');
+const CLI = path.resolve('src/cli.ts');
 
 interface Child {
   process: ReturnType<typeof spawn>;
@@ -34,15 +33,6 @@ function spawnCliProcess(args: string[], env: NodeJS.ProcessEnv = {}): Child {
   return { process: child, exited };
 }
 
-async function buildDist(): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    execFile(path.resolve('node_modules/.bin/tsc'), ['-p', 'tsconfig.build.json'], (error) => {
-      if (error) reject(error);
-      else resolve();
-    });
-  });
-}
-
 describe('e2e CLI process lifecycle', () => {
   let server: FakeItsaplanServer;
   let remote: RemoteRepo;
@@ -51,7 +41,6 @@ describe('e2e CLI process lifecycle', () => {
   let okConfig: string;
 
   beforeAll(async () => {
-    await buildDist();
     server = new FakeItsaplanServer();
     await server.start();
     remote = await makeRemoteRepo();
@@ -69,7 +58,7 @@ describe('e2e CLI process lifecycle', () => {
 
   it('refuses a second process while a legacy writer is paused before completing lock contents', async () => {
     const dir = await fs.mkdtemp(path.join(remote.root, 'lock-race-'));
-    const lockModule = pathToFileURL(path.resolve('dist/workspace/lock.js')).href;
+    const lockModule = pathToFileURL(path.resolve('src/workspace/lock.ts')).href;
     const writer = spawn(process.execPath, ['--input-type=module', '-e', `
       import { open } from 'node:fs/promises';
       import { once } from 'node:events';

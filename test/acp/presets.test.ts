@@ -1,5 +1,5 @@
 import { promises as fs } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import { resolveOnPath, resolvePreset, agentFromOverride, type AcpPreset } from '../../src/acp/presets.js';
 import type { AgentConfig } from '../../src/config/schema.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';

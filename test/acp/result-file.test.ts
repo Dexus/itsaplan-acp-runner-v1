@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
+import type { ResultFile } from '../../src/report/types.js';
 import { AppError } from '../../src/util/errors.js';
 import {
   parseResultFile,
@@ -8,9 +9,10 @@ import {
   removeResultFile,
   RESULT_FILE_MAX_BYTES,
 } from '../../src/report/result.js';
+import { thrown } from '../fixtures/assertions.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
 
-const VALID = {
+const VALID: ResultFile = {
   status: 'success',
   summary: 'did the thing',
   checks: [{ name: 'tests', status: 'pass', detail: 'pnpm test' }],
@@ -66,7 +68,7 @@ describe('readResultFile', () => {
   });
 
   it('rejects a missing file', async () => {
-    await expect(readResultFile('/nonexistent/itsaplan/run.json', '/nonexistent')).rejects.toThrow();
+    expect(await thrown(readResultFile('/nonexistent/itsaplan/run.json', '/nonexistent'))).toThrow();
   });
 
   it('rejects a symlink instead of following it', async () => {
@@ -75,7 +77,7 @@ describe('readResultFile', () => {
     const link = path.join(dir, 'link.json');
     await fs.writeFile(target, JSON.stringify(VALID), 'utf8');
     await fs.symlink(target, link);
-    await expect(readResultFile(link, dir)).rejects.toThrow(/symlink/);
+    expect(await thrown(readResultFile(link, dir))).toThrow(/symlink/);
     // The target itself still reads normally.
     expect(await readResultFile(target, dir)).toEqual(VALID);
     await fs.rm(dir, { recursive: true, force: true });
@@ -88,7 +90,7 @@ describe('readResultFile', () => {
     // `.itsaplan` inside the worktree points at a directory outside it.
     await fs.symlink(outside, path.join(root, '.itsaplan'));
     const viaParent = path.join(root, '.itsaplan', 'run.json');
-    await expect(readResultFile(viaParent, root)).rejects.toThrow(/outside the worktree/);
+    expect(await thrown(readResultFile(viaParent, root))).toThrow(/outside the worktree/);
     await fs.rm(root, { recursive: true, force: true });
     await fs.rm(outside, { recursive: true, force: true });
   });
@@ -110,7 +112,7 @@ describe('readResultFile', () => {
     const dir = await makeTempDir('itsaplan-result-');
     const file = path.join(dir, 'big.json');
     await fs.writeFile(file, `x`.repeat(RESULT_FILE_MAX_BYTES + 1), 'utf8');
-    await expect(readResultFile(file, dir)).rejects.toThrow(/1 MiB/);
+    expect(await thrown(readResultFile(file, dir))).toThrow(/1 MiB/);
     await fs.rm(dir, { recursive: true, force: true });
   });
 });

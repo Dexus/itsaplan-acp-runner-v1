@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
+import { thrown } from '../fixtures/assertions.js';
 import { mapSessionUpdate, SessionUpdateQueue } from '../../src/acp/updates.js';
 
 describe('mapSessionUpdate', () => {
@@ -97,7 +98,7 @@ describe('SessionUpdateQueue', () => {
       throw new Error('boom');
     };
     const next = queue.enqueue('s', failing);
-    await expect(next).rejects.toThrow('boom');
+    expect(await thrown(next)).toThrow('boom');
     await queue.enqueue('s', () => {
       seen.push('after');
     });

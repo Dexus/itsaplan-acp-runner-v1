@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { FakeItsaplanServer } from './server.js';
 import { buildHarness, makeRemoteRepo, type Harness, type RemoteRepo } from './harness.js';
 
@@ -173,7 +173,7 @@ describe('e2e multi-agent delegation', () => {
     expect(codexRun?.acpSessionId).not.toBe('sess-agent-a');
     expect(codexRun?.acpSessionId).toMatch(/^fake-sess-/);
     // The thread rebinds to codex's fresh session after the report.
-    expect(harness.ledger.chatThreads.get('work', 'thread-switch')!.acpSessionId).toBe(codexRun?.acpSessionId);
+    expect<string | null | undefined>(harness.ledger.chatThreads.get('work', 'thread-switch')!.acpSessionId).toBe(codexRun?.acpSessionId);
   });
 
   describe('board delegation-first eligibility', () => {

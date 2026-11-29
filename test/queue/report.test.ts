@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import type { RunOutcome } from '../../src/backends/types.js';
 import { formatQueueOutput, outcomeToQueueResult } from '../../src/report/queue.js';
 

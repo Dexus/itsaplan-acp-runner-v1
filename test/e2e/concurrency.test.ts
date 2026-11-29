@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { FakeItsaplanServer } from './server.js';
 import { buildHarness, makeRemoteRepo, waitFor, type Harness, type RemoteRepo } from './harness.js';
 

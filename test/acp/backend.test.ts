@@ -1,10 +1,11 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import { AcpBackend } from '../../src/backends/acp.js';
 import type { BackendRunInput, RunEvent, RunTask } from '../../src/backends/types.js';
 import type { AgentConfig } from '../../src/config/schema.js';
 import { AcpAuthRequiredError } from '../../src/acp/errors.js';
+import { rejection } from '../fixtures/assertions.js';
 import { createTempRepo, type TempRepo } from '../fixtures/tmp-repo.js';
 import { FAKE_AGENT } from './helpers.js';
 
@@ -120,7 +121,7 @@ describe('AcpBackend', () => {
       timeoutMs: 30_000,
     });
 
-    await expect(backend.run(f.input())).rejects.toBeInstanceOf(AcpAuthRequiredError);
+    expect(await rejection(backend.run(f.input()))).toBeInstanceOf(AcpAuthRequiredError);
     await f.repo.cleanup();
   });
 

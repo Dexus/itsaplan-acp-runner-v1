@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'bun:test';
 import type { BoardIntakeConfig } from '../../src/config/schema.js';
 import {
   FAILED_RETRY_DELAY_MS,

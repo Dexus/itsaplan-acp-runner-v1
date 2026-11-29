@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import { redactValue, StreamTextRedactor } from '../../src/util/redact.js';
 
 function streamed(chunks: string[], secrets: string[]): string {

@@ -22,14 +22,18 @@ jobs:
       - name: Enable corepack / pnpm
         run: corepack enable && pnpm --version
 
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+
       - name: Install
         run: pnpm install --frozen-lockfile
 
       - name: Typecheck
-        run: pnpm typecheck
+        run: bun run typecheck
 
       - name: Test
-        run: pnpm test
+        run: bun run test
 
       - name: Build
         run: pnpm build

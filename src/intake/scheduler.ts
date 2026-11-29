@@ -260,10 +260,11 @@ export class Scheduler {
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? sleep;
     // Include requests already in flight when shutdown starts, including reports.
-    this.fetchImpl = (input, init) => (options.fetch ?? globalThis.fetch)(input, {
+    // The wrapper only has to be callable; bun-types' `fetch` type also declares a `preconnect` member.
+    this.fetchImpl = ((input, init) => (options.fetch ?? globalThis.fetch)(input, {
       ...init,
       signal: AbortSignal.any([this.drainController.signal, ...(init?.signal ? [init.signal] : [])]),
-    });
+    })) as typeof fetch;
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.cancelPollMs = options.cancelPollMs ?? DEFAULT_CANCEL_POLL_MS;
     this.leaseRenewMs = options.leaseRenewMs ?? DEFAULT_LEASE_RENEW_MS;

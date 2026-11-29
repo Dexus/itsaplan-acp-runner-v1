@@ -1,7 +1,8 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { createLogger, createRotatingFileWriter, logFilePath, type LineWriter } from '../../src/util/log.js';
+import { rejection } from '../fixtures/assertions.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
 
 const dirs: string[] = [];
@@ -44,8 +45,8 @@ describe('rotating log file', () => {
       const text = await read(`${filePath}.${index}`);
       expect(text.length).toBeGreaterThan(0);
     }
-    await expect(read(`${filePath}.5`)).resolves.toBe('');
-    await expect(fs.stat(`${filePath}.5`)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await read(`${filePath}.5`)).toBe('');
+    expect(await rejection(fs.stat(`${filePath}.5`))).toMatchObject({ code: 'ENOENT' });
   });
 
   it('redacts a known API key, bearer tokens, and ${VAR} placeholders from the file', async () => {

@@ -1,7 +1,8 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'bun:test';
 import { LockError, StateLock, readLock } from '../../src/workspace/lock.js';
+import { rejection, thrown } from '../fixtures/assertions.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -21,7 +22,7 @@ describe('StateLock', () => {
   it('explains how to recover an unreadable lock', async () => {
     const lock = new StateLock(await stateDir());
     await fs.writeFile(lock.path, '');
-    await expect(lock.acquire()).rejects.toThrow(
+    expect(await thrown(lock.acquire())).toThrow(
       `runner lock at ${lock.path} is unreadable; if no runner is active, delete the file and start again`,
     );
   });
@@ -31,7 +32,7 @@ describe('StateLock', () => {
     const file = path.join(dir, 'runner.lock');
     await fs.writeFile(file, contents);
     await fs.utimes(file, new Date(0), new Date(0));
-    await expect(new StateLock(dir).acquire()).rejects.toBeInstanceOf(LockError);
+    expect(await rejection(new StateLock(dir).acquire())).toBeInstanceOf(LockError);
     expect(await fs.readFile(file, 'utf8')).toBe(contents);
   });
 
@@ -84,8 +85,8 @@ describe('StateLock', () => {
     );
     const lock = new StateLock(dir);
     const acquisition = lock.acquire();
-    await expect(acquisition).rejects.toBeInstanceOf(LockError);
-    await expect(acquisition).rejects.toThrow(`another runner is active (pid ${process.ppid}) for ${dir}`);
+    expect(await rejection(acquisition)).toBeInstanceOf(LockError);
+    expect(await thrown(acquisition)).toThrow(`another runner is active (pid ${process.ppid}) for ${dir}`);
   });
 
   it('reclaims a stale lock', async () => {
@@ -139,7 +140,7 @@ describe('StateLock', () => {
     await fs.utimes(file, old, old);
 
     const lock = new StateLock(dir, { staleAfterMs: 1_000 });
-    await expect(lock.acquire()).rejects.toBeInstanceOf(LockError);
+    expect(await rejection(lock.acquire())).toBeInstanceOf(LockError);
   });
 
   it('reclaims an old lock whose PID is dead', async () => {

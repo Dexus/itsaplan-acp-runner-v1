@@ -1,9 +1,10 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import { probeAcp } from '../../src/acp/connection.js';
 import { AcpAuthRequiredError, AcpCrashError, AcpError, AcpTimeoutError } from '../../src/acp/errors.js';
 import type { RunEvent } from '../../src/backends/types.js';
+import { thrown } from '../fixtures/assertions.js';
 import {
   FAKE_SESSION_ID,
   joinedMessages,
@@ -285,12 +286,12 @@ describe('connectAcp against the fake agent', () => {
     const cwd = await tempWorkspace();
     const events: RunEvent[] = [];
     const { connectAcp } = await import('../../src/acp/connection.js');
-    await expect(
-      connectAcp(
+    expect(
+      await thrown(connectAcp(
         { command: 'itsaplan-definitely-not-a-command-xyz', args: [], cwd },
         { prompt: 'hi', priorSessionId: null, signal: new AbortController().signal, onEvent: (event) => events.push(event) },
-      ),
-    ).rejects.toThrow(/not found/);
+      )),
+    ).toThrow(/not found/);
     await fs.rm(cwd, { recursive: true, force: true });
   });
 });

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import path from 'node:path';
 import { runGit } from '../fixtures/tmp-repo.js';
 import { FakeItsaplanServer } from './server.js';
@@ -42,7 +42,7 @@ describe('e2e cross-machine branch sharing', () => {
     const runA = machineA.ledger.getRun('q-work-run_a1~1');
     expect(runA?.status).toBe('success');
     // Machine A pushed the branch to the shared bare remote.
-    await expect(runGit(remote.bare, ['rev-parse', '--verify', 'refs/heads/itsaplan/APP-1'])).resolves.toContain('');
+    expect(await runGit(remote.bare, ['rev-parse', '--verify', 'refs/heads/itsaplan/APP-1'])).toContain('');
 
     // Machine B: its own clone of the same bare remote, its own state dir.
     const cloneB = path.join(remote.root, 'repo-b');

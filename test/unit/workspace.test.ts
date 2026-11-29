@@ -1,12 +1,13 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { Ledger } from '../../src/ledger/db.js';
 import { branchNameFor, worktreeDirectoryName } from '../../src/workspace/branch.js';
 import { buildHandoff } from '../../src/workspace/handoff.js';
 import { WorkspaceManager, WorkspaceError, readWorkspaceStatus } from '../../src/workspace/worktree.js';
 import { commitsBetween, gitTry } from '../../src/workspace/git.js';
 import type { RunTask, Workspace } from '../../src/backends/types.js';
+import { rejection } from '../fixtures/assertions.js';
 import { createTempRepo, makeTempDir, type TempRepo } from '../fixtures/tmp-repo.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -137,7 +138,7 @@ describe('WorkspaceManager.ensure', () => {
     await fs.mkdir(path.dirname(outsidePath), { recursive: true });
     await repo.git(['worktree', 'add', outsidePath, 'itsaplan/APP-4']);
 
-    await expect(manager.ensure(ensureInput('APP-4'))).rejects.toMatchObject({
+    expect(await rejection(manager.ensure(ensureInput('APP-4')))).toMatchObject({
       name: 'WorkspaceError',
       message: expect.stringContaining(outsidePath),
     });
@@ -207,14 +208,11 @@ describe('readWorkspaceStatus', () => {
     const options = { signal: controller.signal, timeoutMs: 10_000, env: { PATH: `${dir}:${process.env.PATH}` } };
     const status = readWorkspaceStatus({ path: dir, branch: 'main', base: 'main', created: false, pushed: false }, options);
     const commits = commitsBetween('main', 'main', dir, options);
-    const checks = Promise.all([
-      expect(status).rejects.toBe(reason),
-      expect(commits).rejects.toBe(reason),
-    ]);
     const started = Date.now();
     const timer = setTimeout(() => controller.abort(reason), 100);
     try {
-      await checks;
+      expect(await rejection(status)).toBe(reason);
+      expect(await rejection(commits)).toBe(reason);
       expect(Date.now() - started).toBeLessThan(2_000);
     } finally {
       clearTimeout(timer);

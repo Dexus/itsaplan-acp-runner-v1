@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'bun:test';
 import {
   localDateString,
   WORKLOG_NOTE_MAX_CHARS,

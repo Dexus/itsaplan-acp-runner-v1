@@ -1,10 +1,11 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { Writable } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { main, type CliIo } from '../../src/cli.js';
 import { Ledger } from '../../src/ledger/db.js';
 import { projectRef } from '../../src/config/schema.js';
+import { rejection } from '../fixtures/assertions.js';
 import { createTempRepo, makeTempDir, runGit, writeTestConfig, type TempRepo } from '../fixtures/tmp-repo.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -107,7 +108,7 @@ describe('gc', () => {
     const run = capture(base);
     const code = await main(['gc', '--config', configPath, '--json'], run.io);
     expect(code).toBe(0);
-    const envelope = JSON.parse(run.stdout()) as { ok: boolean; result: Record<string, number> };
+    const envelope = JSON.parse(run.stdout()) as { ok: boolean; result: Record<string, unknown> };
     const result = envelope.result!;
     expect(result['reapedLeases']).toBe(1);
     expect(result['missingWorktrees']).toBe(2);
@@ -178,7 +179,7 @@ describe('gc', () => {
     const run = capture(base);
     const code = await main(['gc', '--force', '--config', configPath, '--json'], run.io);
     expect(code).toBe(0);
-    const envelope = JSON.parse(run.stdout()) as { ok: boolean; result: Record<string, number> };
+    const envelope = JSON.parse(run.stdout()) as { ok: boolean; result: Record<string, unknown> };
     const result = envelope.result!;
     expect(result['removedWorktrees']).toBe(2);
     expect(result['dirtyWorktrees']).toBe(1);
@@ -186,13 +187,13 @@ describe('gc', () => {
     expect(result['branchesKeptUnmerged']).toBe(1);
 
     // merged worktree gone, its branch deleted
-    await expect(fs.stat(mergedPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await rejection(fs.stat(mergedPath))).toMatchObject({ code: 'ENOENT' });
     expect(await runGit(repo.path, ['show-ref', '--verify', '--quiet', 'refs/heads/itsaplan/APP-1']).then(
       () => true,
       () => false,
     )).toBe(false);
     // unmerged worktree gone, its branch kept with the commit intact
-    await expect(fs.stat(unmergedPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await rejection(fs.stat(unmergedPath))).toMatchObject({ code: 'ENOENT' });
     expect(await runGit(repo.path, ['show-ref', '--verify', '--quiet', 'refs/heads/itsaplan/APP-2']).then(
       () => true,
       () => false,
@@ -285,8 +286,8 @@ describe('gc', () => {
     await main(['gc', '--force', '--config', configPath, '--json'], second.io);
     const secondResult = (JSON.parse(second.stdout()) as { result: Record<string, number> }).result!;
     expect(secondResult['removedWorktrees']).toBe(2);
-    await expect(fs.stat(leasedPath)).rejects.toMatchObject({ code: 'ENOENT' });
-    await expect(fs.stat(worktreeLeasedPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await rejection(fs.stat(leasedPath))).toMatchObject({ code: 'ENOENT' });
+    expect(await rejection(fs.stat(worktreeLeasedPath))).toMatchObject({ code: 'ENOENT' });
   });
 
   it('--force refuses to remove a worktree with gitignored files and prints them', async () => {

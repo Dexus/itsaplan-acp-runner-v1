@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'bun:test';
 import { Ledger } from '../../src/ledger/db.js';
 import { migrate, schemaVersion, MIGRATIONS } from '../../src/ledger/migrations.js';
 import { ChatThreadsRepository } from '../../src/ledger/chat.js';

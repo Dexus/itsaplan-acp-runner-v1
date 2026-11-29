@@ -1,4 +1,4 @@
-import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it } from 'bun:test';
 import { localDateString } from '../../src/report/worklog.js';
 import { FakeItsaplanServer } from './server.js';
 import { buildHarness, makeRemoteRepo, type Harness, type RemoteRepo } from './harness.js';

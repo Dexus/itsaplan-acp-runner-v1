@@ -1,5 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, mock, vi } from 'bun:test';
 import type { BackendRunInput, RunTask } from '../../src/backends/types.js';
+// The originals must be imported before they are mocked: bun:test has no
+// `importOriginal`, and a factory that imports the module it mocks never settles.
+import * as connection from '../../src/acp/connection.js';
+import * as handoff from '../../src/workspace/handoff.js';
 
 // The handoff pack is what we assert on; nothing else about ACP matters.
 const buildHandoffSpy = vi.fn<(input: unknown) => string>(() => 'HANDOFF');
@@ -12,14 +16,15 @@ const connectAcpMock = vi.fn<
   stopReason: 'cancelled',
 }));
 
-vi.mock('../../src/acp/connection.js', () => ({
+mock.module('../../src/acp/connection.js', () => ({
+  ...connection,
   connectAcp: (...args: unknown[]) => connectAcpMock(...args),
 }));
 
-vi.mock('../../src/workspace/handoff.js', async (importOriginal) => {
-  const original = await importOriginal<typeof import('../../src/workspace/handoff.js')>();
-  return { ...original, buildHandoff: (input: unknown) => buildHandoffSpy(input) };
-});
+mock.module('../../src/workspace/handoff.js', () => ({
+  ...handoff,
+  buildHandoff: (input: unknown) => buildHandoffSpy(input),
+}));
 
 const { AcpBackend } = await import('../../src/backends/acp.js');
 
