@@ -27,6 +27,11 @@ export interface BoardIntakeConfig {
   columns: string[];
   labels: string[];
   intervalMs: number;
+  /**
+   * Optional assignee filter: a row is eligible only when its
+   * `assigneeUserId` or `delegateUserId` equals this value (id or name).
+   */
+  assignee?: string | number | null;
 }
 
 export interface ChatIntakeConfig {
@@ -45,6 +50,11 @@ export interface AgentConfig {
   args: string[];
   model: string | null;
   effort: string | null;
+  /**
+   * Explicit Orca agent id for `execution.provider=orca`; wins over the
+   * preset mapping (claude/codex, opencode -> opencode2).
+   */
+  orcaAgent?: string | null;
   env: Record<string, string>;
 }
 
@@ -90,6 +100,8 @@ export interface InstanceConfig {
   url: string;
   project: string;
   repo: string;
+  /** Machine label included in logs and reports; defaults to the hostname. */
+  machine?: string | null;
   apiKeys: ApiKeysConfig;
   intake: IntakeConfig;
   agent: AgentConfig;

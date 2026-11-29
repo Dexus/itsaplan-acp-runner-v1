@@ -20,6 +20,7 @@ import {
   commitsBetween,
   currentBranch,
   diffStat,
+  fetchBranch,
   headSha,
   isInsideWorkTree,
   logOneline,
@@ -59,6 +60,18 @@ export interface EnsureInput {
   projectRef: string;
   issueId: number | null;
   identifier: string;
+}
+
+/**
+ * Options for `ensure`.
+ *
+ * `leaseOwner` lets a caller that already holds the issue lease (the
+ * scheduler, or a board intake that claimed the issue) keep it across the
+ * call: the internal acquire renews that same lease instead of taking its
+ * own, and the lease is left held on return for the caller to release.
+ */
+export interface EnsureOptions {
+  leaseOwner?: string;
 }
 
 export interface WorkspaceDetails {
@@ -194,9 +207,9 @@ export class WorkspaceManager {
     });
   }
 
-  private async acquireIssueLease(issueId: string): Promise<{ resource: string; runId: string }> {
+  private async acquireIssueLease(issueId: string, leaseOwner?: string): Promise<{ resource: string; runId: string }> {
     const resource = `issue:${issueId}`;
-    const runId = `ensure:${process.pid}:${randomUUID()}`;
+    const runId = leaseOwner ?? `ensure:${process.pid}:${randomUUID()}`;
     const deadline = Date.now() + this.leaseWaitMs;
     for (;;) {
       if (this.ledger.acquireLease(resource, runId, { ttlMs: this.leaseTtlMs })) {
@@ -246,7 +259,7 @@ export class WorkspaceManager {
     return candidate;
   }
 
-  async ensure(input: EnsureInput): Promise<EnsureResult> {
+  async ensure(input: EnsureInput, options: EnsureOptions = {}): Promise<EnsureResult> {
     await this.validateRepo();
     await fs.mkdir(this.root, { recursive: true });
 
@@ -254,7 +267,7 @@ export class WorkspaceManager {
     const branch = branchNameFor(this.branchTemplate, input.identifier);
     const canonical = this.canonicalWorktreePath(input);
     const baseRef = await this.resolveBase();
-    const lease = await this.acquireIssueLease(issueId);
+    const lease = await this.acquireIssueLease(issueId, options.leaseOwner);
 
     try {
       const existingIssue = this.ledger.getIssue(issueId);
@@ -289,10 +302,25 @@ export class WorkspaceManager {
         } else {
           await this.assertPathFree(canonical);
           await fs.mkdir(path.dirname(canonical), { recursive: true });
-          await worktreeAddNew(canonical, branch, baseRef, this.repo, this.gitOptions);
+          // Cross-machine: when the branch is already on the remote, start
+          // the local branch at the remote tip instead of the base, so a
+          // second machine continues the shared branch instead of diverging.
+          let startRef = baseRef;
+          if (this.sync === 'ff' && (await remoteExists('origin', this.repo, this.gitOptions))) {
+            try {
+              await fetchBranch('origin', branch, this.repo, this.gitOptions);
+              if (await revParse(`origin/${branch}`, this.repo, this.gitOptions)) {
+                startRef = `origin/${branch}`;
+                this.logger.info('branch exists on the remote; continuing from the remote tip', { branch });
+              }
+            } catch (error) {
+              this.logger.warn('remote check before branch creation failed; using the base', { branch, error });
+            }
+          }
+          await worktreeAddNew(canonical, branch, startRef, this.repo, this.gitOptions);
           workspacePath = canonical;
           created = true;
-          this.logger.info('created worktree and branch', { branch, path: canonical, base: baseRef });
+          this.logger.info('created worktree and branch', { branch, path: canonical, base: startRef });
         }
       }
 
@@ -341,7 +369,11 @@ export class WorkspaceManager {
 
       return workspace;
     } finally {
-      this.ledger.releaseLease(lease.resource, lease.runId);
+      // A caller-provided lease owner stays held; the caller releases it when
+      // the run finishes.
+      if (options.leaseOwner === undefined) {
+        this.ledger.releaseLease(lease.resource, lease.runId);
+      }
     }
   }
 

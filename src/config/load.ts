@@ -248,6 +248,16 @@ function parseIntake(value: unknown, jsonPath: string): IntakeConfig {
       defaults.board.intervalMs,
     ),
   };
+  if (boardObject.assignee !== undefined) {
+    const assignee = boardObject.assignee;
+    if (assignee !== null && typeof assignee !== 'string' && typeof assignee !== 'number') {
+      fail(`${jsonPath}.board.assignee`, 'must be a string, number, or null');
+    }
+    if (typeof assignee === 'string' && assignee.trim().length === 0) {
+      fail(`${jsonPath}.board.assignee`, 'must not be empty');
+    }
+    board.assignee = assignee;
+  }
 
   const chatObject = optionalObject(object.chat, `${jsonPath}.chat`) ?? {};
   const chat: ChatIntakeConfig = {
@@ -270,6 +280,7 @@ function parseAgent(value: unknown, jsonPath: string): AgentConfig {
   const args = optionalStringArray(object, 'args', `${jsonPath}.args`, defaults.args);
   const model = optionalNullableString(object, 'model', `${jsonPath}.model`) ?? defaults.model;
   const effort = optionalNullableString(object, 'effort', `${jsonPath}.effort`) ?? defaults.effort;
+  const orcaAgent = optionalNullableString(object, 'orcaAgent', `${jsonPath}.orcaAgent`);
 
   const envObject = optionalObject(object.env, `${jsonPath}.env`) ?? {};
   const env: Record<string, string> = {};
@@ -278,7 +289,7 @@ function parseAgent(value: unknown, jsonPath: string): AgentConfig {
     env[key] = entry;
   }
 
-  return { preset, command, args, model, effort, env };
+  return { preset, command, args, model, effort, env, ...(orcaAgent === undefined ? {} : { orcaAgent }) };
 }
 
 function parseWorkspace(value: unknown, jsonPath: string, home: string): WorkspaceConfig {
@@ -373,6 +384,7 @@ function parseInstance(value: unknown, index: number, home: string): InstanceCon
   const repo = expandHome(requiredString(object, 'repo', `${jsonPath}.repo`), home);
 
   const apiKeys = parseApiKeys(object.apiKeys, `${jsonPath}.apiKeys`);
+  const machine = optionalNullableString(object, 'machine', `${jsonPath}.machine`);
 
   return {
     name,
@@ -380,6 +392,7 @@ function parseInstance(value: unknown, index: number, home: string): InstanceCon
     project,
     repo,
     apiKeys,
+    ...(machine === undefined ? {} : { machine }),
     intake: parseIntake(object.intake, `${jsonPath}.intake`),
     agent: parseAgent(object.agent, `${jsonPath}.agent`),
     workspace: parseWorkspace(object.workspace, `${jsonPath}.workspace`, home),

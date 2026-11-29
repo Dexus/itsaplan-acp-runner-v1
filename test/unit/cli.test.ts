@@ -3,7 +3,7 @@ import path from 'node:path';
 import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { main, type CliIo } from '../../src/cli.js';
-import { createTempRepo, makeTempDir, writeTestConfig, type TempRepo } from '../fixtures/tmp-repo.js';
+import { createTempRepo, makeTempDir, writeTestConfig, buildTestConfig, type TempRepo } from '../fixtures/tmp-repo.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -157,8 +157,10 @@ describe('CLI', () => {
     expect(envelope.result.instances).toHaveLength(1);
   });
 
-  it('run is an explicit not-implemented stub with the JSON envelope', async () => {
+  it('run fails at startup when an enabled intake has no api key', async () => {
     const dir = await tempDir();
+    // writeTestConfig enables all three intakes by default but only provides
+    // the board key, so the queue intake must be a startup error.
     const configPath = await writeTestConfig(dir, {
       stateDir: path.join(dir, 'state'),
       worktreeRoot: path.join(dir, 'worktrees'),
@@ -166,12 +168,40 @@ describe('CLI', () => {
       apiKey: 'test-key',
     });
     const captureIo = capture(dir);
-    const code = await main(['run', '--config', configPath, '--json'], captureIo.io);
+    const code = await main(['run', '--once', '--config', configPath, '--json'], captureIo.io);
     expect(code).toBe(1);
     const envelope = JSON.parse(captureIo.stdout()) as { ok: boolean; error: { code: string; message: string } };
     expect(envelope.ok).toBe(false);
-    expect(envelope.error.code).toBe('not_implemented');
-    expect(envelope.error.message).toContain('not implemented: run');
+    expect(envelope.error.code).toBe('config');
+    expect(envelope.error.message).toContain('queue');
+    expect(envelope.error.message).toContain('apiKeys');
+  });
+
+  it('run --once with every intake disabled completes with no work', async () => {
+    const dir = await tempDir();
+    const raw = buildTestConfig({
+      stateDir: path.join(dir, 'state'),
+      worktreeRoot: path.join(dir, 'worktrees'),
+      repo: dir,
+      apiKey: 'test-key',
+    });
+    const instance = (raw.instances as Array<Record<string, unknown>>)[0]!;
+    instance['intake'] = {
+      queue: { enabled: false, concurrency: 1 },
+      board: { enabled: false, columns: [], labels: [], intervalMs: 30_000 },
+      chat: { enabled: false },
+    };
+    const configPath = path.join(dir, 'itsaplan-acp.json');
+    await fs.writeFile(configPath, JSON.stringify(raw), 'utf8');
+    const captureIo = capture(dir);
+    const code = await main(['run', '--once', '--config', configPath, '--json'], captureIo.io);
+    expect(code).toBe(0);
+    const envelope = JSON.parse(captureIo.stdout()) as {
+      ok: boolean;
+      result: { instances: Array<{ counts: { claimed: number; started: number } }> };
+    };
+    expect(envelope.ok).toBe(true);
+    expect(envelope.result.instances[0]!.counts.claimed).toBe(0);
   });
 
   it('doctor --json without a config fails the config check but still emits checks', async () => {

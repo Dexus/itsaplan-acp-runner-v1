@@ -56,6 +56,20 @@ function parseResultSummary(resultJson: string | null | undefined): string | nul
   return null;
 }
 
+/** Commit shas recorded in a prior run's result file payload. */
+function parseResultCommits(resultJson: string | null | undefined): string[] {
+  if (!resultJson) return [];
+  try {
+    const parsed = JSON.parse(resultJson) as { commits?: unknown };
+    if (!Array.isArray(parsed.commits)) return [];
+    return parsed.commits
+      .filter((sha): sha is string => typeof sha === 'string' && sha.length > 0)
+      .slice(0, 10);
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Build the markdown handoff pack handed to an agent. It includes workspace
  * state, recent history, issue comments, and the result-file protocol.
@@ -145,8 +159,12 @@ export function buildHandoff(input: HandoffInput): string {
   } else {
     for (const run of priorRuns.slice(0, 5)) {
       const summary = parseResultSummary(run.resultJson);
+      const commits = parseResultCommits(run.resultJson);
       const detail = run.error ? ` — error: ${truncate(run.error, 200)}` : summary ? ` — ${summary}` : '';
       lines.push(`- \`${run.id}\` ${run.status} (started ${timestamp(run.startedAt)}, ended ${timestamp(run.endedAt)})${detail}`);
+      if (commits.length > 0) {
+        lines.push(`  - commits: ${commits.map((sha) => `\`${truncate(sha, 60)}\``).join(', ')}`);
+      }
     }
   }
   lines.push('');

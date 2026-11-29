@@ -81,6 +81,8 @@ export interface RunOutcome {
 export interface BackendRunInput {
   task: RunTask;
   workspace: Workspace;
+  /** Ledger issue ref for handoff history and session lookup, when known. */
+  issueRef?: string;
   priorSessionId?: string;
   signal: AbortSignal;
   onEvent: (event: RunEvent) => void;

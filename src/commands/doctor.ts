@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { probeAcp } from '../acp/connection.js';
 import { probeOrca } from '../backends/orca.js';
@@ -46,6 +47,26 @@ async function checkProbe(name: string, probe: () => Promise<unknown>, checks: D
     }
     checks.push({ name, status: 'fail', detail: (error as Error).message });
   }
+}
+
+/**
+ * The Orca probe never throws: a missing CLI must show as a failed check,
+ * and an installed one reports its version and running state. Unavailable
+ * Orca downgrades to a skip (the git workspace and ACP backends work
+ * without it) with the reason in the detail.
+ */
+async function checkOrca(checks: DoctorCheck[], orcaBinaryOverride?: string): Promise<void> {
+  const probe = await probeOrca(orcaBinaryOverride ? { binary: orcaBinaryOverride } : {});
+  if (probe.available) {
+    const running = probe.running ? 'running' : 'not running';
+    checks.push({
+      name: 'orca',
+      status: 'pass',
+      detail: `${probe.version ?? 'unknown version'} (${running})`,
+    });
+    return;
+  }
+  checks.push({ name: 'orca', status: 'skip', detail: probe.error ?? 'not installed' });
 }
 
 async function doctorCommand(args: string[], context: CommandContext): Promise<CommandResult> {
@@ -119,10 +140,11 @@ async function doctorCommand(args: string[], context: CommandContext): Promise<C
   }
 
   await checkProbe('acp', probeAcp, checks);
-  await checkProbe('orca', probeOrca, checks);
+  await checkOrca(checks, context.env['ITSAPLAN_ORCA_BINARY']);
 
   const failed = checks.filter((check) => check.status === 'fail');
   const success = failed.length === 0;
+  const machine = context.config?.instances.find((instance) => instance.machine)?.machine ?? os.hostname();
   const lines = checks.map((check) => `[${check.status}] ${check.name}${check.detail ? ` — ${check.detail}` : ''}`);
   lines.push('', success ? 'doctor: ok' : `doctor: ${failed.length} check(s) failed`);
 
@@ -130,6 +152,7 @@ async function doctorCommand(args: string[], context: CommandContext): Promise<C
     result: {
       ok: success,
       runtime: `${runtime.name} ${runtime.version}`,
+      machine,
       configPath: context.configPath,
       checks,
     },

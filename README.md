@@ -5,11 +5,10 @@ Standalone TypeScript CLI that runs coding agents over the [Agent Client Protoco
 Pro). One issue maps to one reusable branch and one reusable git worktree, so a
 second agent run sees the first run's commits.
 
-This repository is the foundation (phases 0–1): project scaffold, config, shared
+This repository implements the full runner: project scaffold, config, shared
 contracts, HTTP client, SQLite ledger, workspace/branch manager, handoff pack,
-and the CLI skeleton. ACP execution, queue/board/chat intake, reporting, and the
-Orca backend are deliberately stubbed and throw `not implemented` until their
-phases land.
+the CLI, ACP execution, queue/board/chat intake, reporting, and the optional
+Orca workspace/execution providers.
 
 ## Requirements
 
@@ -37,10 +36,10 @@ node dist/cli.js --help
 | `status` | implemented | Config, ledger counts, leases, and PID lock. |
 | `runs` | implemented | List ledger runs (`--status`, `--issue`, `--source`, `--limit`). |
 | `logs <run>` | implemented | Show a run and its recorded events. |
-| `cancel <run>` | implemented | Set the run's `cancel_requested` flag. |
-| `gc [--force]` | implemented | Reap expired leases; `--force` prunes old finished runs and chat sessions. Never deletes worktrees. |
-| `run` | stub | Scheduler shell; throws `not implemented`. |
-| `exec` | stub | One-off ACP execution; throws `not implemented`. |
+| `cancel <run>` | implemented | Set the run's `cancel_requested` flag; the scheduler stops the run within ~2s. |
+| `gc [--force]` | implemented | Reap expired leases, clear stale worktree records; `--force` also clears dirty-worktree records and prunes old rows. Never deletes worktree directories. |
+| `run [--once]` | implemented | Run the intake scheduler (queue, board, chat) until SIGINT/SIGTERM, or one pass with `--once`. |
+| `exec --issue <KEY>` | implemented | One-off ACP run against an issue's branch/worktree. |
 
 Global options: `--config <path>`, `--json`, `--help`, `--version`.
 
@@ -130,8 +129,12 @@ order is:
 2. A matching branch checked out in another worktree under the root is adopted.
 3. A matching branch checked out outside the root is a hard error naming the
    path; nothing is moved or forced.
-4. An existing branch gets `git worktree add <path> <branch>`.
-5. Otherwise `git worktree add -b <branch> <path> <base>`.
+4. An existing local branch gets `git worktree add <path> <branch>`.
+5. With `sync: "ff"` and an `origin` remote, a branch that already exists on
+   the remote is created at the remote tip (`git worktree add -b <branch>
+   <path> origin/<branch>`), so a second machine continues the shared branch
+   instead of diverging.
+6. Otherwise `git worktree add -b <branch> <path> <base>`.
 
 The manager never resets, cleans, or force-pushes. Dirty worktrees are reused and
 their status/diff are included in the handoff pack. Pushes follow the `push`
@@ -145,7 +148,7 @@ same source (including `node:sqlite`) works under both.
 ```sh
 pnpm build:bun       # host binary -> dist/itsaplan-acp
 pnpm build:bun:all   # cross-compile all targets -> dist/bin/<os>-<arch>/
-pnpm smoke:bun       # compile host binary, run --help and doctor --json
+pnpm smoke:bun       # compile host binary; smoke --help, doctor --json, branch
 ```
 
 Supported targets: `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`,
@@ -162,14 +165,14 @@ src/
   commands/     init doctor run exec branch status runs logs cancel gc
   config/       schema + load/interpolate/validate
   ledger/       node:sqlite migrations + issues/runs/leases/events/chat
-  tracker/      x-api-key HTTP client + intake stubs
-  workspace/    git helpers, branch, worktree, sync, lock, handoff
-  acp/          phase 2 stubs
-  backends/     shared contracts + acp/orca stubs
-  intake/       scheduler/eligibility stubs
-  report/       result/reporting stubs
+  tracker/      x-api-key HTTP client + queue/board/chat intakes
+  workspace/    git helpers, branch, worktree, sync, lock, handoff, orca
+  acp/          ACP connection, presets, permissions, updates, sessions
+  backends/     shared contracts + acp/orca backends
+  intake/       scheduler + eligibility
+  report/       result, queue, board (comments/markers), chat AG-UI
   util/         log, redact, errors, exec, atomic
-test/           unit tests and temp-repo fixtures
+test/           unit tests, fixtures (fake ACP agent, temp repos), e2e suite
 ```
 
 ## License

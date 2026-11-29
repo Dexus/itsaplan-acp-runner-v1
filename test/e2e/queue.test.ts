@@ -1,0 +1,87 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { runGit } from '../fixtures/tmp-repo.js';
+import { FakeItsaplanServer } from './server.js';
+import { buildHarness, makeRemoteRepo, type Harness, type RemoteRepo } from './harness.js';
+
+describe('e2e queue intake', () => {
+  let server: FakeItsaplanServer;
+  let remote: RemoteRepo;
+  let harness: Harness;
+
+  beforeAll(async () => {
+    server = new FakeItsaplanServer();
+    await server.start();
+    remote = await makeRemoteRepo();
+  });
+
+  afterAll(async () => {
+    await server.stop();
+    await remote.cleanup();
+  });
+
+  afterEach(async () => {
+    await harness?.cleanup();
+  });
+
+  it('claims a run, prepares the workspace, runs the agent, reports, and pushes', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { queue: true },
+    });
+    server.enqueueRun({ id: 'run_101', issueId: 1, issueIdentifier: 'APP-1', prompt: 'Fix the login flow.' });
+
+    const summary = await harness.runOnce();
+    expect(summary.instances[0]!.counts).toMatchObject({ claimed: 1, started: 1, succeeded: 1 });
+
+    // The queue result carries the attempt fence and workspace facts.
+    const result = server.queueResults.get('run_101');
+    expect(result).toBeDefined();
+    expect(result!['status']).toBe('success');
+    const output = String(result!['output']);
+    expect(output).toContain('itsaplan/APP-1');
+    expect(output).toContain('Pushed**: yes');
+    expect(result!['attempt']).toBe(1);
+
+    // The ledger recorded the finished run with its branch and workspace.
+    const run = harness.ledger.getRun('run_101');
+    expect(run?.status).toBe('success');
+    expect(run?.branch).toBe('itsaplan/APP-1');
+    expect(run?.workspacePath).toContain(path.join('work', 'APP', 'APP-1'));
+    expect(run?.acpSessionId).toMatch(/^fake-sess-/);
+    const parsed = JSON.parse(run!.resultJson!) as { summary: string; commits: string[] };
+    expect(parsed.summary).toContain('Fake agent completed work for APP-1');
+    expect(parsed.commits).toHaveLength(1);
+
+    // The agent wrote its result file inside the worktree.
+    const resultFile = path.join(run!.workspacePath!, '.itsaplan', 'runs', 'run_101.json');
+    await expect(fs.readFile(resultFile, 'utf8')).resolves.toContain('Fake agent completed work');
+
+    // The branch was pushed to the bare remote without force.
+    const bareHead = await runGit(remote.bare, ['rev-parse', '--verify', 'refs/heads/itsaplan/APP-1']);
+    expect(bareHead.trim()).toBe(parsed.commits[0]);
+  });
+
+  it('reports a failed run when the workspace cannot be prepared', async () => {
+    harness = await buildHarness({
+      remote,
+      repo: path.join(remote.root, 'missing-repo'),
+      serverUrl: server.baseUrl,
+      enable: { queue: true },
+    });
+
+    server.enqueueRun({ id: 'run_102', issueId: 2, issueIdentifier: 'APP-2' });
+    const summary = await harness.runOnce();
+    expect(summary.instances[0]!.counts.failed).toBe(1);
+
+    const result = server.queueResults.get('run_102');
+    expect(result).toBeDefined();
+    expect(result!['status']).toBe('failed');
+    expect(String(result!['error'] ?? '')).toContain('repository does not exist');
+
+    const run = harness.ledger.getRun('run_102');
+    expect(run?.status).toBe('failed');
+  });
+});

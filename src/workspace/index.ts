@@ -2,6 +2,7 @@ export {
   WorkspaceManager,
   WorkspaceError,
   type EnsureInput,
+  type EnsureOptions,
   type EnsureResult,
   type PushResult,
   type WorkspaceDetails,

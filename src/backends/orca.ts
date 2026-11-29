@@ -894,7 +894,24 @@ export class OrcaBackend implements Backend {
     ];
     if (this.options.model) args.push('--model', this.options.model);
     if (this.options.effort) args.push('--effort', this.options.effort);
-    const result = await this.cli.call(args);
+    let result: Record<string, unknown>;
+    try {
+      result = await this.cli.call(args);
+    } catch (error) {
+      // Orca rejects creation flags like `--name` when targeting an existing
+      // worktree (`--worktree path:<existing>`); retry once without it rather
+      // than fail a run whose workspace is already correct.
+      if (error instanceof OrcaError && args.includes('--name')) {
+        this.logger.warn('worker-start rejected creation flags; retrying without --name', {
+          dispatchTarget: workspace.path,
+          orcaCode: error.orcaCode,
+        });
+        const retryArgs = args.filter((arg, index) => !(arg === '--name' || (index > 0 && args[index - 1] === '--name')));
+        result = await this.cli.call(retryArgs);
+      } else {
+        throw error;
+      }
+    }
     const dispatchId = extractDispatchId(result);
     if (!dispatchId) {
       throw new OrcaError('orchestration worker-start returned no dispatch id', {
