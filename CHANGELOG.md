@@ -11,6 +11,9 @@
   `--git-dir <p>`, ...) no longer hide a subcommand; `--force-with-lease=<ref>`
   is denied; `checkout` restore forms, `checkout -f`/`-B`, `branch -f`,
   `update-ref`, `symbolic-ref`, `replace`, and `rm -r` on `.`/`.git` are denied.
+  Commands handed to `eval` or `sh`/`bash -c` are analyzed too; `switch -f`/`-C`
+  and `push --mirror` are denied; `cd` is denied only as a command word, so
+  `echo cd` is allowed again.
 - A result file is accepted only when its real path resolves inside the
   worktree, parent directories included; the retry cleanup follows the same
   rule. The size cap applies to the bytes read.

@@ -55,6 +55,7 @@ const DIRECTORY_CHANGES = new Set(['cd', 'pushd', 'popd']);
 const GIT_GLOBAL_OPTIONS_WITH_VALUE = new Set([
   '-C',
   '-c',
+  '--exec-path',
   '--git-dir',
   '--work-tree',
   '--namespace',
@@ -208,6 +209,18 @@ const GIT_RULES: GitRule[] = [
     label: 'git checkout restore/force form (discards worktree changes)',
   },
   {
+    // `switch` is checkout under another name: -f/--discard-changes discards
+    // worktree changes, -C/--force-create resets an existing branch.
+    test: (sub, args) =>
+      sub === 'switch' &&
+      args.some((t) => t === '--discard-changes' || t === '--force' || t === '-C' || t === '--force-create' || hasShortFlag(t, 'f')),
+    label: 'git switch -f / -C (discards worktree changes or resets a branch)',
+  },
+  {
+    test: (sub, args) => sub === 'push' && args.includes('--mirror'),
+    label: 'git push --mirror (force-updates and prunes every remote ref)',
+  },
+  {
     // `git restore` rewrites working-tree files from another source; there is
     // no non-destructive form except `--staged`, which just unstages.
     test: (sub, args) => sub === 'restore' && !(args.includes('--staged') && !args.includes('--worktree')),
@@ -248,7 +261,7 @@ function rmLabel(argv: string[]): string | null {
     .filter((t) => !t.startsWith('-'))
     .some((t) => {
       const normal = path.posix.normalize(t).replace(/\/+$/, '');
-      return normal === '.' || normal === '.git';
+      return normal === '.' || normal === '.git' || normal.startsWith('.git/');
     });
   return hits ? 'rm -r on the worktree root or .git' : null;
 }
@@ -285,10 +298,53 @@ function unverifiableExpansion(command: string): string | null {
 function unverifiableShell(command: string): string | null {
   const segments = shellSegments(command);
   if (segments === null) return 'shell syntax the policy cannot read (escape, quote, or expansion)';
-  if (segments.some((argv) => argv.some((word) => DIRECTORY_CHANGES.has(word)))) {
+  // Only a command word changes directory: `echo cd` and `grep cd src/` do not.
+  if (segments.some((argv) => DIRECTORY_CHANGES.has(commandWord(argv) ?? ''))) {
     return 'directory change (cd/pushd/popd) the policy cannot confine';
   }
   return null;
+}
+
+/** The word that runs a segment, looking past the `builtin` and `command` wrappers. */
+function commandWord(argv: string[]): string | undefined {
+  const first = argv[0];
+  return first === 'builtin' || first === 'command' ? argv[1] : first;
+}
+
+const SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+
+/**
+ * Command strings a segment hands to another interpreter: `eval a b` runs
+ * `a b`, and `<shell> -c "cmd"` (any path to the shell, any flag cluster with
+ * `c`) runs `cmd`.
+ */
+function embeddedCommands(argv: string[]): string[] {
+  const found: string[] = [];
+  argv.forEach((word, index) => {
+    const name = path.posix.basename(word);
+    if (name === 'eval') found.push(argv.slice(index + 1).join(' '));
+    if (SHELL_NAMES.has(name)) {
+      const flag = argv.findIndex((t, j) => j > index && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(t));
+      if (flag !== -1 && argv[flag + 1] !== undefined) found.push(argv[flag + 1]!);
+    }
+  });
+  return found;
+}
+
+/**
+ * Every command the input runs, including those handed to `eval` or a shell,
+ * recursively. Each inner string is shorter than the one that carries it, so
+ * the recursion ends.
+ */
+function withEmbedded(commands: string[]): string[] {
+  const all: string[] = [];
+  for (const command of commands) {
+    all.push(command);
+    for (const argv of shellSegments(command) ?? []) {
+      all.push(...withEmbedded(embeddedCommands(argv)));
+    }
+  }
+  return all;
 }
 
 /** Words that name a path: anything with a separator, plus bare `.` and `..`. */
@@ -456,7 +512,7 @@ export async function decidePermission(
 
   const mode: PermissionMode = config.mode;
 
-  const commands = collectCommands(request);
+  const commands = withEmbedded(collectCommands(request));
 
   if (mode !== 'ask') {
     // workspace and strict: a token the policy cannot resolve (~, $, or a

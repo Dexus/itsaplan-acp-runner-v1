@@ -564,3 +564,69 @@ describe('workspace policy bypasses from the second audit', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 });
+
+describe('workspace policy review follow-ups', () => {
+  it('denies commands handed to a shell or eval, and the other follow-up bypasses', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    for (const command of [
+      // 1. shell -c and eval: the inner command runs under the same rules
+      "bash -c 'git push --force origin main'",
+      'sh -lc "git push --force origin main"',
+      '/bin/bash -c "git push --force origin main"',
+      'zsh -c "git push --force origin main"',
+      'eval "git push --force"',
+      'eval "cd .. && rm -rf *"',
+      'sh -c "rm -rf .git"',
+      'sh -c "rm -rf .."',
+      'bash -c "git reset --hard"',
+      // 2. push --mirror prunes every remote ref
+      'git push --mirror origin',
+      // 3. switch is checkout under another name
+      'git switch -f main',
+      'git switch --discard-changes main',
+      'git switch -C main',
+      'git switch --force-create main',
+      // 4. anything under .git
+      'rm -rf .git/objects',
+      'rm -rf ./.git/objects',
+      // 5. a directory change as the command word, including behind builtin
+      'builtin cd ..',
+      'cd .. && rm -rf *',
+      // 6. --exec-path takes its value as the next token
+      'git --exec-path /usr/lib/git-core push --force origin main',
+    ]) {
+      const decision = await decide(workspace, root, {
+        title: `Bash command: ${command}`,
+        kind: 'execute',
+        rawInput: { command },
+      });
+      expect(decision.outcome, command).toBe('deny');
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('keeps the legitimate forms allowed', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    for (const command of [
+      // 5. cd, pushd and popd are only a problem as the command word
+      'echo cd',
+      'grep -rn cd src/',
+      'echo "cd is a shell builtin"',
+      // 3. switch to a branch, or create one
+      'git switch main',
+      'git switch -c feature',
+      // shell and eval with no destructive inner command
+      "bash -c 'pnpm test'",
+      'eval "pnpm test"',
+      'git push origin HEAD',
+    ]) {
+      const decision = await decide(workspace, root, {
+        title: `Bash command: ${command}`,
+        kind: 'execute',
+        rawInput: { command },
+      });
+      expect(decision.outcome, command).toBe('allow');
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+});

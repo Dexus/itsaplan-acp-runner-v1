@@ -257,9 +257,12 @@ unmerged commits is never deleted.
   (`push origin +main`), remote deletes (`push --delete`, `push origin
   :branch`), `reset --hard`, `clean -f`, `checkout --`, `checkout <tree>
   <path>` and `checkout .` (restore forms), `checkout -f`/`-B`, working-tree
-  `restore`, `branch -D`/`-f`, `update-ref`, `symbolic-ref`, `replace`, and
-  `rm -r` aimed at `.` or `.git`. Shell syntax the policy cannot read
-  (unbalanced quotes, unresolved escapes) and `cd`/`pushd`/`popd` are denied,
+  `restore`, `branch -D`/`-f`, `switch -f`/`-C`, `push --mirror`,
+  `update-ref`, `symbolic-ref`, `replace`, and `rm -r` aimed at `.` or
+  anything under `.git`. Commands handed to `eval` or to `sh`/`bash`/`zsh`
+  `-c` are checked as well. Shell syntax the policy cannot read
+  (unbalanced quotes, unresolved escapes) and `cd`/`pushd`/`popd` used as a
+  command are denied,
   because the confinement check cannot follow them. Unverifiable tool calls
   are denied.
 - `strict`: allow-list only (tool names or `title*` prefixes); deny-list

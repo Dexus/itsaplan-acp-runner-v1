@@ -57,8 +57,10 @@ touch, and (2) the credentials the runner itself holds.
     `-d`, the empty-source `push origin :branch`), `reset --hard`, `clean -f`,
     `checkout --`, `checkout` restore forms (`checkout .`, `checkout <tree>
     <path>`), `checkout -f`/`-B`, working-tree `restore`, `branch -D`,
-    `branch -f`, `update-ref`, `symbolic-ref`, `replace`. `rm -r` aimed at `.`
-    or `.git` is denied. `rm -rf` is also denied whenever its target resolves
+    `branch -f`, `switch -f`/`-C` (and `--discard-changes`/`--force-create`),
+    `push --mirror`, `update-ref`, `symbolic-ref`, `replace`. `rm -r` aimed at
+    `.` or anything under `.git` is denied. Commands handed to `eval` or to a
+    `sh`/`bash`/`zsh` `-c` string are analyzed as commands too, recursively. `rm -rf` is also denied whenever its target resolves
     outside the worktree root.
   - Tools with no verifiable target are denied ("unable to verify").
 - `strict` — only the allow-list runs; the deny-list wins over it, and the
