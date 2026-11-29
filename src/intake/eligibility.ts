@@ -18,13 +18,11 @@ export const PRIORITY_ORDER: readonly string[] = ['urgent', 'high', 'normal', 'l
 const NORMAL_RANK = 2;
 
 /**
- * Optional `intake.board.assignee` filter. The field is not declared in
- * `BoardIntakeConfig` yet, so it is read structurally at runtime (config gap,
- * reported separately). When set, a row is eligible only if its
- * `assigneeUserId` or `delegateUserId` equals this value.
+ * Optional `intake.board.assignee` filter. When set, a row is eligible only
+ * if its `assigneeUserId` or `delegateUserId` equals this value (id only).
  */
 export function readBoardAssignee(board: BoardIntakeConfig): string | number | undefined {
-  const value = (board as unknown as Record<string, unknown>).assignee;
+  const value = board.assignee;
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'string' && value.trim().length > 0) return value.trim();
   return undefined;

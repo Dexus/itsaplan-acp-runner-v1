@@ -28,6 +28,23 @@
 - A JSON config syntax error reports the path and `line/column` only, never the
   parser's message text (which can quote an inline key).
 
+### Lean and docs wave from the second audits
+
+- Removed dead code: `WorkspaceManager.status()` (and its test; the
+  `WorkspaceStatus` type stays, used by the handoff pack),
+  `AcpSessionStore.chatSession`, `AcpSessionStore.recordRun`,
+  `Ledger.setChatSession`, `Ledger.getChatSession`, `ChatThreadsRepository.delete`, the `ReportTarget`
+  type and re-export, and `reportToQueue` (and re-export).
+- The normal ACP path no longer gathers the git snapshot twice per run: the
+  `WorkspaceManager.ensure` result (`EnsureResult`) is passed into the ACP
+  handoff as-is. The merged reader keeps one six-query implementation and
+  the missing-base/unborn-branch fallback to an empty snapshot; a bare
+  `Workspace` still triggers a read.
+- `intake.board.assignee` is documented as **id only** (string or number),
+  matching the actual matching against `assigneeUserId`/`delegateUserId`;
+  stale "id or name" / "not declared in `BoardIntakeConfig`" comments and a
+  needless cast are gone. Schema and README updated.
+
 ### Quality and lean wave from the three audits
 
 - `permissions.mode: "ask"` now runs the workspace-confined analysis

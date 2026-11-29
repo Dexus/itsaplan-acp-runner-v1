@@ -154,16 +154,6 @@ export class Ledger {
   listEvents(runId: string, afterSeq = 0, limit?: number): RunEventRecord[] {
     return this.events.list(runId, afterSeq, limit);
   }
-
-  // --- chat sessions ------------------------------------------------------
-
-  getChatSession(threadId: string): string | null {
-    return this.chatThreads.get(threadId)?.acpSessionId ?? null;
-  }
-
-  setChatSession(threadId: string, acpSessionId: string | null, agent: string | null = null): void {
-    this.chatThreads.set(threadId, acpSessionId, agent);
-  }
 }
 
 export { migrate, schemaVersion, LEDGER_SCHEMA_VERSION } from './migrations.js';

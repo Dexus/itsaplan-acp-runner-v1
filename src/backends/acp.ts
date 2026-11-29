@@ -9,15 +9,8 @@ import { connectAcp } from '../acp/connection.js';
 import { resolvePreset, type AcpPreset } from '../acp/presets.js';
 import { createPermissionHandler } from '../acp/permissions.js';
 import { buildHandoff, resultFilePath, type HandoffComment, type HandoffRun } from '../workspace/handoff.js';
-import {
-  aheadBehind,
-  commitsBetween,
-  diffStat,
-  headSha,
-  logOneline,
-  statusPorcelain,
-} from '../workspace/git.js';
-import type { WorkspaceStatus } from '../workspace/worktree.js';
+import { commitsBetween } from '../workspace/git.js';
+import { readWorkspaceStatus, type WorkspaceDetails, type WorkspaceStatus } from '../workspace/worktree.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import type { Backend, BackendRunInput, RunOutcome, RunStatus, Workspace } from './types.js';
 
@@ -71,50 +64,20 @@ export function ledgerHandoff(
   };
 }
 
-async function readWorkspaceStatus(workspace: Workspace): Promise<WorkspaceStatus> {
-  const base = workspace.base;
-  const empty: WorkspaceStatus = {
-    path: workspace.path,
-    branch: workspace.branch,
-    base,
-    ahead: 0,
-    behind: 0,
-    dirty: false,
-    commits: [],
-    log: [],
-    statusPorcelain: '',
-    diffStat: '',
-    head: null,
-    reused: !workspace.created,
-  };
-  try {
-    const [counts, porcelain, log, stat, head, commits] = await Promise.all([
-      aheadBehind(base, workspace.branch, workspace.path),
-      statusPorcelain(workspace.path),
-      logOneline(`${base}..${workspace.branch}`, workspace.path, 30),
-      diffStat(`${base}...${workspace.branch}`, workspace.path),
-      headSha(workspace.path),
-      commitsBetween(base, workspace.branch, workspace.path),
-    ]);
-    return {
-      path: workspace.path,
-      branch: workspace.branch,
-      base,
-      ahead: counts.ahead,
-      behind: counts.behind,
-      dirty: porcelain.length > 0,
-      commits,
-      log,
-      statusPorcelain: porcelain,
-      diffStat: stat,
-      head,
-      reused: !workspace.created,
-    };
-  } catch {
-    // A missing base ref or an unborn branch must not sink the run; the
-    // handoff simply reports less context.
-    return empty;
-  }
+function hasWorkspaceDetails(
+  workspace: Workspace & Partial<WorkspaceDetails>,
+): workspace is Workspace & WorkspaceDetails {
+  return (
+    typeof workspace.ahead === 'number' &&
+    typeof workspace.behind === 'number' &&
+    typeof workspace.dirty === 'boolean' &&
+    Array.isArray(workspace.commits) &&
+    Array.isArray(workspace.log) &&
+    typeof workspace.statusPorcelain === 'string' &&
+    typeof workspace.diffStat === 'string' &&
+    (typeof workspace.head === 'string' || workspace.head === null) &&
+    typeof workspace.reused === 'boolean'
+  );
 }
 
 /**
@@ -143,7 +106,25 @@ export class AcpBackend implements Backend {
       workspace: input.workspace.path,
     });
 
-    const status = await readWorkspaceStatus(input.workspace);
+    // Reuse the git snapshot `WorkspaceManager.ensure` already gathered for
+    // handoff; only re-read git when the caller passed a bare `Workspace`.
+    const workspace = input.workspace;
+    const status: WorkspaceStatus = hasWorkspaceDetails(workspace)
+      ? {
+          path: workspace.path,
+          branch: workspace.branch,
+          base: workspace.base,
+          ahead: workspace.ahead,
+          behind: workspace.behind,
+          dirty: workspace.dirty,
+          commits: workspace.commits,
+          log: workspace.log,
+          statusPorcelain: workspace.statusPorcelain,
+          diffStat: workspace.diffStat,
+          head: workspace.head,
+          reused: workspace.reused,
+        }
+      : await readWorkspaceStatus(workspace);
     const task = input.task;
     const priorRuns = this.options.handoff?.priorRuns?.(task) ?? [];
     const comments = (await this.options.handoff?.comments?.(task)) ?? [];

@@ -1,5 +1,4 @@
 import type { RunCheck, RunOutcome } from '../backends/types.js';
-import type { ReportContext } from './types.js';
 
 /**
  * Queue result reporting (phase 3).
@@ -165,18 +164,3 @@ export function outcomeToQueueResult(outcome: RunOutcome, context?: QueueResultC
   return result;
 }
 
-/**
- * Build the queue result payload from a full `ReportContext`.
- *
- * The POST to `POST /agent-runs/{id}/result` stays in `QueueIntake.report`,
- * which owns the HTTP client and the attempt fence; this helper bridges the
- * workspace facts (branch/base/pushed) into the payload.
- */
-export async function reportToQueue(context: ReportContext, outcome: RunOutcome): Promise<QueueResult> {
-  return outcomeToQueueResult(outcome, {
-    branch: context.branch,
-    base: context.base,
-    pushed: context.pushed,
-    machine: context.machine,
-  });
-}

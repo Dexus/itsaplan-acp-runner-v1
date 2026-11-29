@@ -148,7 +148,7 @@ list: `agent` with its `apiKey` parses to one agent named after the preset.
 | `intake.board.enabled` | `false` | Delegation-first default: agents work only on what the server hands them. Board users must set `enabled: true`. |
 | `intake.board.columns` | `[]` | Eligible column names; unknown names are a config error. With delegation-first, empty means every open column. |
 | `intake.board.labels` | `[]` | When non-empty, the issue needs one of these labels. |
-| `intake.board.assignee` | — | Optional assignee/delegate filter (id or name). |
+| `intake.board.assignee` | — | Optional assignee/delegate filter (id only). |
 | `intake.board.anyAssignee` | `false` | Escape hatch from delegation-first: `true` drops the assigned-or-delegated-to-a-configured-agent requirement and restores the old any-assignee board behavior. |
 | `agent.preset` | `claude` | Shorthand only: `claude`, `codex`, `opencode` (local binary, else `npx` with a pinned adapter version), or `custom` (requires `command`). |
 | `agent.model` / `agent.effort` | — | Used by the Orca backend; ACP v1 has no standard switch for these. |

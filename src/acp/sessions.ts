@@ -17,14 +17,4 @@ export class AcpSessionStore {
     const run = runs.find((candidate) => candidate.agent === agent && candidate.acpSessionId !== null);
     return run?.acpSessionId ?? null;
   }
-
-  /** ACP session recorded for a chat thread, or null. */
-  chatSession(threadId: string): string | null {
-    return this.ledger.getChatSession(threadId);
-  }
-
-  /** Persist the session an agent run produced onto its run record. */
-  recordRun(runId: string, sessionId: string | null): void {
-    this.ledger.updateRun(runId, { acpSessionId: sessionId });
-  }
 }

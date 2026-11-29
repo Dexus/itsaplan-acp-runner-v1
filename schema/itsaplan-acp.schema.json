@@ -149,7 +149,7 @@
             "intervalMs": { "type": "integer", "minimum": 1, "default": 30000 },
             "assignee": {
               "type": ["string", "integer", "null"],
-              "description": "Optional assignee/delegate filter (id or name)."
+              "description": "Optional assignee/delegate filter (id only)."
             },
             "anyAssignee": {
               "type": "boolean",

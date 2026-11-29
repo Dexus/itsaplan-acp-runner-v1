@@ -51,7 +51,7 @@ own result.
 | Worklog | After every issue-bound queue or board run (any status; never chat): `POST /issues/{issueId}/worklogs` with `{ minutes: max(1, ceil(elapsed/60s)), spentOn: <local end date>, note: "itsaplan-acp: <agent> run <runId> (<status>)" }`. Queue runs use the agent key with the board key as a 401/403 fallback, board runs the board key; a failure is logged and never fails the run. Disable with `reporting.worklog: false`. |
 
 Every report includes branch, base, commit SHAs, and pushed yes/no.
-`reportToQueue`/`reportToBoard` never embed full logs; free-text fields are
+`reportToBoard` never embeds full logs; free-text fields are
 clamped.
 
 ## Ledger

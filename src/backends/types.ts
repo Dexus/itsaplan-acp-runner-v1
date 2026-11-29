@@ -3,6 +3,8 @@
  * and the ledger. Later workers code against these types; do not break them.
  */
 
+import type { WorkspaceDetails } from '../workspace/worktree.js';
+
 export type RunSource = 'queue' | 'board' | 'chat' | 'manual';
 
 export const RUN_SOURCES: readonly RunSource[] = ['queue', 'board', 'chat', 'manual'];
@@ -101,7 +103,12 @@ export interface RunOutcome {
 
 export interface BackendRunInput {
   task: RunTask;
-  workspace: Workspace;
+  /**
+   * The worktree for this run. When produced by `WorkspaceManager.ensure`
+   * (`EnsureResult`), the workspace-detail fields are the git snapshot for
+   * handoff; otherwise consumers re-read git.
+   */
+  workspace: Workspace & Partial<WorkspaceDetails>;
   /** Ledger issue ref for handoff history and session lookup, when known. */
   issueRef?: string;
   priorSessionId?: string;

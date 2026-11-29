@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Ledger } from '../../src/ledger/db.js';
 import { branchNameFor, worktreeDirectoryName } from '../../src/workspace/branch.js';
 import { buildHandoff } from '../../src/workspace/handoff.js';
-import { WorkspaceManager, WorkspaceError } from '../../src/workspace/worktree.js';
+import { WorkspaceManager, WorkspaceError, readWorkspaceStatus } from '../../src/workspace/worktree.js';
 import type { RunTask, Workspace } from '../../src/backends/types.js';
 import { createTempRepo, makeTempDir, type TempRepo } from '../fixtures/tmp-repo.js';
 
@@ -179,17 +179,28 @@ describe('WorkspaceManager.ensure', () => {
   });
 });
 
-describe('WorkspaceManager.status and push', () => {
-  it('reports dirty status, commits, and a diff stat', async () => {
-    const { manager } = await fixture();
-    const workspace = await manager.ensure(ensureInput('APP-8'));
-    await fs.writeFile(path.join(workspace.path, 'change.txt'), 'changed\n', 'utf8');
-    const status = await manager.status(workspace);
-    expect(status.dirty).toBe(true);
-    expect(status.path).toBe(workspace.path);
-    expect(status.branch).toBe('itsaplan/APP-8');
+describe('readWorkspaceStatus', () => {
+  it('falls back to an empty snapshot on a missing base ref or non-git directory', async () => {
+    const dir = await makeTempDir('itsaplan-no-git-');
+    const status = await readWorkspaceStatus({ path: dir, branch: 'main', base: 'no-such-base', created: false, pushed: false });
+    expect(status).toEqual({
+      path: dir,
+      branch: 'main',
+      base: 'no-such-base',
+      ahead: 0,
+      behind: 0,
+      dirty: false,
+      commits: [],
+      log: [],
+      statusPorcelain: '',
+      diffStat: '',
+      head: null,
+      reused: true,
+    });
   });
+});
 
+describe('WorkspaceManager.push', () => {
   it('does not push when the policy is never', async () => {
     const { manager } = await fixture();
     const workspace = await manager.ensure(ensureInput('APP-9'));

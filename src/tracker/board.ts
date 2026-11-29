@@ -248,8 +248,7 @@ export interface BoardScannerOptions {
   project: string;
   /**
    * `intake.board` config. Column and label names are resolved against the
-   * project metadata; unknown names are an error. The optional `assignee`
-   * field is not declared in `BoardIntakeConfig` yet and is read structurally.
+   * project metadata; unknown names are an error.
    */
   board: BoardIntakeConfig;
   logger?: Logger;

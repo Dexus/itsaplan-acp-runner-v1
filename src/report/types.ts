@@ -1,4 +1,4 @@
-import type { RunCheck, RunOutcome, PullRequestRef } from '../backends/types.js';
+import type { RunCheck, PullRequestRef } from '../backends/types.js';
 
 /**
  * The local result file an agent writes to `.itsaplan/runs/<runId>.json`.
@@ -25,7 +25,3 @@ export interface ReportContext {
   machine?: string;
 }
 
-export interface ReportTarget {
-  readonly name: string;
-  report(context: ReportContext, outcome: RunOutcome): Promise<void>;
-}

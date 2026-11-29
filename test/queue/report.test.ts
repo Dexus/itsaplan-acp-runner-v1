@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RunOutcome } from '../../src/backends/types.js';
-import { formatQueueOutput, outcomeToQueueResult, reportToQueue } from '../../src/report/queue.js';
-import type { ReportContext } from '../../src/report/types.js';
+import { formatQueueOutput, outcomeToQueueResult } from '../../src/report/queue.js';
 
 const SUCCESS: RunOutcome = {
   status: 'success',
@@ -12,16 +11,6 @@ const SUCCESS: RunOutcome = {
   ],
   prs: [{ url: 'https://git.example/app/pr/9', title: 'APP-456 fix login' }],
   commits: ['a1b2c3d', 'e4f5g6h'],
-};
-
-const REPORT_CONTEXT: ReportContext = {
-  runId: 'run_123',
-  agent: 'claude',
-  branch: 'itsaplan/APP-456',
-  base: 'main',
-  workspacePath: '/tmp/worktrees/APP-456',
-  pushed: true,
-  commits: ['a1b2c3d'],
 };
 
 describe('outcomeToQueueResult', () => {
@@ -111,14 +100,5 @@ describe('outcomeToQueueResult', () => {
     expect(summaryLine.length).toBeLessThanOrEqual(2_001);
     expect(output).toContain('x'.repeat(200));
     expect(output).not.toContain('x'.repeat(201));
-  });
-});
-
-describe('reportToQueue', () => {
-  it('folds the ReportContext workspace facts into the payload', async () => {
-    const result = await reportToQueue(REPORT_CONTEXT, SUCCESS);
-    expect(result.status).toBe('success');
-    expect(result.output).toContain('`itsaplan/APP-456` (base `main`)');
-    expect(result.output).toContain('- **Pushed**: yes');
   });
 });

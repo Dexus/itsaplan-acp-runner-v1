@@ -23,7 +23,7 @@ export interface BoardIntakeConfig {
   intervalMs: number;
   /**
    * Optional assignee filter: a row is eligible only when its
-   * `assigneeUserId` or `delegateUserId` equals this value (id or name).
+   * `assigneeUserId` or `delegateUserId` equals this value (id only).
    */
   assignee?: string | number | null;
   /**

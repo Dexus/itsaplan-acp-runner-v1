@@ -32,13 +32,7 @@ const LABELS = [
   { id: 11, name: 'bug' },
 ];
 
-/**
- * Raw board intake config for tests. `assignee` is not declared in
- * `BoardIntakeConfig` yet; the scanner reads it structurally at runtime.
- */
-type RawBoardConfig = BoardIntakeConfig & { assignee?: unknown };
-
-function boardConfig(overrides: Partial<BoardIntakeConfig> & { assignee?: unknown } = {}): RawBoardConfig {
+function boardConfig(overrides: Partial<BoardIntakeConfig> = {}): BoardIntakeConfig {
   return {
     enabled: true,
     columns: ['To Do'],

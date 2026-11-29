@@ -219,10 +219,8 @@ function errorText(event: { text?: string; data?: unknown }): string {
 /**
  * Post the final chat result to `POST /agent-chats/{id}/result`.
  *
- * The shared `ReportTarget` shape cannot carry the chat message id or an API
- * client, so the chat intake calls this helper directly with a bound POST
- * function. `usage` is included only when known (captured from `usage`
- * events).
+ * The chat intake calls this helper directly with a bound POST function.
+ * `usage` is included only when known (captured from `usage` events).
  */
 export interface ChatResultPayload {
   status: 'success' | 'failed';

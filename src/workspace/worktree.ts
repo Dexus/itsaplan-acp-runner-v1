@@ -213,28 +213,6 @@ export class WorkspaceManager {
     }
   }
 
-  private async readDetails(workspacePath: string, branch: string, baseRef: string, reused: boolean): Promise<WorkspaceDetails> {
-    const [counts, dirtyOutput, commits, log, stat, head] = await Promise.all([
-      aheadBehind(baseRef, branch, workspacePath, this.gitOptions),
-      statusPorcelain(workspacePath, this.gitOptions),
-      commitsBetween(baseRef, branch, workspacePath, this.gitOptions),
-      logOneline(`${baseRef}..${branch}`, workspacePath, 30, this.gitOptions),
-      diffStat(`${baseRef}...${branch}`, workspacePath, this.gitOptions),
-      headSha(workspacePath, this.gitOptions),
-    ]);
-    return {
-      ahead: counts.ahead,
-      behind: counts.behind,
-      dirty: dirtyOutput.length > 0,
-      commits,
-      log,
-      statusPorcelain: dirtyOutput,
-      diffStat: stat,
-      head,
-      reused,
-    };
-  }
-
   private async validReuse(issue: IssueRecord | null, branch: string): Promise<string | null> {
     if (!issue?.worktreePath) return null;
     const candidate = issue.worktreePath;
@@ -340,7 +318,7 @@ export class WorkspaceManager {
         }
       }
 
-      const details = await this.readDetails(workspacePath, branch, baseRef, reused);
+      const details = await readWorkspaceDetails(workspacePath, branch, baseRef, reused, this.gitOptions);
       const workspace: EnsureResult = {
         path: workspacePath,
         branch,
@@ -387,21 +365,6 @@ export class WorkspaceManager {
     }
   }
 
-  async status(workspace: Workspace): Promise<WorkspaceStatus> {
-    if (!(await isInsideWorkTree(workspace.path, this.gitOptions))) {
-      throw new WorkspaceError(`not a git worktree: ${workspace.path}`, { path: workspace.path });
-    }
-    const branch = (await currentBranch(workspace.path, this.gitOptions)) ?? workspace.branch;
-    const baseRef = await this.resolveBase();
-    const details = await this.readDetails(workspace.path, branch, baseRef, false);
-    return {
-      path: workspace.path,
-      branch,
-      base: workspace.base,
-      ...details,
-    };
-  }
-
   /**
    * Push the branch without force according to the configured policy. Push
    * failures are returned as `error`, not thrown: a failed push must not turn a
@@ -419,5 +382,76 @@ export class WorkspaceManager {
       this.logger.warn('push failed', { branch: workspace.branch, error });
       return { ...workspace, error: (error as Error).message };
     }
+  }
+}
+
+/**
+ * Gather the six-value git snapshot for a worktree: branch counts, porcelain
+ * status, commits, log, diff stat, and HEAD. Errors propagate; callers that
+ * must not fail pick their own fallback (see `readWorkspaceStatus`).
+ */
+export async function readWorkspaceDetails(
+  workspacePath: string,
+  branch: string,
+  baseRef: string,
+  reused: boolean,
+  gitOptions: GitOptions = {},
+): Promise<WorkspaceDetails> {
+  const [counts, dirtyOutput, commits, log, stat, head] = await Promise.all([
+    aheadBehind(baseRef, branch, workspacePath, gitOptions),
+    statusPorcelain(workspacePath, gitOptions),
+    commitsBetween(baseRef, branch, workspacePath, gitOptions),
+    logOneline(`${baseRef}..${branch}`, workspacePath, 30, gitOptions),
+    diffStat(`${baseRef}...${branch}`, workspacePath, gitOptions),
+    headSha(workspacePath, gitOptions),
+  ]);
+  return {
+    ahead: counts.ahead,
+    behind: counts.behind,
+    dirty: dirtyOutput.length > 0,
+    commits,
+    log,
+    statusPorcelain: dirtyOutput,
+    diffStat: stat,
+    head,
+    reused,
+  };
+}
+
+/**
+ * Full workspace status via `readWorkspaceDetails`. A missing base ref or an
+ * unborn branch must not sink the run; the fallback reports less context.
+ */
+export async function readWorkspaceStatus(workspace: Workspace, gitOptions: GitOptions = {}): Promise<WorkspaceStatus> {
+  const empty: WorkspaceStatus = {
+    path: workspace.path,
+    branch: workspace.branch,
+    base: workspace.base,
+    ahead: 0,
+    behind: 0,
+    dirty: false,
+    commits: [],
+    log: [],
+    statusPorcelain: '',
+    diffStat: '',
+    head: null,
+    reused: !workspace.created,
+  };
+  try {
+    const details = await readWorkspaceDetails(
+      workspace.path,
+      workspace.branch,
+      workspace.base,
+      !workspace.created,
+      gitOptions,
+    );
+    return {
+      path: workspace.path,
+      branch: workspace.branch,
+      base: workspace.base,
+      ...details,
+    };
+  } catch {
+    return empty;
   }
 }

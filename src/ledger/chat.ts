@@ -40,11 +40,6 @@ export class ChatThreadsRepository {
     return this.get(threadId)!;
   }
 
-  delete(threadId: string): boolean {
-    const result = this.db.prepare('DELETE FROM chat_threads WHERE thread_id = ?').run(threadId);
-    return Number(result.changes) > 0;
-  }
-
   list(): ChatThreadRecord[] {
     const rows = this.db.prepare('SELECT * FROM chat_threads ORDER BY updated_at DESC').all() as unknown as ChatRow[];
     return rows.map(toRecord);

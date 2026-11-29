@@ -223,14 +223,9 @@ describe('ledger leases', () => {
 describe('ledger chat sessions', () => {
   it('stores and retrieves ACP sessions per chat thread', async () => {
     const ledger = open(await ledgerPath());
-    expect(ledger.getChatSession('thread-1')).toBeNull();
-    ledger.setChatSession('thread-1', 'session-1', 'claude');
-    expect(ledger.getChatSession('thread-1')).toBe('session-1');
+    ledger.chatThreads.set('thread-1', 'session-1', 'claude');
     expect(ledger.chatThreads.get('thread-1')?.agent).toBe('claude');
-    ledger.setChatSession('thread-1', 'session-2', 'codex');
-    expect(ledger.getChatSession('thread-1')).toBe('session-2');
+    ledger.chatThreads.set('thread-1', 'session-2', 'codex');
     expect(ledger.chatThreads.list()).toHaveLength(1);
-    expect(ledger.chatThreads.delete('thread-1')).toBe(true);
-    expect(ledger.getChatSession('thread-1')).toBeNull();
   });
 });
