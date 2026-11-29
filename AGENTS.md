@@ -12,7 +12,7 @@ If ponytail is not active in your session (no `/ponytail` command, no ponytail r
 scripts/ensure-ponytail.sh
 ```
 
-The script is idempotent. It installs ponytail for Codex and OpenCode only when it is missing, and does nothing when it is already present. Restart the agent session afterwards so the plugin loads.
+The script is idempotent. Without `--yes` it only reports what is missing. Installing runs third-party code, so ask the user before running `scripts/ensure-ponytail.sh --yes`. Versions are pinned in the script (Codex marketplace commit, OpenCode npm version). Restart the agent session afterwards so the plugin loads.
 
 ## MCP servers
 

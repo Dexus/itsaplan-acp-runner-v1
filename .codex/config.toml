@@ -1,10 +1,4 @@
 # Project-scoped Codex config. Codex loads this only for a trusted project.
-# Pre-approves only MCP servers that read or query data and do not execute code or control the desktop/browser.
-# Servers are defined in ~/.codex/config.toml; this file only sets their approval mode.
-# Not pre-approved (keep per-call prompts): node_repl, cua_repl (execute code), chrome_dev (drives a browser).
-
-[mcp_servers.code-review-graph]
-default_tools_approval_mode = "approve"
-
-[mcp_servers.planer]
-default_tools_approval_mode = "approve"
+# No MCP tools are pre-approved here. Server-wide approval grants everything a server exposes,
+# and per-tool names are not verified yet. Servers are defined in ~/.codex/config.toml.
+# Add per-tool entries (mcp_servers.<name>.tools.<tool> with approval_mode = "approve") for named read-only tools only.
