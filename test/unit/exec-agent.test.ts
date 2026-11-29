@@ -14,8 +14,8 @@ describe('resolveAgentSelection', () => {
     const instance = (raw.instances as Record<string, unknown>[])[0]!;
     delete instance['agent'];
     instance['agents'] = [
-      { name: 'claude-primary', preset: 'claude', apiKeys: { queue: 'k-claude' } },
-      { name: 'codex-reviewer', preset: 'codex', model: 'gpt-x', apiKeys: { queue: 'k-codex' } },
+      { name: 'claude-primary', preset: 'claude', apiKey: 'k-claude' },
+      { name: 'codex-reviewer', preset: 'codex', model: 'gpt-x', apiKey: 'k-codex' },
     ];
     return parseConfig(raw).instances[0]!;
   }

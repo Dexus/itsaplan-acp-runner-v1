@@ -47,7 +47,7 @@ describe('loadConfig', () => {
           url: 'https://itsaplan.example.com/',
           project: 'APP',
           repo: '~/src/app',
-          apiKeys: { board: 'secret-board-key' },
+          personalApiKey: 'secret-board-key',
         },
       ],
     };
@@ -80,15 +80,15 @@ describe('loadConfig', () => {
     const raw = baseConfig();
     const instance = (raw.instances as Array<Record<string, unknown>>)[0]!;
     instance.repo = '${REPO_DIR}';
-    instance.apiKeys = { board: '${BOARD_KEY}' };
+    instance.personalApiKey = '${BOARD_KEY}';
     const file = await writeConfig(dir, raw);
 
     const config = await loadConfig(file, { env: { REPO_DIR: '/srv/app', BOARD_KEY: 'key-123' } });
     expect(config.instances[0]!.repo).toBe('/srv/app');
-    expect(config.instances[0]!.apiKeys.board).toBe('key-123');
+    expect(config.instances[0]!.personalApiKey).toBe('key-123');
 
     await expect(loadConfig(file, { env: { REPO_DIR: '/srv/app' } })).rejects.toThrow(
-      /instances\[0\]\.apiKeys\.board: missing environment variable "BOARD_KEY"/,
+      /instances\[0\]\.personalApiKey: missing environment variable "BOARD_KEY"/,
     );
   });
 
@@ -115,7 +115,7 @@ describe('loadConfig', () => {
         mutate: (instance) => {
           instance.apiKeys = {};
         },
-        pattern: /instances\[0\]\.apiKeys: at least one of queue, board, chat is required/,
+        pattern: /instances\[0\]\.apiKeys: was replaced by one apiKey per agents entry and the optional instance personalApiKey/,
       },
       {
         mutate: (instance) => {
@@ -204,12 +204,11 @@ describe('loadConfig', () => {
     const dir = await tempDir();
     const file = await writeConfig(dir, JSON.parse(configTemplate()) as unknown, 'template.json');
     const config = await loadConfig(file, {
-      env: { ITSAPLAN_API_KEY: 'chat-key', ITSAPLAN_QUEUE_KEY: 'queue-key' },
+      env: { ITSAPLAN_AGENT_KEY: 'agent-key' },
     });
     const instance = config.instances[0]!;
     expect(instance.agents).toHaveLength(1);
-    expect(instance.agents[0]!.apiKeys.queue).toBe('queue-key');
-    expect(instance.agents[0]!.apiKeys.chat).toBe('chat-key');
+    expect(instance.agents[0]!.apiKey).toBe('agent-key');
     // Delegation-first default: the board intake is off out of the box.
     expect(instance.intake.board.enabled).toBe(false);
   });
@@ -219,17 +218,16 @@ describe('loadConfig', () => {
     const raw = baseConfig();
     const instance = (raw.instances as Array<Record<string, unknown>>)[0]!;
     delete instance['agent'];
-    delete instance['apiKeys'];
-    instance['apiKeys'] = { board: 'board-key' };
+    instance['personalApiKey'] = 'board-key';
     instance['agents'] = [
       {
         name: 'claude-primary',
         preset: 'claude',
         concurrency: 2,
         env: { FOO: 'a' },
-        apiKeys: { queue: 'claude-queue', chat: 'claude-chat' },
+        apiKey: 'claude-key',
       },
-      { name: 'codex-reviewer', preset: 'codex', model: 'gpt-x', apiKeys: { queue: 'codex-queue' } },
+      { name: 'codex-reviewer', preset: 'codex', model: 'gpt-x', apiKey: 'codex-key' },
     ];
     const file = await writeConfig(dir, raw);
     const config = await loadConfig(file, { env: {} });
@@ -241,21 +239,20 @@ describe('loadConfig', () => {
     expect(primary!.preset).toBe('claude');
     expect(primary!.concurrency).toBe(2);
     expect(primary!.env).toEqual({ FOO: 'a' });
-    expect(primary!.apiKeys).toEqual({ board: 'board-key', queue: 'claude-queue', chat: 'claude-chat' });
+    expect(primary!.apiKey).toBe('claude-key');
     expect(reviewer!.name).toBe('codex-reviewer');
     expect(reviewer!.model).toBe('gpt-x');
-    // The codex agent inherits the instance board key and has no chat key.
-    expect(reviewer!.apiKeys).toEqual({ board: 'board-key', queue: 'codex-queue' });
+    expect(reviewer!.apiKey).toBe('codex-key');
     // The derived single-agent view is the first entry.
     expect(parsed.agent.preset).toBe('claude');
+    expect(parsed.personalApiKey).toBe('board-key');
   });
 
   it('golden: the single-agent shorthand parses to exactly one preset-named agent', async () => {
     const dir = await tempDir();
     const raw = baseConfig();
     const instance = (raw.instances as Array<Record<string, unknown>>)[0]!;
-    instance['agent'] = { preset: 'codex' };
-    instance['apiKeys'] = { queue: 'q', board: 'b', chat: 'c' };
+    instance['agent'] = { preset: 'codex', apiKey: 'q' };
     const file = await writeConfig(dir, raw);
     const config = await loadConfig(file, { env: {} });
 
@@ -264,7 +261,7 @@ describe('loadConfig', () => {
     const agent = parsed.agents[0]!;
     expect(agent.name).toBe('codex');
     expect(agent.preset).toBe('codex');
-    expect(agent.apiKeys).toEqual({ queue: 'q', board: 'b', chat: 'c' });
+    expect(agent.apiKey).toBe('q');
     expect(agent.concurrency).toBeUndefined();
   });
 
@@ -296,10 +293,9 @@ describe('loadConfig', () => {
     const raw = baseConfig();
     const instance = (raw.instances as Array<Record<string, unknown>>)[0]!;
     delete instance['agent'];
-    delete instance['apiKeys'];
     instance['agents'] = [
-      { name: 'twin', preset: 'claude', apiKeys: { queue: 'q1' } },
-      { name: 'twin', preset: 'codex', apiKeys: { queue: 'q2' } },
+      { name: 'twin', preset: 'claude', apiKey: 'q1' },
+      { name: 'twin', preset: 'codex', apiKey: 'q2' },
     ];
     const file = await writeConfig(dir, raw);
     await expect(loadConfig(file, { env: {} })).rejects.toThrow(
@@ -307,35 +303,18 @@ describe('loadConfig', () => {
     );
   });
 
-  it('rejects an agent without a queue key when queue intake is enabled', async () => {
+  it('parses keyless agents: key requirements are enforced at scheduler startup', async () => {
     const dir = await tempDir();
     const raw = baseConfig();
     const instance = (raw.instances as Array<Record<string, unknown>>)[0]!;
     delete instance['agent'];
-    delete instance['apiKeys'];
-    // Queue intake is on by default; the second agent has no queue key
-    // anywhere (its apiKeys carry only chat, and the instance has none).
     instance['agents'] = [
-      { name: 'queued', preset: 'claude', apiKeys: { queue: 'q1' } },
-      { name: 'chat-only', preset: 'claude', apiKeys: { chat: 'c1' } },
+      { name: 'queued', preset: 'claude', apiKey: 'q1' },
+      { name: 'keyless', preset: 'claude' },
     ];
     const file = await writeConfig(dir, raw);
-    await expect(loadConfig(file, { env: {} })).rejects.toThrow(
-      /instances\[0\]\.agents\[1\]\.apiKeys\.queue: is required when intake\.queue\.enabled is true/,
-    );
-  });
-
-  it('allows a queue-keyless agent when queue intake is disabled', async () => {
-    const dir = await tempDir();
-    const raw = baseConfig();
-    const instance = (raw.instances as Array<Record<string, unknown>>)[0]!;
-    delete instance['agent'];
-    delete instance['apiKeys'];
-    instance['intake'] = { queue: { enabled: false, concurrency: 1 } };
-    instance['agents'] = [{ name: 'chat-only', preset: 'claude', apiKeys: { chat: 'c1' } }];
-    const file = await writeConfig(dir, raw);
     const config = await loadConfig(file, { env: {} });
-    expect(config.instances[0]!.agents[0]!.apiKeys.chat).toBe('c1');
+    expect(config.instances[0]!.agents[1]!.apiKey).toBeUndefined();
   });
 
   it('parses intake.board.anyAssignee', async () => {

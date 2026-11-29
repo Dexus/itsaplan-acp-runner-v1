@@ -62,9 +62,11 @@ async function fetchServerTrace(
   if (!instance) return { trace: null, note: null };
 
   const candidates: Array<{ label: string; apiKey: string }> = [];
-  if (instance.apiKeys.board !== undefined) candidates.push({ label: 'board', apiKey: instance.apiKeys.board });
+  if (instance.personalApiKey !== undefined) {
+    candidates.push({ label: 'personal', apiKey: instance.personalApiKey });
+  }
   const entry = instance.agents.find((agent) => agent.name === run.agent);
-  if (entry?.apiKeys.queue !== undefined) candidates.push({ label: 'agent', apiKey: entry.apiKeys.queue });
+  if (entry?.apiKey !== undefined) candidates.push({ label: 'agent', apiKey: entry.apiKey });
   if (candidates.length === 0) return { trace: null, note: 'server trace: skipped (no API key configured for this instance)' };
 
   let forbidden = false;

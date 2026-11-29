@@ -1,7 +1,7 @@
 /**
- * Redaction helpers. Secrets are never logged by the runner: values from
- * `apiKeys` and `agent.env` are collected and replaced before a line reaches
- * the logger or an error message.
+ * Redaction helpers. Secrets are never logged by the runner: values from the
+ * agent `apiKey`s, `personalApiKey`, and `agent.env` are collected and
+ * replaced before a line reaches the logger or an error message.
  */
 
 export const REDACTED = '[REDACTED]';

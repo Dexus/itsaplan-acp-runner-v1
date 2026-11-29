@@ -11,12 +11,6 @@ export type PermissionMode = 'workspace' | 'strict' | 'ask';
 export type AgentPreset = 'claude' | 'codex' | 'opencode' | 'custom';
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
-export interface ApiKeysConfig {
-  queue?: string;
-  board?: string;
-  chat?: string;
-}
-
 export interface QueueIntakeConfig {
   enabled: boolean;
   concurrency: number;
@@ -64,6 +58,12 @@ export interface AgentConfig {
   model: string | null;
   effort: string | null;
   /**
+   * The agent's API key: the one It's a Plan shows once when you create the
+   * external agent. One key per agent — it claims queue runs, answers chat,
+   * reports results, and posts worklogs.
+   */
+  apiKey?: string;
+  /**
    * Explicit Orca agent id for `execution.provider=orca`; wins over the
    * preset mapping (claude/codex, opencode -> opencode2).
    */
@@ -72,15 +72,12 @@ export interface AgentConfig {
 }
 
 /**
- * One delegable agent of an instance. Entries carry their own API keys
- * (missing channels fall back to the instance-level `apiKeys`) and the
- * unique `name` recorded on every ledger run, report, and comment.
+ * One delegable agent of an instance. Each entry carries its own API key and
+ * the unique `name` recorded on every ledger run, report, and comment.
  */
 export interface AgentEntryConfig extends AgentConfig {
   /** Unique per instance; used in ledger runs, reports, and logs. */
   name: string;
-  /** Agent-scoped API keys, already resolved over the instance keys. */
-  apiKeys: ApiKeysConfig;
   /** Per-agent queue concurrency; default is `intake.queue.concurrency`. */
   concurrency?: number;
 }
@@ -134,11 +131,16 @@ export interface InstanceConfig {
   repo: string;
   /** Machine label included in logs and reports; defaults to the hostname. */
   machine?: string | null;
-  apiKeys: ApiKeysConfig;
+  /**
+   * One optional personal API key (Account settings → API keys), for the
+   * things an agent key may not do: board scanning and reading run traces
+   * with `logs`. Only required when `intake.board.enabled` is true.
+   */
+  personalApiKey?: string;
   intake: IntakeConfig;
   /**
-   * Delegable agents. The single `agent` + top-level `apiKeys` shorthand
-   * parses to exactly one entry named after its preset.
+   * Delegable agents. The single `agent` shorthand parses to exactly one
+   * entry named after its preset.
    */
   agents: AgentEntryConfig[];
   /**

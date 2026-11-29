@@ -29,7 +29,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["name", "url", "project", "repo"],
-      "anyOf": [{ "required": ["apiKeys"] }, { "required": ["agents"] }],
+      "anyOf": [{ "required": ["agent"] }, { "required": ["agents"] }],
       "properties": {
         "name": {
           "type": "string",
@@ -50,9 +50,9 @@
           "type": ["string", "null"],
           "description": "Machine label included in logs, comments, and queue output. Defaults to the hostname."
         },
-        "apiKeys": {
-          "$ref": "#/definitions/apiKeys",
-          "description": "Instance-level keys. With an explicit agents array these are the board key and the fallback channels; the single-agent shorthand requires them."
+        "personalApiKey": {
+          "type": "string",
+          "description": "One optional personal API key (Account settings -> API keys), for the things an agent key may not do: board scanning and reading run traces with logs. Required when intake.board.enabled is true."
         },
         "agents": {
           "type": "array",
@@ -104,32 +104,10 @@
           "additionalProperties": { "type": "string" },
           "description": "Extra environment for this agent's process. Values are treated as secrets."
         },
-        "apiKeys": {
-          "type": "object",
-          "additionalProperties": false,
-          "anyOf": [{ "required": ["queue"] }, { "required": ["board"] }, { "required": ["chat"] }],
-          "description": "Agent-scoped keys: the queue key claims only the runs delegated to this agent; chat enables this agent's chat loop. Missing channels fall back to the instance apiKeys.",
-          "properties": {
-            "queue": { "type": "string" },
-            "board": { "type": "string" },
-            "chat": { "type": "string" }
-          }
+        "apiKey": {
+          "type": "string",
+          "description": "The agent's API key: the one It's a Plan shows once when you create the external agent. One key per agent; it claims that agent's queue runs and answers its chat. Required when intake.queue.enabled is true."
         }
-      }
-    },
-    "apiKeys": {
-      "type": "object",
-      "additionalProperties": false,
-      "description": "External-agent API keys per channel. At least one is required. Secrets are redacted from every log line.",
-      "anyOf": [
-        { "required": ["queue"] },
-        { "required": ["board"] },
-        { "required": ["chat"] }
-      ],
-      "properties": {
-        "queue": { "type": "string" },
-        "board": { "type": "string" },
-        "chat": { "type": "string" }
       }
     },
     "intake": {
@@ -214,6 +192,10 @@
         "orcaAgent": {
           "type": ["string", "null"],
           "description": "Explicit Orca agent id for execution.provider=orca; wins over the preset mapping."
+        },
+        "apiKey": {
+          "type": "string",
+          "description": "The agent's API key (queue + chat). Required when intake.queue.enabled is true."
         },
         "env": {
           "type": "object",

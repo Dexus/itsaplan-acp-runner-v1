@@ -85,15 +85,15 @@ writes the `$schema` reference, so editors validate the file.
         {
           "name": "claude-primary",
           "preset": "claude", "command": null, "args": [], "model": null, "effort": null, "env": {},
-          "apiKeys": { "queue": "${CLAUDE_AGENT_KEY}", "chat": "${ITSAPLAN_API_KEY}" }
+          "apiKey": "${CLAUDE_AGENT_KEY}"
         },
         {
           "name": "codex-reviewer",
           "preset": "codex", "model": null, "effort": null, "concurrency": 1,
-          "apiKeys": { "queue": "${CODEX_AGENT_KEY}" }
+          "apiKey": "${CODEX_AGENT_KEY}"
         }
       ],
-      "apiKeys": { "board": "${ITSAPLAN_BOARD_KEY}" },
+      "personalApiKey": "${ITSAPLAN_PERSONAL_KEY}",
       "intake": {
         "queue": { "enabled": true, "concurrency": 1 },
         "board": { "enabled": false, "columns": [], "labels": [], "intervalMs": 30000, "assignee": null, "anyAssignee": false },
@@ -111,19 +111,38 @@ writes the `$schema` reference, so editors validate the file.
 }
 ```
 
+### Keys — one per agent, plus one optional personal token
+
+It's a Plan issues **one key per external agent** (shown once, at creation),
+and this runner uses exactly that: each `agents[]` entry carries its own
+`apiKey`, which claims that agent's queue runs, answers its chat, reports
+results, and posts worklogs. There is nothing else to configure per agent.
+
+The only second credential is an optional **personal API key** (Account
+settings → API keys, carries your permissions), because two things an agent
+key may not do:
+
+| Surface | Key used |
+| --- | --- |
+| Queue claim/heartbeat/result/events, chat, worklogs | the agent's `apiKey` |
+| Board intake (scanning a project's issues) | `personalApiKey` |
+| Reading run traces in `logs` (agent keys get 403; only agent managers or the run initiator may) | `personalApiKey` |
+
+Set `personalApiKey` only when you enable board intake or want traces in
+`logs`; a queue+chat deployment needs nothing but the agent keys.
+
 The single-agent shorthand still works and is exactly a one-entry `agents`
-list: `agent` + instance-level `apiKeys` parse to one agent named after the
-preset, and old configs keep working unchanged (except the board default
-below). `agent` and `agents` are mutually exclusive.
+list: `agent` with its `apiKey` parses to one agent named after the preset.
+`agent` and `agents` are mutually exclusive.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `stateDir` | `~/.itsaplan-acp` | Ledger, logs, lock. Warned about unless `0700`. |
 | `logLevel` | `info` | `debug`, `info`, `warn`, `error`. |
 | `machine` | hostname | Included in logs, comments, and queue output. |
-| `agents[]` | shorthand | Delegable agents: `name` (unique), `preset`/`command`/`args`, `model`, `effort`, `env`, optional `concurrency`, and own `apiKeys`. One queue loop — and one chat loop when a chat key exists — per agent, each claiming with its own key. Entries inherit the instance `workspace`/`execution`/`permissions`/`reporting`. |
-| `agents[].apiKeys.queue` | instance key | Required per agent when queue intake is on; this key claims only the runs delegated to that agent. |
-| `apiKeys.*` | — | Instance-level keys: the board/personal key for the one scanner, and the fallback channels for shorthand configs. |
+| `agents[]` | shorthand | Delegable agents: `name` (unique), `preset`/`command`/`args`, `model`, `effort`, `env`, optional `concurrency`, and the agent's `apiKey`. One queue loop and one chat loop per agent, each claiming with its own key. Entries inherit the instance `workspace`/`execution`/`permissions`/`reporting`. |
+| `agents[].apiKey` | — | The key It's a Plan shows once when you create the external agent. Required per agent when queue or chat intake is on; it claims only the runs delegated to that agent. |
+| `personalApiKey` | — | Optional personal API key (Account settings → API keys). Required when board intake is on; also enables trace reads in `logs` and serves as the worklog fallback key. |
 | `intake.queue.concurrency` | `1` | Default per-agent concurrency; an entry's `concurrency` overrides it. |
 | `intake.concurrency` | unset | Instance-level cap on total concurrent runs across every agent and intake. Unset means no cap beyond the per-agent limits. |
 | `intake.board.enabled` | `false` | Delegation-first default: agents work only on what the server hands them. Board users must set `enabled: true`. |
@@ -153,7 +172,7 @@ the agent it belongs to. One deployment can run any number of agents:
 - one queue loop per agent (that agent's key, that agent's preset/env),
 - one chat loop per agent that has a chat key (threads stay bound to their
   agent's sessions and are never shared),
-- ONE board scanner per project using the instance board/personal key,
+- ONE board scanner per project using the optional personalApiKey,
 - per-agent `concurrency` (default 1) with the existing lease and gate
   machinery; the ledger's `runs.agent`, reports, comments, trace events,
   and worklogs all carry the agent name that actually ran,
@@ -263,7 +282,7 @@ every line, error, and JSON envelope.
 | `run [--once] [--instance <name>]` | Run the intake scheduler until SIGINT/SIGTERM, or one pass per intake with `--once`. |
 | `exec --issue <KEY> [--agent …] [--prompt …]` | One-off ACP run on the issue's branch/worktree. |
 | `branch <IDENTIFIER> [--print-path]` | Ensure (and report) the issue branch/worktree; nothing is reset or forced. |
-| `status` / `runs` / `logs <run>` | Ledger state, run history, and streamed events; `status` lists each configured agent (name, preset, keys, last run). For queue runs, `logs` also fetches the server-side trace (`GET /agent-runs/{id}/trace`) with the board key first and the agent key as fallback — agent keys get 403 (only agent managers or the run initiator may read a trace), so configure `apiKeys.board` to read traces locally. |
+| `status` / `runs` / `logs <run>` | Ledger state, run history, and streamed events; `status` lists each configured agent (name, preset, apiKey, last run). For queue runs, `logs` also fetches the server-side trace (`GET /agent-runs/{id}/trace`) with the personalApiKey first and the agent key as fallback — agent keys get 403 (only agent managers or the run initiator may read a trace), so set `personalApiKey` to read traces locally. |
 | `cancel <run>` | Set the cancel flag; the scheduler stops the run within ~2s and reports it. |
 | `gc [--force]` | Reap leases, clear stale records, prune old runs; `--force` removes clean worktrees and merged branches. |
 

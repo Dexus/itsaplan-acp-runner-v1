@@ -197,10 +197,10 @@ describe('doctor hardening checks', () => {
     });
     const instance = (raw['instances'] as Array<Record<string, unknown>>)[0]!;
     delete instance['agent'];
-    instance['apiKeys'] = { board: 'board-key' };
+    instance['personalApiKey'] = 'board-key';
     instance['agents'] = [
-      { name: 'claude-primary', preset: 'claude', apiKeys: { queue: 'q-a', chat: 'c-a' } },
-      { name: 'codex-reviewer', preset: 'codex', apiKeys: { queue: 'q-b' } },
+      { name: 'claude-primary', preset: 'claude', apiKey: 'q-a' },
+      { name: 'codex-reviewer', preset: 'codex', apiKey: 'q-b' },
     ];
     instance['intake'] = {
       queue: { enabled: true, concurrency: 1 },
@@ -213,19 +213,19 @@ describe('doctor hardening checks', () => {
     try {
       const envelope = await runDoctor(configPath);
       const checks = checksOf(envelope);
-      const queueA = checks.find((check) => check.name === 'api:test:claude-primary:queue');
+      const queueA = checks.find((check) => check.name === 'api:test:claude-primary');
       expect(queueA?.status).toBe('pass');
       expect(queueA?.detail).toContain('Agent A');
       expect(queueA?.detail).toContain('user-a');
-      const chatA = checks.find((check) => check.name === 'api:test:claude-primary:chat');
+      const chatA = checks.find((check) => check.name === 'api:test:claude-primary');
       expect(chatA?.status).toBe('pass');
-      const queueB = checks.find((check) => check.name === 'api:test:codex-reviewer:queue');
+      const queueB = checks.find((check) => check.name === 'api:test:codex-reviewer');
       expect(queueB?.status).toBe('pass');
       expect(queueB?.detail).toContain('user-b');
       // The codex agent has no chat key: no check for it.
       expect(checks.find((check) => check.name === 'api:test:codex-reviewer:chat')).toBeUndefined();
       // The instance-level board key keeps its own check.
-      expect(checks.find((check) => check.name === 'api:test:board')?.status).toBe('pass');
+      expect(checks.find((check) => check.name === 'api:test:personal')?.status).toBe('pass');
     } finally {
       await server.stop();
     }

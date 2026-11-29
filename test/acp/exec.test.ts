@@ -58,7 +58,6 @@ async function setupConfig(agentEnv: Record<string, string>): Promise<TestEnv> {
         url: 'http://127.0.0.1:9',
         project: 'APP',
         repo: repo.path,
-        apiKeys: { board: 'test-key' },
         agent: {
           preset: 'custom',
           command: process.execPath,

@@ -63,13 +63,13 @@ try {
         url: 'http://127.0.0.1:9',
         project: 'APP',
         repo,
-        apiKeys: { board: 'smoke-key' },
+        personalApiKey: 'smoke-key',
         intake: {
           queue: { enabled: false, concurrency: 1 },
           board: { enabled: false, columns: [], labels: [], intervalMs: 30000 },
           chat: { enabled: false },
         },
-        agent: { preset: 'claude', command: null, args: [], model: null, effort: null, env: {} },
+        agent: { preset: 'claude', command: null, args: [], model: null, effort: null, env: {}, apiKey: 'smoke-agent-key' },
         workspace: {
           provider: 'git',
           branchTemplate: 'itsaplan/{identifier}',

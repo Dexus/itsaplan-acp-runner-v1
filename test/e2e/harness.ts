@@ -57,9 +57,8 @@ export async function makeRemoteRepo(prefix = 'itsaplan-e2e-remote-'): Promise<R
 export interface HarnessAgentOptions {
   name: string;
   preset?: 'claude' | 'codex';
-  /** Agent-scoped queue key; required per agent when queue intake is on. */
-  queueKey?: string;
-  chatKey?: string;
+  /** The agent's API key (queue + chat); defaults to the harness agentKey. */
+  apiKey?: string;
   concurrency?: number;
   env?: Record<string, string>;
 }
@@ -76,8 +75,10 @@ export interface HarnessOptions {
   /** Instance-level intake.concurrency cap (total runs across all agents). */
   intakeConcurrency?: number;
   enable?: { queue?: boolean; board?: boolean; chat?: boolean };
-  /** Per-channel API key overrides; distinct keys enable fallback tests. */
-  apiKeys?: { queue?: string; board?: string; chat?: string };
+  /** Default agent API key (queue + chat) for entries without their own. */
+  agentKey?: string;
+  /** Instance personal key: board scanner, trace reads, worklog fallback. */
+  personalKey?: string;
   /**
    * Explicit agents array. When set, the instance uses per-agent entries
    * (per-agent queue/chat keys) instead of the single-agent shorthand.
@@ -118,11 +119,8 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
   const stateDir = options.stateDir ?? (await fs.mkdtemp(path.join(os.tmpdir(), 'itsaplan-e2e-state-')));
   const worktreeRoot = options.worktreeRoot ?? path.join(stateDir, 'worktrees');
   const enable = options.enable ?? { queue: true, board: false, chat: false };
-  const apiKey = 'e2e-key';
-  const keys = options.apiKeys ?? {};
-  const queueKey = keys.queue ?? (enable.queue ? apiKey : undefined);
-  const boardKey = keys.board ?? (enable.board ? apiKey : undefined);
-  const chatKey = keys.chat ?? (enable.chat ? apiKey : undefined);
+  const agentKey = options.agentKey ?? 'e2e-key';
+  const personalKey = options.personalKey ?? (enable.board ? 'e2e-key' : undefined);
 
   const raw = {
     stateDir,
@@ -134,10 +132,9 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
         project: 'APP',
         repo: options.repo ?? options.remote.clone,
         ...(options.machine ? { machine: options.machine } : {}),
+        ...(personalKey !== undefined ? { personalApiKey: personalKey } : {}),
         ...(options.agents
           ? {
-              // Board scanner key stays instance-level in multi-agent mode.
-              ...(boardKey !== undefined ? { apiKeys: { board: boardKey } } : {}),
               agents: options.agents.map((agent) => ({
                 name: agent.name,
                 preset: agent.preset ?? 'claude',
@@ -147,27 +144,10 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
                 effort: null,
                 concurrency: agent.concurrency ?? 1,
                 env: agent.env ?? {},
-                // Omit `apiKeys` entirely when the entry has no key of its
-                // own (an empty object is a config error by design).
-                ...(agent.queueKey === undefined && agent.chatKey === undefined
-                  ? {}
-                  : {
-                      apiKeys: {
-                        ...(agent.queueKey !== undefined ? { queue: agent.queueKey } : {}),
-                        ...(agent.chatKey !== undefined ? { chat: agent.chatKey } : {}),
-                      },
-                    }),
+                apiKey: agent.apiKey ?? agentKey,
               })),
             }
           : {
-              apiKeys: {
-                ...(queueKey !== undefined ? { queue: queueKey } : {}),
-                ...(boardKey !== undefined ? { board: boardKey } : {}),
-                ...(chatKey !== undefined ? { chat: chatKey } : {}),
-                ...(queueKey === undefined && boardKey === undefined && chatKey === undefined
-                  ? { board: apiKey }
-                  : {}),
-              },
               agent: {
                 preset: options.agentPreset ?? 'claude',
                 // The fake agent is a Node script: run it through process.execPath
@@ -177,6 +157,7 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
                 model: null,
                 effort: null,
                 env: options.agentEnv ?? {},
+                apiKey: agentKey,
               },
             }),
         intake: {

@@ -88,13 +88,11 @@ export function parseGlobalArgs(argv: string[]): GlobalOptions {
 function configSecrets(config: Config): string[] {
   const secrets: string[] = [];
   for (const instance of config.instances) {
-    for (const value of Object.values(instance.apiKeys)) {
-      if (typeof value === 'string' && value.length > 0) secrets.push(value);
+    if (typeof instance.personalApiKey === 'string' && instance.personalApiKey.length > 0) {
+      secrets.push(instance.personalApiKey);
     }
     for (const agent of instance.agents) {
-      for (const value of Object.values(agent.apiKeys)) {
-        if (typeof value === 'string' && value.length > 0) secrets.push(value);
-      }
+      if (typeof agent.apiKey === 'string' && agent.apiKey.length > 0) secrets.push(agent.apiKey);
       for (const value of Object.values(agent.env)) {
         if (typeof value === 'string' && value.length > 0) secrets.push(value);
       }

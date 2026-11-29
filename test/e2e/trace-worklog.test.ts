@@ -140,7 +140,8 @@ describe('e2e run trace and worklog parity', () => {
       remote,
       serverUrl: server.baseUrl,
       enable: { queue: true },
-      apiKeys: { queue: 'e2e-queue-key', board: 'e2e-board-key' },
+      agentKey: 'e2e-queue-key',
+      personalKey: 'e2e-board-key',
     });
     server.worklogAllowedKeys = ['e2e-board-key'];
     server.enqueueRun({ id: 'run_203', issueId: 11, issueIdentifier: 'APP-11' });
@@ -170,7 +171,7 @@ describe('e2e run trace and worklog parity', () => {
       remote,
       serverUrl: server.baseUrl,
       enable: { board: true },
-      apiKeys: { board: 'e2e-board-key' },
+      agentKey: 'e2e-agent-key', personalKey: 'e2e-board-key',
       columns: ['To Do'],
       anyAssignee: true,
     });

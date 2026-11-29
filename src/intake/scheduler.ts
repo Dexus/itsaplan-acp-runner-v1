@@ -358,15 +358,15 @@ export class Scheduler {
   }
 
   /**
-   * Resolve every agent's user id with `GET /me` on its queue key. A missing
-   * queue key or a failed lookup leaves the identity null: that agent never
-   * matches delegation (board claims fall to the first agent only in
-   * anyAssignee mode).
+   * Resolve every agent's user id with `GET /me` on its key. A missing key
+   * or a failed lookup leaves the identity null: that agent never matches
+   * delegation (board claims fall to the first agent only in anyAssignee
+   * mode).
    */
   private async resolveIdentities(runner: InstanceRunner): Promise<void> {
     await Promise.all(
       runner.agents.map(async (agent) => {
-        const apiKey = agent.agent.apiKeys.queue;
+        const apiKey = agent.agent.apiKey;
         if (apiKey === undefined) {
           runner.identities.set(agent.agentName, null);
           return;
@@ -473,33 +473,31 @@ export class Scheduler {
       signal: this.claimController.signal,
     };
 
-    // One board/personal key for the single scanner: instance-level first,
-    // then the first agent entry that carries one.
-    const boardKey =
-      instance.apiKeys.board ?? instance.agents.find((agent) => agent.apiKeys.board !== undefined)?.apiKeys.board;
+    // The single board scanner runs on the optional personal key.
+    const boardKey = instance.personalApiKey;
 
     if (instance.intake.board.enabled && boardKey === undefined) {
       throw new AppError(
-        `instance "${instance.name}" enables board intake but has no board api key` +
-          ' (apiKeys.board); fix itsaplan-acp.json or disable the intake',
+        `instance "${instance.name}" enables board intake but has no personalApiKey` +
+          '; fix itsaplan-acp.json or disable the intake',
         { code: 'config', details: { instance: instance.name } },
       );
     }
     if (instance.intake.queue.enabled) {
-      const missing = instance.agents.filter((agent) => agent.apiKeys.queue === undefined);
+      const missing = instance.agents.filter((agent) => agent.apiKey === undefined);
       if (missing.length > 0) {
         throw new AppError(
           `instance "${instance.name}" enables queue intake but agent(s) ` +
-            `${missing.map((agent) => agent.name).join(', ')} have no queue api key; ` +
+            `${missing.map((agent) => agent.name).join(', ')} have no apiKey; ` +
             'fix itsaplan-acp.json or disable the intake',
           { code: 'config', details: { instance: instance.name, missing: missing.length } },
         );
       }
     }
-    if (instance.intake.chat.enabled && !instance.agents.some((agent) => agent.apiKeys.chat !== undefined)) {
+    if (instance.intake.chat.enabled && !instance.agents.some((agent) => agent.apiKey !== undefined)) {
       throw new AppError(
-        `instance "${instance.name}" enables chat intake but no agent has a chat api key` +
-          ' (apiKeys.chat); fix itsaplan-acp.json or disable the intake',
+        `instance "${instance.name}" enables chat intake but no agent has an apiKey` +
+          '; fix itsaplan-acp.json or disable the intake',
         { code: 'config', details: { instance: instance.name } },
       );
     }
@@ -529,9 +527,9 @@ export class Scheduler {
         worklogClients,
         counts: { claimed: 0, started: 0, succeeded: 0, failed: 0, canceled: 0, dropped: 0 },
       };
-      if (instance.intake.queue.enabled && agent.apiKeys.queue !== undefined) {
+      if (instance.intake.queue.enabled && agent.apiKey !== undefined) {
         runner.queueIntake = createQueueIntake(
-          { ...baseContext, apiKey: agent.apiKeys.queue },
+          { ...baseContext, apiKey: agent.apiKey },
           {
             logger: agentLogger,
             ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
@@ -540,9 +538,9 @@ export class Scheduler {
           },
         );
       }
-      if (instance.intake.chat.enabled && agent.apiKeys.chat !== undefined) {
+      if (instance.intake.chat.enabled && agent.apiKey !== undefined) {
         runner.chatIntake = createChatIntake(
-          { ...baseContext, apiKey: agent.apiKeys.chat },
+          { ...baseContext, apiKey: agent.apiKey },
           {
             logger: agentLogger,
             agent: agent.name,
@@ -580,7 +578,7 @@ export class Scheduler {
       sessions,
       client: new TrackerClient({
         baseUrl: instance.url,
-        apiKey: boardKey ?? instance.agents[0]?.apiKeys.queue ?? instance.agents[0]?.apiKeys.chat ?? '',
+        apiKey: boardKey ?? instance.agents[0]?.apiKey ?? '',
         ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
       }),
     };
@@ -1302,8 +1300,8 @@ export class Scheduler {
       startedAt,
       endedAt,
     });
-    const primary = task.source === 'queue' ? runner.agent.apiKeys.queue : instanceRunner.boardKey;
-    const fallback = task.source === 'queue' ? instanceRunner.boardKey : runner.agent.apiKeys.queue;
+    const primary = task.source === 'queue' ? runner.agent.apiKey : instanceRunner.boardKey;
+    const fallback = task.source === 'queue' ? instanceRunner.boardKey : runner.agent.apiKey;
     try {
       await this.sendWorklog(runner, issueId, entry, primary!);
       log.info('worklog posted', { issueId, minutes: entry.minutes, spentOn: entry.spentOn });

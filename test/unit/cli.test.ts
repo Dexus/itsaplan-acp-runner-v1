@@ -177,10 +177,10 @@ describe('CLI', () => {
     });
     const instance = (raw.instances as Array<Record<string, unknown>>)[0]!;
     delete instance['agent'];
-    instance['apiKeys'] = { board: 'board-key' };
+    instance['personalApiKey'] = 'board-key';
     instance['agents'] = [
-      { name: 'claude-primary', preset: 'claude', apiKeys: { queue: 'q-a', chat: 'c-a' } },
-      { name: 'codex-reviewer', preset: 'codex', apiKeys: { queue: 'q-b' } },
+      { name: 'claude-primary', preset: 'claude', apiKey: 'q-a' },
+      { name: 'codex-reviewer', preset: 'codex', apiKey: 'q-b' },
     ];
     // The queue intake defaults on and both agents carry queue keys, so the
     // config is valid.
@@ -190,8 +190,8 @@ describe('CLI', () => {
     const captureIo = capture(dir);
     expect(await main(['status', '--config', configPath], captureIo.io)).toBe(0);
     const out = captureIo.stdout();
-    expect(out).toContain('agent test/claude-primary: preset=claude keys=queue,chat last-run=none');
-    expect(out).toContain('agent test/codex-reviewer: preset=codex keys=queue last-run=none');
+    expect(out).toContain('agent test/claude-primary: preset=claude apiKey=yes last-run=none');
+    expect(out).toContain('agent test/codex-reviewer: preset=codex apiKey=yes last-run=none');
 
     // After a ledger run by one agent, only its line gains a last run.
     const ledger = new Ledger(path.join(stateDir, 'ledger.db'));
@@ -233,7 +233,7 @@ describe('CLI', () => {
     expect(envelope.ok).toBe(false);
     expect(envelope.error.code).toBe('config');
     expect(envelope.error.message).toContain('queue');
-    expect(envelope.error.message).toContain('api key');
+    expect(envelope.error.message).toContain('apiKey');
     expect(envelope.error.message).toContain('claude');
   });
 

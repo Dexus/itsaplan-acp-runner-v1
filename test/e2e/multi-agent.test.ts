@@ -47,13 +47,13 @@ describe('e2e multi-agent delegation', () => {
         {
           name: 'claude-primary',
           preset: 'claude',
-          queueKey: 'key-a',
+          apiKey: 'key-a',
           env: { FAKE_ACP_SESSION_ID: 'sess-agent-a' },
         },
         {
           name: 'codex-reviewer',
           preset: 'codex',
-          queueKey: 'key-b',
+          apiKey: 'key-b',
           env: { FAKE_ACP_SESSION_ID: 'sess-agent-b' },
         },
       ],
@@ -110,7 +110,7 @@ describe('e2e multi-agent delegation', () => {
     expect(server.queueResultKeys.get('run_c')).toBe('key-b');
   });
 
-  it('chat messages are claimed only by the agent holding the chat key', async () => {
+  it('chat messages are claimed only by the agent whose key the message is for', async () => {
     server.meByKey.set('key-a', { id: 'user-a', name: 'Agent A' });
     server.meByKey.set('key-b', { id: 'user-b', name: 'Agent B' });
     harness = await buildHarness({
@@ -120,14 +120,13 @@ describe('e2e multi-agent delegation', () => {
       agents: [
         {
           name: 'claude-primary',
-          queueKey: 'key-a',
-          chatKey: 'chat-a',
+          apiKey: 'key-a',
           env: { FAKE_ACP_SESSION_ID: 'sess-agent-a' },
         },
-        { name: 'codex-reviewer', queueKey: 'key-b' },
+        { name: 'codex-reviewer', apiKey: 'key-b' },
       ],
     });
-    server.enqueueChatMessage({ id: 501, threadId: 'thread-1', apiKey: 'chat-a' });
+    server.enqueueChatMessage({ id: 501, threadId: 'thread-1', apiKey: 'key-a' });
 
     const summary = await harness.runOnce();
     expect(summary.instances[0]!.counts.claimed).toBe(1);
@@ -168,10 +167,10 @@ describe('e2e multi-agent delegation', () => {
         remote: boardRemote,
         serverUrl: server.baseUrl,
         enable: { queue: true, board: true },
-        apiKeys: { board: 'board-key' },
+        personalKey: 'board-key',
         agents: [
-          { name: 'claude-primary', queueKey: 'key-a', env: { FAKE_ACP_SESSION_ID: 'sess-agent-a' } },
-          { name: 'codex-reviewer', queueKey: 'key-b', env: { FAKE_ACP_SESSION_ID: 'sess-agent-b' } },
+          { name: 'claude-primary', apiKey: 'key-a', env: { FAKE_ACP_SESSION_ID: 'sess-agent-a' } },
+          { name: 'codex-reviewer', apiKey: 'key-b', env: { FAKE_ACP_SESSION_ID: 'sess-agent-b' } },
         ],
       });
       delegatedIssues();
@@ -202,9 +201,9 @@ describe('e2e multi-agent delegation', () => {
         remote: boardRemote,
         serverUrl: server.baseUrl,
         enable: { queue: true, board: true },
-        apiKeys: { board: 'board-key' },
+        personalKey: 'board-key',
         // Only agent A is configured; issue 12 is delegated to user-b.
-        agents: [{ name: 'claude-primary', queueKey: 'key-a', env: { FAKE_ACP_SESSION_ID: 'sess-agent-a' } }],
+        agents: [{ name: 'claude-primary', apiKey: 'key-a', env: { FAKE_ACP_SESSION_ID: 'sess-agent-a' } }],
       });
       delegatedIssues();
 
@@ -225,11 +224,11 @@ describe('e2e multi-agent delegation', () => {
         remote: boardRemote,
         serverUrl: server.baseUrl,
         enable: { queue: true, board: true },
-        apiKeys: { board: 'board-key' },
+        personalKey: 'board-key',
         anyAssignee: true,
         agents: [
-          { name: 'claude-primary', queueKey: 'key-a', env: { FAKE_ACP_SESSION_ID: 'sess-agent-a' } },
-          { name: 'codex-reviewer', queueKey: 'key-b', env: { FAKE_ACP_SESSION_ID: 'sess-agent-b' } },
+          { name: 'claude-primary', apiKey: 'key-a', env: { FAKE_ACP_SESSION_ID: 'sess-agent-a' } },
+          { name: 'codex-reviewer', apiKey: 'key-b', env: { FAKE_ACP_SESSION_ID: 'sess-agent-b' } },
         ],
       });
       delegatedIssues();

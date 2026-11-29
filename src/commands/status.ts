@@ -45,8 +45,7 @@ async function statusCommand(args: string[], context: CommandContext): Promise<C
     instance.agents.map((agent) => ({
       name: agent.name,
       preset: agent.preset,
-      queueKey: agent.apiKeys.queue !== undefined,
-      chatKey: agent.apiKeys.chat !== undefined,
+      apiKey: agent.apiKey !== undefined,
       lastRun: lastRunForAgent(context, instance.name, agent.name),
     })),
   );
@@ -83,12 +82,11 @@ async function statusCommand(args: string[], context: CommandContext): Promise<C
   ];
   config.instances.forEach((instance, index) => {
     for (const agent of agentStatus[index]!) {
-      const keys = [agent.queueKey ? 'queue' : null, agent.chatKey ? 'chat' : null].filter(Boolean).join(',');
       const lastRun = agent.lastRun
         ? `${agent.lastRun.status}${agent.lastRun.endedAt !== null ? ` @ ${new Date(agent.lastRun.endedAt).toISOString()}` : ''}`
         : 'none';
       lines.push(
-        `agent ${instance.name}/${agent.name}: preset=${agent.preset} keys=${keys || 'none'} last-run=${lastRun}`,
+        `agent ${instance.name}/${agent.name}: preset=${agent.preset} apiKey=${agent.apiKey ? 'yes' : 'no'} last-run=${lastRun}`,
       );
     }
   });

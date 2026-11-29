@@ -62,10 +62,8 @@ describe('logs server trace', () => {
     const raw = buildTestConfig({ name: 'work', url: 'https://itsaplan.test' });
     const instance = (raw.instances as Record<string, unknown>[])[0]!;
     delete instance['agent'];
-    instance['agents'] = [
-      { name: 'claude-primary', preset: 'claude', apiKeys: { queue: 'agent-key' } },
-    ];
-    (instance['apiKeys'] as Record<string, unknown>)['board'] = 'board-key';
+    instance['agents'] = [{ name: 'claude-primary', preset: 'claude', apiKey: 'agent-key' }];
+    instance['personalApiKey'] = 'board-key';
     ledger.createRun({
       id: '273',
       issueRef: 'work/APP:1',

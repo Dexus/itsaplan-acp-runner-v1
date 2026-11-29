@@ -31,7 +31,6 @@ describe('config schema', () => {
     expect(instances.items?.$ref).toBe('#/definitions/instance');
     const definitions = schema['definitions'] as Record<string, Record<string, unknown>>;
     for (const key of [
-      'apiKeys',
       'intake',
       'agent',
       'workspace',
@@ -57,13 +56,12 @@ describe('config schema', () => {
 
     const config = await loadConfig(configPath, {
       cwd: dir,
-      env: { ITSAPLAN_API_KEY: 'sk-chat', ITSAPLAN_QUEUE_KEY: 'sk-queue' },
+      env: { ITSAPLAN_AGENT_KEY: 'sk-agent' },
       home: dir,
     });
     expect(config.instances).toHaveLength(1);
     expect(config.instances[0]!.name).toBe('work');
-    expect(config.instances[0]!.agents[0]!.apiKeys.queue).toBe('sk-queue');
-    expect(config.instances[0]!.agents[0]!.apiKeys.chat).toBe('sk-chat');
+    expect(config.instances[0]!.agents[0]!.apiKey).toBe('sk-agent');
     expect(config.instances[0]!.workspace.branchTemplate).toBe('itsaplan/{identifier}');
   });
 });

@@ -108,8 +108,8 @@ describe('e2e instance-level concurrency cap', () => {
       enable: { queue: true },
       intakeConcurrency,
       agents: [
-        { name: 'claude-primary', preset: 'claude', queueKey: 'key-a', env: { FAKE_ACP_SESSION_ID: 'cap-a' } },
-        { name: 'codex-reviewer', preset: 'codex', queueKey: 'key-b', env: { FAKE_ACP_SESSION_ID: 'cap-b' } },
+        { name: 'claude-primary', preset: 'claude', apiKey: 'key-a', env: { FAKE_ACP_SESSION_ID: 'cap-a' } },
+        { name: 'codex-reviewer', preset: 'codex', apiKey: 'key-b', env: { FAKE_ACP_SESSION_ID: 'cap-b' } },
       ],
     });
   }

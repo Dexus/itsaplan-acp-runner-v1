@@ -114,7 +114,7 @@ export function buildTestConfig(options: TestConfigOptions): Record<string, unkn
         url: options.url ?? 'http://127.0.0.1:9',
         project: options.project ?? 'APP',
         repo: options.repo ?? '/tmp/repo',
-        apiKeys: { board: options.apiKey ?? 'test-key' },
+        personalApiKey: options.apiKey ?? 'test-key',
         agent: { preset: 'claude' },
         workspace: {
           provider: 'git',
