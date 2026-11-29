@@ -305,10 +305,24 @@ function unverifiableShell(command: string): string | null {
   return null;
 }
 
-/** The word that runs a segment, looking past the `builtin` and `command` wrappers. */
+/** Words a shell accepts before the command word: wrappers, keywords, and `NAME=value` assignments. */
+const COMMAND_PREFIXES = new Set([
+  'builtin', 'command', 'exec', 'env', 'nohup', 'time', '!', '{', '(',
+  'if', 'then', 'elif', 'else', 'while', 'until', 'do',
+]);
+
+/**
+ * The word that runs a segment: skip every prefix the shell accepts before it.
+ * No command word starts with `-`, so wrapper options (`env -i`) are skipped too.
+ */
 function commandWord(argv: string[]): string | undefined {
-  const first = argv[0];
-  return first === 'builtin' || first === 'command' ? argv[1] : first;
+  let index = 0;
+  while (index < argv.length) {
+    const word = argv[index]!;
+    if (!(COMMAND_PREFIXES.has(word) || word.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(word))) break;
+    index += 1;
+  }
+  return argv[index];
 }
 
 const SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);

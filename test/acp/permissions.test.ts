@@ -630,3 +630,42 @@ describe('workspace policy review follow-ups', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 });
+
+describe('cd word detection past shell prefixes', () => {
+  it('denies a directory change behind an assignment, keyword or wrapper', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    for (const command of [
+      'FOO=1 cd ..',
+      'FOO=1 BAR=2 cd src',
+      'time cd src',
+      'nohup cd src',
+      'exec cd src',
+      '! cd src',
+      'if cd src; then pnpm test; fi',
+      '{ cd src; }',
+      'env -i cd src',
+      'command -p cd src',
+    ]) {
+      const decision = await decide(workspace, root, {
+        title: `Bash command: ${command}`,
+        kind: 'execute',
+        rawInput: { command },
+      });
+      expect(decision.outcome, command).toBe('deny');
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('allows cd-like words that are arguments, and prefixed ordinary commands', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    for (const command of ['FOO=cd echo x', 'time pnpm test', 'env FOO=1 pnpm test', 'echo cd']) {
+      const decision = await decide(workspace, root, {
+        title: `Bash command: ${command}`,
+        kind: 'execute',
+        rawInput: { command },
+      });
+      expect(decision.outcome, command).toBe('allow');
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+});
