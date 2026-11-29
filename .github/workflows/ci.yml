@@ -73,9 +73,11 @@ jobs:
         run: |
           npm pack --dry-run > pack.txt 2>&1
           cat pack.txt
+          # -F: literal match. Unescaped, 'ledger.db' would regex-match the
+          # compiled 'dist/ledger/db.js' module path via the wildcard dot.
           for expect in 'dist/cli.js' 'schema/itsaplan-acp.schema.json' 'docs/security.md' 'README.md' 'CHANGELOG.md' 'LICENSE'; do
-            grep -q "$expect" pack.txt || { echo "package is missing $expect"; exit 1; }
+            grep -qF "$expect" pack.txt || { echo "package is missing $expect"; exit 1; }
           done
           for reject in 'test/' 'node_modules' 'ledger.db' 'runner.log' 'dist/bin'; do
-            if grep -q "$reject" pack.txt; then echo "package must not include $reject"; exit 1; fi
+            if grep -qF "$reject" pack.txt; then echo "package must not include $reject"; exit 1; fi
           done

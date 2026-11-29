@@ -24,11 +24,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/itsaplan/itsapan-acp-runner.git"
+    "url": "git+https://github.com/Dexus/itsaplan-acp-runner-v1.git"
   },
-  "homepage": "https://github.com/itsaplan/itsapan-acp-runner#readme",
+  "homepage": "https://github.com/Dexus/itsaplan-acp-runner-v1#readme",
   "bugs": {
-    "url": "https://github.com/itsaplan/itsapan-acp-runner/issues"
+    "url": "https://github.com/Dexus/itsaplan-acp-runner-v1/issues"
   },
   "keywords": [
     "itsaplan",

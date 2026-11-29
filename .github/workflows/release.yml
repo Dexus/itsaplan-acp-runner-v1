@@ -39,6 +39,18 @@ jobs:
         with:
           bun-version: latest
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # bun build resolves @agentclientprotocol/sdk from node_modules; without
+      # an install the compile fails with "Could not resolve".
+      - name: Enable corepack / pnpm
+        run: corepack enable && pnpm --version
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
       - name: Compile single-file binary
         run: |
           mkdir -p "dist/bin/${{ matrix.target }}"
@@ -87,6 +99,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+
+      # The smoke script compiles with bun, which resolves
+      # @agentclientprotocol/sdk from node_modules.
+      - name: Enable corepack / pnpm
+        run: corepack enable && pnpm --version
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       # Compiles the host binary and smokes --help, doctor --json with a temp
       # config, branch in a temp repo, and the no-config envelope.
