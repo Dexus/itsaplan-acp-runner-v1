@@ -18,6 +18,14 @@ async function stateDir(): Promise<string> {
 }
 
 describe('StateLock', () => {
+  it('explains how to recover an unreadable lock', async () => {
+    const lock = new StateLock(await stateDir());
+    await fs.writeFile(lock.path, '');
+    await expect(lock.acquire()).rejects.toThrow(
+      `runner lock at ${lock.path} is unreadable; if no runner is active, delete the file and start again`,
+    );
+  });
+
   it.each(['', '{"pid":', 'null'])('does not reclaim an unreadable lock (%j), even when old', async (contents) => {
     const dir = await stateDir();
     const file = path.join(dir, 'runner.lock');
@@ -75,7 +83,9 @@ describe('StateLock', () => {
       'utf8',
     );
     const lock = new StateLock(dir);
-    await expect(lock.acquire()).rejects.toBeInstanceOf(LockError);
+    const acquisition = lock.acquire();
+    await expect(acquisition).rejects.toBeInstanceOf(LockError);
+    await expect(acquisition).rejects.toThrow(`another runner is active (pid ${process.ppid}) for ${dir}`);
   });
 
   it('reclaims a stale lock', async () => {

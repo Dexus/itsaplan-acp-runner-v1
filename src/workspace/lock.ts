@@ -121,7 +121,9 @@ export class StateLock {
             continue;
           }
           throw new LockError(
-            `another runner is active (pid ${existing?.pid ?? 'unknown'}) for ${path.dirname(this.path)}`,
+            existing === null
+              ? `runner lock at ${this.path} is unreadable; if no runner is active, delete the file and start again`
+              : `another runner is active (pid ${existing.pid}) for ${path.dirname(this.path)}`,
             { path: this.path, pid: existing?.pid ?? null },
           );
         }

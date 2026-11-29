@@ -5,7 +5,8 @@
 ### Runtime correctness wave from the second audits
 
 - Publish complete state locks atomically; unreadable locks are never reclaimed
-  automatically. Worktree paths use their real filesystem path for leases and cleanup.
+  automatically and their error explains how to recover after checking for an active
+  runner. Worktree paths use their real filesystem path for leases and cleanup.
 - Queue delivery ids include the claimed attempt, isolating active tasks, trace
   state and result files; each report retains its own attempt fence. Legacy run ids
   still work with `cancel` and `logs`.
