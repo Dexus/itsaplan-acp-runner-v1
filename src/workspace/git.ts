@@ -1,11 +1,9 @@
-import { spawn } from 'node:child_process';
-
 export interface GitOptions {
   signal?: AbortSignal;
   cwd?: string;
   timeoutMs?: number;
   maxBuffer?: number;
-  env?: NodeJS.ProcessEnv;
+  env?: Record<string, string | undefined>;
 }
 
 export interface GitRawResult {
@@ -36,7 +34,7 @@ export class GitError extends Error {
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_BUFFER = 32 * 1024 * 1024;
 
-function gitEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+function gitEnv(extra?: Record<string, string | undefined>): Record<string, string | undefined> {
   return {
     ...process.env,
     GIT_TERMINAL_PROMPT: '0',
@@ -46,57 +44,108 @@ function gitEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 }
 
 /** Run git and return the raw result; never rejects for a non-zero exit. */
-export function gitTry(args: string[], options: GitOptions = {}): Promise<GitRawResult> {
-  return new Promise((resolve, reject) => {
-    options.signal?.throwIfAborted();
-    const child = spawn('git', args, {
+export async function gitTry(args: string[], options: GitOptions = {}): Promise<GitRawResult> {
+  options.signal?.throwIfAborted();
+  // Bun.spawn resolves executables through the parent's PATH, not `env.PATH`;
+  // resolve git ourselves against the caller's PATH.
+  const gitPath = Bun.which('git', { PATH: options.env?.PATH ?? process.env.PATH });
+  if (gitPath === null) {
+    return { stdout: '', stderr: 'spawn git ENOENT', code: 1 };
+  }
+
+  let stdout = '';
+  let stderr = '';
+  let failure = '';
+  let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let stdoutReader: { cancel(): Promise<void> } | undefined;
+  let stderrReader: { cancel(): Promise<void> } | undefined;
+  let drained: Promise<unknown> = Promise.resolve();
+
+  // Kill the git process group too: fetch/push can leave a transport child holding pipes.
+  const abort = (): void => {
+    failure ||= 'git aborted';
+    if (proc === undefined) return;
+    if (process.platform !== 'win32') {
+      try { process.kill(-proc.pid, 'SIGKILL'); } catch { try { proc.kill('SIGKILL'); } catch { /* Already exited. */ } }
+    } else {
+      proc.kill('SIGKILL');
+    }
+  };
+
+  try {
+    proc = Bun.spawn([gitPath, ...args], {
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
       cwd: options.cwd,
       env: gitEnv(options.env),
       windowsHide: true,
       detached: process.platform !== 'win32',
-      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    let stdout = '';
-    let stderr = '';
-    let failure = '';
-    // Kill the git process group too: fetch/push can leave a transport child holding pipes.
-    const abort = (): void => {
-      failure ||= 'git aborted';
-      if (process.platform !== 'win32' && child.pid !== undefined) {
-        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Already exited. */ }
-      } else {
-        child.kill('SIGKILL');
-      }
-    };
-    const timer = setTimeout(() => {
-      failure = 'git timed out';
-      abort();
-    }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-    const maxBuffer = options.maxBuffer ?? DEFAULT_MAX_BUFFER;
-    for (const [name, stream] of [['stdout', child.stdout], ['stderr', child.stderr]] as const) {
-      let bytes = 0;
-      stream.setEncoding('utf8');
-      stream.on('data', (chunk: string) => {
-        bytes += Buffer.byteLength(chunk);
-        if (bytes > maxBuffer) {
-          failure = `git ${name} maxBuffer exceeded`;
-          abort();
-        } else if (name === 'stdout') stdout += chunk;
-        else stderr += chunk;
-      });
+  } catch (error) {
+    // Bun.spawn throws synchronously on ENOENT/EACCES.
+    failure = error instanceof Error ? error.message : String(error);
+  }
+
+  try {
+    if (proc !== undefined) {
+      timer = setTimeout(() => {
+        failure = 'git timed out';
+        abort();
+      }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+      const maxBuffer = options.maxBuffer ?? DEFAULT_MAX_BUFFER;
+      options.signal?.addEventListener('abort', abort, { once: true });
+
+      const outReader = proc.stdout.getReader();
+      const errReader = proc.stderr.getReader();
+      stdoutReader = outReader;
+      stderrReader = errReader;
+
+      const readPipe = async (name: 'stdout' | 'stderr', reader: typeof outReader): Promise<void> => {
+        let bytes = 0;
+        const decoder = new TextDecoder();
+        const append = (chunk: string): void => {
+          if (name === 'stdout') stdout += chunk;
+          else stderr += chunk;
+        };
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          bytes += value.byteLength;
+          if (bytes > maxBuffer) {
+            failure = `git ${name} maxBuffer exceeded`;
+            abort();
+          } else {
+            append(decoder.decode(value, { stream: true }));
+          }
+        }
+        if (bytes <= maxBuffer) append(decoder.decode());
+      };
+
+      drained = Promise.allSettled([readPipe('stdout', outReader), readPipe('stderr', errReader)]);
+
+      await proc.exited;
     }
-    child.on('error', (error) => { failure = error.message; });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      options.signal?.removeEventListener('abort', abort);
-      if (options.signal?.aborted) {
-        reject(options.signal.reason);
-        return;
-      }
-      resolve({ stdout, stderr: stderr || failure, code: failure ? (code || 1) : (code ?? 1) });
-    });
-    options.signal?.addEventListener('abort', abort, { once: true });
-  });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    options.signal?.removeEventListener('abort', abort);
+    // Cancel both readers so a lingering transport child cannot hold the promise.
+    await Promise.allSettled([
+      stdoutReader?.cancel() ?? Promise.resolve(),
+      stderrReader?.cancel() ?? Promise.resolve(),
+    ]);
+    await drained;
+  }
+
+  if (options.signal?.aborted) {
+    throw options.signal.reason;
+  }
+  return {
+    stdout,
+    stderr: stderr || failure,
+    code: failure ? (proc?.exitCode || 1) : (proc?.exitCode ?? 1),
+  };
 }
 
 /** Run git, trimming surrounding whitespace, and throw GitError on failure. */
