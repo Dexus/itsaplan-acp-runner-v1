@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+### Security wave from the three audits (sandbox, redaction, gc, exec leases)
+
+- Permission policy: command tokens the policy cannot resolve — a leading
+  `~`, `$`, or a backtick — are denied in `workspace` and `strict` modes;
+  the agent's shell would expand them to a path the containment check never
+  saw (`cat ~/.ssh/id_rsa`). Compound commands are split on `&&`/`||`/`;`/`|`
+  with every segment analyzed, `-C`/`-c` git wrappers are skipped before the
+  subcommand match, and force refspecs (`git push origin +main`) plus remote
+  deletes (`git push --delete`, `git push origin :branch`) joined the
+  destructive list.
+- Agent child processes inherit only an allowlisted environment
+  (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `LANG`, `LC_*`, `TZ`,
+  `TMPDIR`, Windows basics) plus the configured `agent.env` and task
+  variables — the operator's other secrets no longer reach the agent.
+- Server-bound payloads are redacted with the full configured secret set
+  (every agent `apiKey`, `personalApiKey`, all `agent.env` values): queue and
+  chat event batches, results, and errors, plus CLI output and `--json`
+  envelopes. Streamed message text uses a hold-back gate so a secret split
+  across two chunks is never sent in reassemblable pieces.
+- The agent-written result file is read with `lstat` first: symlinks and
+  files over 1 MiB are rejected.
+- `gc` skips worktrees a live run holds an `issue:`/`worktree:` lease on,
+  refuses to remove worktrees with gitignored files (printing the `!!`
+  entries), and pages through every issue row instead of the first 100.
+- `exec` now holds the issue and worktree leases for the whole backend run
+  (owned by the run id, renewed every 20s, released in `finally`), so it
+  waits for — and cannot collide with — the scheduler on the same issue.
+- The `npx` preset fallbacks are pinned to exact versions
+  (`@agentclientprotocol/claude-agent-acp@0.113.0`,
+  `@agentclientprotocol/codex-acp@2.12.1`); set `agent.command` to override.
+
 ### Run trace and worklog parity with `@itsaplan/runner`
 
 - Queue runs claimed with `traceEvents: true` now stream AG-UI event batches

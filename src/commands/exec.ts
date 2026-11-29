@@ -2,6 +2,10 @@ import path from 'node:path';
 import { expandHome, identifierIssueRef, projectRef, type AgentConfig, type InstanceConfig } from '../config/schema.js';
 import { AcpSessionStore } from '../acp/sessions.js';
 import { agentFromOverride, resolvePreset } from '../acp/presets.js';
+import {
+  DEFAULT_LEASE_TTL_MS,
+  LEASE_RENEW_INTERVAL_MS,
+} from '../ledger/db.js';
 
 /**
  * Resolve `--agent`: a configured `agents[]` entry name wins (so multi-agent
@@ -20,7 +24,7 @@ export function resolveAgentSelection(
 }
 import { AcpBackend, ledgerHandoff } from '../backends/acp.js';
 import type { RunOutcome, RunTask } from '../backends/types.js';
-import { WorkspaceManager } from '../workspace/worktree.js';
+import { WorkspaceManager, type EnsureResult } from '../workspace/worktree.js';
 import { UsageError, toAppError } from '../util/errors.js';
 import { booleanFlag, parseFlags, stringFlag } from './args.js';
 import { requireInstance, requireLedger, type CommandContext, type CommandDefinition, type CommandResult } from './context.js';
@@ -84,13 +88,10 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
 
   const ref = projectRef(instance.name, instance.project);
   const issueRef = identifierIssueRef(instance.name, instance.project, identifier.trim());
-  const workspace = await manager.ensure({
-    instanceName: instance.name,
-    projectRef: ref,
-    issueId: null,
-    identifier: identifier.trim(),
-  });
 
+  // The run row is created before the workspace so its id can own the issue
+  // lease for the whole run, exactly like a scheduler claim; the backend
+  // below executes with both leases held.
   const attempt = ledger.listRuns({ issueRef, limit: 1000 }).length + 1;
   const run = ledger.createRun({
     issueRef,
@@ -98,14 +99,31 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
     trigger: 'exec',
     agent: agentName,
     attempt,
-    status: 'running',
-    workspacePath: workspace.path,
-    branch: workspace.branch,
+    status: 'pending',
   });
   logger.info('created run', { runId: run.id, issueRef, agent: agentName, attempt });
 
   const sessions = new AcpSessionStore(ledger);
   const priorSessionId = sessions.issueSession(issueRef, agentName);
+
+  let workspace: EnsureResult;
+  try {
+    workspace = await manager.ensure(
+      {
+        instanceName: instance.name,
+        projectRef: ref,
+        issueId: null,
+        identifier: identifier.trim(),
+      },
+      { leaseOwner: run.id },
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    logger.error('workspace ensure failed', { runId: run.id, issueRef, error: message });
+    ledger.updateRun(run.id, { status: 'failed', endedAt: Date.now(), error: message });
+    ledger.releaseLease(`issue:${issueRef}`, run.id);
+    throw error;
+  }
 
   const userPrompt = stringFlag(parsed, 'prompt')?.trim();
   const task: RunTask = {
@@ -133,7 +151,6 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
     context.stderr.write('\ncanceling agent run (ctrl-c again to force)...\n');
     controller.abort();
   };
-  process.once('SIGINT', onInterrupt);
 
   const backend = new AcpBackend({
     agent: agentConfig,
@@ -146,56 +163,89 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
 
   const printEvents = !context.json && (booleanFlag(parsed, 'print-events') || (context.stderr as { isTTY?: boolean }).isTTY === true);
   let outcome: RunOutcome;
-  try {
-    outcome = await backend.run({
-      task,
-      workspace: {
-        path: workspace.path,
-        branch: workspace.branch,
-        base: workspace.base,
-        created: workspace.created,
-        pushed: false,
-      },
-      ...(priorSessionId === null ? {} : { priorSessionId }),
-      signal: controller.signal,
-      onEvent: (event) => {
-        ledger.appendEvent(run.id, event.type, event);
-        if (!printEvents) return;
-        switch (event.type) {
-          case 'message':
-            context.stderr.write(event.text);
-            break;
-          case 'tool_call':
-            context.stderr.write(`\n[tool] ${event.title ?? event.toolCallId}\n`);
-            break;
-          case 'tool_result':
-            if (event.status !== undefined) {
-              context.stderr.write(`\n[tool ${event.status}] ${event.title ?? event.toolCallId}\n`);
-            }
-            break;
-          case 'error':
-            context.stderr.write(`\n[error] ${event.text ?? ''}\n`);
-            break;
-          default:
-            break;
-        }
-      },
-    });
-  } catch (error) {
-    const appError = toAppError(error);
-    logger.error('agent run failed', { runId: run.id, error: appError.message });
+  const worktreeResource = `worktree:${workspace.path}`;
+  if (!ledger.acquireLease(worktreeResource, run.id, { ttlMs: DEFAULT_LEASE_TTL_MS })) {
+    // Mirror the scheduler: a busy worktree lease fails the run, it never
+    // waits or collides with the daemon on the same checkout.
     outcome = {
       status: 'failed',
-      summary: appError.message,
+      summary: `the worktree ${workspace.path} is leased by another run`,
       checks: [],
       prs: [],
       commits: [],
-      error: appError.message,
+      error: 'worktree lease busy',
     };
-    ledger.appendEvent(run.id, 'error', { text: appError.message, at: Date.now() });
-  } finally {
-    process.removeListener('SIGINT', onInterrupt);
+    logger.warn('worktree lease busy', { runId: run.id, path: workspace.path });
+    ledger.appendEvent(run.id, 'error', { text: 'worktree lease busy', at: Date.now() });
+  } else {
+    process.once('SIGINT', onInterrupt);
+    ledger.updateRun(run.id, {
+      status: 'running',
+      startedAt: Date.now(),
+      workspacePath: workspace.path,
+      branch: workspace.branch,
+    });
+    // Hold both leases through a long agent run (mirrors the scheduler's
+    // renew-every-20s against the 60s TTL).
+    const renewTimer = setInterval(() => {
+      ledger.renewLease(`issue:${issueRef}`, run.id, { ttlMs: DEFAULT_LEASE_TTL_MS });
+      ledger.renewLease(worktreeResource, run.id, { ttlMs: DEFAULT_LEASE_TTL_MS });
+    }, LEASE_RENEW_INTERVAL_MS);
+    renewTimer.unref?.();
+    try {
+      outcome = await backend.run({
+        task,
+        workspace: {
+          path: workspace.path,
+          branch: workspace.branch,
+          base: workspace.base,
+          created: workspace.created,
+          pushed: false,
+        },
+        ...(priorSessionId === null ? {} : { priorSessionId }),
+        signal: controller.signal,
+        onEvent: (event) => {
+          ledger.appendEvent(run.id, event.type, event);
+          if (!printEvents) return;
+          switch (event.type) {
+            case 'message':
+              context.stderr.write(event.text);
+              break;
+            case 'tool_call':
+              context.stderr.write(`\n[tool] ${event.title ?? event.toolCallId}\n`);
+              break;
+            case 'tool_result':
+              if (event.status !== undefined) {
+                context.stderr.write(`\n[tool ${event.status}] ${event.title ?? event.toolCallId}\n`);
+              }
+              break;
+            case 'error':
+              context.stderr.write(`\n[error] ${event.text ?? ''}\n`);
+              break;
+            default:
+              break;
+          }
+        },
+      });
+    } catch (error) {
+      const appError = toAppError(error);
+      logger.error('agent run failed', { runId: run.id, error: appError.message });
+      outcome = {
+        status: 'failed',
+        summary: appError.message,
+        checks: [],
+        prs: [],
+        commits: [],
+        error: appError.message,
+      };
+      ledger.appendEvent(run.id, 'error', { text: appError.message, at: Date.now() });
+    } finally {
+      clearInterval(renewTimer);
+      ledger.releaseLease(worktreeResource, run.id);
+      process.removeListener('SIGINT', onInterrupt);
+    }
   }
+  ledger.releaseLease(`issue:${issueRef}`, run.id);
 
   if (printEvents) context.stderr.write('\n');
 

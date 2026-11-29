@@ -46,16 +46,16 @@ describe('resolvePreset', () => {
     } satisfies AcpPreset);
   });
 
-  it('falls back to npx when the local binary is missing', async () => {
+  it('falls back to pinned npx packages when the local binary is missing', async () => {
     const preset = await resolvePreset(agent({}), { env: { PATH: '/nonexistent-itsaplan' } });
     expect(preset.command).toBe('npx');
-    expect(preset.args).toEqual(['-y', '@agentclientprotocol/claude-agent-acp']);
+    expect(preset.args).toEqual(['-y', '@agentclientprotocol/claude-agent-acp@0.113.0']);
     expect(preset.source).toBe('npx');
   });
 
-  it('resolves codex to codex-acp or its npx package', async () => {
+  it('resolves codex to codex-acp or its pinned npx package', async () => {
     const local = await resolvePreset(agent({ preset: 'codex' }), { env: { PATH: '/nonexistent-itsaplan' } });
-    expect(local.args).toEqual(['-y', '@agentclientprotocol/codex-acp']);
+    expect(local.args).toEqual(['-y', '@agentclientprotocol/codex-acp@2.12.1']);
 
     const bin = await makeBin('codex-acp');
     const found = await resolvePreset(agent({ preset: 'codex' }), { env: bin.env });

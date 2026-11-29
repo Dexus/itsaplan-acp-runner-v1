@@ -24,10 +24,14 @@ const PRESET_LOCAL_BINARIES: Partial<Record<AgentPreset, string>> = {
   codex: 'codex-acp',
 };
 
-/** npx fallbacks when the local binary is not on PATH. */
+/**
+ * npx fallbacks when the local binary is not on PATH. Pinned to exact
+ * versions so a spawn never silently switches agent versions; set
+ * `agent.command` to run a different or newer adapter.
+ */
 const PRESET_NPX_PACKAGES: Partial<Record<AgentPreset, string>> = {
-  claude: '@agentclientprotocol/claude-agent-acp',
-  codex: '@agentclientprotocol/codex-acp',
+  claude: '@agentclientprotocol/claude-agent-acp@0.113.0',
+  codex: '@agentclientprotocol/codex-acp@2.12.1',
 };
 
 /** Login command advertised when the preset agent requires authentication. */

@@ -240,4 +240,77 @@ describe('exec command (E2E with the fake agent)', () => {
     expect(io.stderr()).toContain('Fake agent working');
     expect(io.stdout()).toContain('status: success');
   });
+
+  it('waits for a held issue lease and runs once it expires', async () => {
+    const env = await setupConfig({});
+    const leaseResource = 'issue:test/APP:ident:APP-1';
+    const ledger = new Ledger(path.join(env.stateDir, 'ledger.db'));
+    try {
+      // Another live run (this process) holds the issue lease briefly.
+      expect(ledger.acquireLease(leaseResource, 'run_blocker', { ttlMs: 1_200 })).toBe(true);
+      const startedAt = Date.now();
+      const { code, json } = await execOnce(env);
+      const elapsed = Date.now() - startedAt;
+
+      // exec waited for the lease, then completed normally.
+      expect(code).toBe(0);
+      expect(json.ok).toBe(true);
+      expect(json.result.run.status).toBe('success');
+      expect(elapsed).toBeGreaterThanOrEqual(1_100);
+      expect(ledger.leases.get(leaseResource)).toBeNull();
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('holds the issue and worktree leases through backend execution', async () => {
+    const env = await setupConfig({ FAKE_ACP_DELAY_MS: '600' });
+    const worktree = path.join(env.worktreeRoot, 'test', 'APP', 'APP-1');
+    const issueLease = 'issue:test/APP:ident:APP-1';
+    const worktreeLease = `worktree:${worktree}`;
+    const ledger = new Ledger(path.join(env.stateDir, 'ledger.db'));
+
+    const pending = main(['exec', '--issue', 'APP-1', '--config', env.configPath, '--json'], capture(env.stateDir).io);
+    try {
+      // While the backend runs, both leases exist and are owned by the
+      // exec run id, so the scheduler cannot claim the same issue.
+      const deadline = Date.now() + 15_000;
+      let seen = false;
+      while (Date.now() < deadline) {
+        const issue = ledger.leases.get(issueLease);
+        const tree = ledger.leases.get(worktreeLease);
+        if (issue !== null && tree !== null) {
+          expect(issue.runId).toMatch(/^run_/);
+          expect(tree.runId).toMatch(/^run_/);
+          seen = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(seen).toBe(true);
+    } finally {
+      await pending;
+    }
+
+    // Both leases are released once the run settles.
+    expect(ledger.leases.get(issueLease)).toBeNull();
+    expect(ledger.leases.get(worktreeLease)).toBeNull();
+    ledger.close();
+  });
+
+  it('redacts configured agent.env secrets from exec output', async () => {
+    // The agent echoes the env value into its messages and result summary,
+    // exactly like a real agent leaking a token it was given.
+    const env = await setupConfig({ LEAKABLE_TOKEN: 'super-secret-token-42', FAKE_ACP_ECHO_ENV: 'LEAKABLE_TOKEN' });
+
+    const json = capture(env.stateDir);
+    const code = await main(['exec', '--issue', 'APP-1', '--config', env.configPath, '--json'], json.io);
+    expect(code).toBe(0);
+    expect(json.stdout()).not.toContain('super-secret-token-42');
+    expect(json.stdout()).toContain('[REDACTED]');
+
+    const text = capture(env.stateDir);
+    await main(['exec', '--issue', 'APP-2', '--config', env.configPath], text.io);
+    expect(text.stdout()).not.toContain('super-secret-token-42');
+  });
 });

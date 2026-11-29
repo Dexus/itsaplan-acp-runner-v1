@@ -2,7 +2,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfigWithSource } from './config/load.js';
-import type { Config } from './config/schema.js';
+import { configSecrets, type Config } from './config/schema.js';
 import { Ledger } from './ledger/db.js';
 import { commandHelp, findCommand, generalHelp, type CommandContext } from './commands/index.js';
 import { AppError, UsageError, toAppError, toErrorEnvelope } from './util/errors.js';
@@ -15,7 +15,7 @@ import {
   type LineWriter,
 } from './util/log.js';
 import os from 'node:os';
-import { collectSecrets } from './util/redact.js';
+import { redactSecretValues, redactValue } from './util/redact.js';
 import { BIN_NAME, VERSION } from './version.js';
 
 export interface GlobalOptions {
@@ -85,25 +85,11 @@ export function parseGlobalArgs(argv: string[]): GlobalOptions {
   return result;
 }
 
-function configSecrets(config: Config): string[] {
-  const secrets: string[] = [];
-  for (const instance of config.instances) {
-    if (typeof instance.personalApiKey === 'string' && instance.personalApiKey.length > 0) {
-      secrets.push(instance.personalApiKey);
-    }
-    for (const agent of instance.agents) {
-      if (typeof agent.apiKey === 'string' && agent.apiKey.length > 0) secrets.push(agent.apiKey);
-      for (const value of Object.values(agent.env)) {
-        if (typeof value === 'string' && value.length > 0) secrets.push(value);
-      }
-    }
-  }
-  return [...new Set(secrets)];
-}
-
 interface LoadedContext {
   context: CommandContext;
   close: () => void;
+  /** Configured secrets; every envelope and output line passes through them. */
+  secrets: string[];
 }
 
 async function buildContext(
@@ -168,6 +154,7 @@ async function buildContext(
       stderr: io.stderr,
       env: io.env,
     },
+    secrets,
     close: () => {
       ledger?.close();
       closeLog();
@@ -175,12 +162,13 @@ async function buildContext(
   };
 }
 
-function fail(error: unknown, json: boolean, io: CliIo): number {
+function fail(error: unknown, json: boolean, io: CliIo, secrets: string[] = []): number {
   const appError = toAppError(error);
   if (json) {
-    write(io.stdout, JSON.stringify(toErrorEnvelope(appError), null, 2));
+    write(io.stdout, JSON.stringify(redactValue(toErrorEnvelope(appError), secrets), null, 2));
   } else {
-    write(io.stderr, `error: ${appError.message}`);
+    // Values only: our own phrases like `apiKey=yes` are not leaks.
+    write(io.stderr, `error: ${redactSecretValues(appError.message, secrets)}`);
     const details = appError.details;
     if (details && typeof details === 'object' && 'path' in details) {
       const detailPath = String((details as { path?: unknown }).path ?? '');
@@ -249,27 +237,33 @@ export async function main(argv: string[] = process.argv.slice(2), io: CliIo = d
         write(
           io.stdout,
           JSON.stringify(
-            {
-              ok: false,
-              error: {
-                code: 'check_failed',
-                message: `${command.name} found failing checks`,
-                details: result.result,
+            redactValue(
+              {
+                ok: false,
+                error: {
+                  code: 'check_failed',
+                  message: `${command.name} found failing checks`,
+                  details: result.result,
+                },
               },
-            },
+              loaded.secrets,
+            ),
             null,
             2,
           ),
         );
       } else {
-        write(io.stdout, JSON.stringify({ ok: true, result: result.result ?? null }, null, 2));
+        write(io.stdout, JSON.stringify(redactValue({ ok: true, result: result.result ?? null }, loaded.secrets), null, 2));
       }
     } else if (result.output !== undefined) {
-      write(io.stdout, result.output);
+      // Command output can quote agent text, which can quote secrets; the
+      // configured values are replaced (not the generic log patterns, which
+      // would mangle our own `apiKey=yes` style lines).
+      write(io.stdout, redactSecretValues(result.output, loaded.secrets));
     }
     return result.exitCode ?? 0;
   } catch (error) {
-    return fail(error, globals.json, io);
+    return fail(error, globals.json, io, loaded.secrets);
   } finally {
     loaded.close();
   }

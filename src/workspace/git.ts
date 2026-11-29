@@ -197,6 +197,15 @@ export async function statusPorcelain(cwd: string, options: GitOptions = {}): Pr
   return gitPreserveLeading(['status', '--porcelain'], { ...options, cwd });
 }
 
+/**
+ * `git status --porcelain --ignored`: like `statusPorcelain` but also lists
+ * ignored files as `!!` entries. `git worktree remove` deletes ignored
+ * files, so gc checks this before removing a worktree.
+ */
+export async function statusPorcelainIgnored(cwd: string, options: GitOptions = {}): Promise<string> {
+  return gitPreserveLeading(['status', '--porcelain', '--ignored'], { ...options, cwd });
+}
+
 export async function logOneline(
   range: string,
   cwd: string,

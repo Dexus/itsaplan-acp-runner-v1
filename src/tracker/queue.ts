@@ -3,7 +3,7 @@ import type { HeartbeatResult, Intake, IntakeFactoryContext } from '../intake/ty
 import { outcomeToQueueResult, type QueueResultContext, type QueueResultUsage } from '../report/queue.js';
 import { AgUiStream, type AgUiBatch, type AgUiSendOutcome } from '../report/agui.js';
 import { silentLogger, type Logger } from '../util/log.js';
-import { redactSecrets } from '../util/redact.js';
+import { redactSecrets, redactValue, StreamTextRedactor } from '../util/redact.js';
 import { ItsaplanApiError, TrackerClient } from './client.js';
 
 /**
@@ -136,6 +136,8 @@ interface QueueRunState {
   task: RunTask;
   /** Lazily created on the first progress event of a traced run. */
   stream: AgUiStream | null;
+  /** Redacts streamed message text, holding back split-secret prefixes. */
+  gate: StreamTextRedactor;
   /** Trace disabled for this run (route unsupported or permanent client error). */
   disabled: boolean;
   /** The server closed the run; nothing is sent after this. */
@@ -267,6 +269,8 @@ export class QueueIntake implements Intake {
   private readonly instanceName: string;
   private readonly projectRef: string;
   private readonly apiKey: string;
+  /** Full configured secret set; everything sent to the server is redacted with it. */
+  private readonly secrets: string[];
   private readonly baseUrl: string;
   private readonly contextSignal: AbortSignal | undefined;
   private readonly client: TrackerClient;
@@ -288,6 +292,7 @@ export class QueueIntake implements Intake {
     this.instanceName = context.instanceName;
     this.projectRef = context.projectRef;
     this.apiKey = context.apiKey;
+    this.secrets = [...new Set([...(context.secrets ?? []), context.apiKey])];
     this.baseUrl = context.baseUrl;
     this.contextSignal = context.signal;
     this.claimTimeoutMs = options.claimTimeoutMs ?? QUEUE_CLAIM_TIMEOUT_MS;
@@ -429,7 +434,13 @@ export class QueueIntake implements Intake {
   async progress(task: RunTask, event: RunEvent): Promise<void> {
     const state = this.stateFor(task);
     if (event.type === 'message') {
-      state.answer += typeof event.text === 'string' ? event.text : '';
+      // The answer stays raw so the result can redact the joined text (a
+      // secret split across chunks is caught there); the trace streams the
+      // gate's output, which holds back split-secret prefixes.
+      const text = typeof event.text === 'string' ? event.text : '';
+      state.answer += text;
+      this.tracePush(state, { ...event, text: state.gate.feed(text) });
+      return;
     }
     switch (event.type) {
       case 'usage': {
@@ -443,13 +454,13 @@ export class QueueIntake implements Intake {
         this.tracePush(state, text === undefined ? event : { ...event, text });
         return;
       }
-      case 'message':
       case 'thought':
       case 'tool_call':
       case 'tool_result':
       case 'plan':
       case 'status':
-        this.tracePush(state, event);
+        // Tool titles, arguments, and result content can echo secrets.
+        this.tracePush(state, redactValue(event, this.secrets) as RunEvent);
         return;
     }
   }
@@ -467,6 +478,7 @@ export class QueueIntake implements Intake {
       state = {
         task,
         stream: null,
+        gate: new StreamTextRedactor(this.secrets),
         disabled: false,
         closed: false,
         offset: 0,
@@ -575,6 +587,9 @@ export class QueueIntake implements Intake {
     if (state.task.traceEvents !== true || state.disabled || state.closed) return;
     // A traced run that emitted no events still gets its lifecycle posted.
     const stream = state.stream ?? this.streamFor(state);
+    // Release any text the gate held back for a possible split secret.
+    const tail = state.gate.flush();
+    if (tail !== '') stream.push({ type: 'message', text: tail, at: Date.now() });
     const failed = outcome.status !== 'success';
     let error: string | undefined;
     if (failed) {
@@ -605,7 +620,7 @@ export class QueueIntake implements Intake {
   }
 
   private redact(text: string): string {
-    return redactSecrets(text, [this.apiKey]);
+    return redactSecrets(text, this.secrets);
   }
 
   /** Full request URL, matching how the shared client joins base URL + route. */

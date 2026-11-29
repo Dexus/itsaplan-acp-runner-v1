@@ -14,6 +14,13 @@ touch, and (2) the credentials the runner itself holds.
   tokens, `x-api-key:`/`api-key:`/`token:`/`secret:`/`password:` assignments,
   and `${VAR}` placeholders. A dedicated test scans real log-file output for a
   planted key and asserts it is absent.
+- One shared secret set — every agent `apiKey`, the `personalApiKey`, and all
+  `agent.env` values (`configSecrets`) — redacts everything that leaves the
+  machine: queue and chat AG-UI event batches, results, and error payloads.
+  Streamed message text is redacted with a hold-back gate, so a secret an
+  agent splits across two message chunks is never sent in pieces a server
+  could reassemble. The same set redacts CLI output (`--json` envelopes and
+  human text) and error messages.
 - `init` writes the config `0600`; `doctor` warns when the state dir is not
   `0700` or the config is not `0600`.
 - HTTP goes through one client that sends the key as `x-api-key` only to the
@@ -28,13 +35,41 @@ touch, and (2) the credentials the runner itself holds.
     real path (symlinks followed, including `/var → /private/var` style
     prefixes) before the containment check, so `../` escapes and symlinked
     targets that leave the worktree are denied.
-  - Destructive git is denied wherever it points: `push --force`, `reset
-    --hard`, `clean -f`, `checkout --`, `restore` (working-tree form),
-    `branch -D`.
+  - Command tokens the policy cannot resolve are denied in `workspace` and
+    `strict` modes: a token starting with `~` (the agent's shell expands it
+    to the real home, e.g. `cat ~/.ssh/id_rsa`) or containing `$` or a
+    backtick (arbitrary expansion). The confinement check would inspect a
+    path that is not the one the shell acts on, so the whole command is
+    unverifiable and denied — even when a strict allow-list entry matched
+    the tool title.
+  - Destructive git is denied wherever it points. Compound commands are
+    split on `&&`, `||`, `;`, and `|` and every segment is analyzed, and
+    `git -C <path>`/`git -c <k=v>` wrappers are skipped before the
+    subcommand is matched, so `git -C . reset --hard` and
+    `git status; git push --force` are denied. The list: `push --force`
+    (and `--force-with-lease`), force refspecs (`push origin +main`),
+    remote deletes (`push --delete`, `-d`, the empty-source `push origin
+    :branch`), `reset --hard`, `clean -f`, `checkout --`, working-tree
+    `restore`, `branch -D`. `rm -rf` is denied whenever its target resolves
+    outside the worktree root.
   - Tools with no verifiable target are denied ("unable to verify").
-- `strict` — only the allow-list runs; the deny-list wins over it.
+- `strict` — only the allow-list runs; the deny-list wins over it, and the
+  token rules above still deny unverifiable commands.
 - `ask` — same analysis, then a terminal prompt; non-interactive contexts
   default to deny.
+
+## Agent process environment
+
+The agent child inherits only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`,
+`TERM`, `LANG`, `LC_*`, `TZ`, and `TMPDIR` from the operator's environment
+(plus `SYSTEMROOT`/`COMSPEC`-style basics on Windows). Everything else the
+operator's shell holds stays out of the child, so a spawned agent cannot
+`printenv` the machine's other secrets. The agent's own `env` config and the
+task variables the backend sets (`ITSAPLAN_*`) are merged in full on top.
+
+The agent-written `.itsaplan/runs/<runId>.json` is read with `lstat` first:
+symlinks (which could point outside the worktree) and files over 1 MiB are
+rejected with a clear error instead of being read.
 
 ## Git safety
 
@@ -44,6 +79,20 @@ worktree is a hard error naming the path, not a repair. `gc --force` only
 removes clean worktrees under the configured root via `git worktree remove`
 (git refuses dirty ones) and deletes a branch only when every commit is
 merged into the base or already on the remote; unmerged branches survive.
+
+`gc` safety rails:
+
+- A worktree a live run holds an `issue:`/`worktree:` lease on (unexpired
+  TTL, owner PID alive — the same check the scheduler uses) is never
+  touched, not even to clear a stale pointer.
+- `git worktree remove` deletes gitignored files that plain
+  `git status --porcelain` hides, so gc checks `--ignored` too and refuses
+  to remove a worktree with `!!` entries, printing them.
+- Every issue row is swept in pages — the ledger's default 100-row list
+  limit never silently caps the sweep.
+- `exec` runs hold both the issue and the worktree lease (owned by the run
+  id, renewed every 20s against the 60s TTL, released in `finally`), so a
+  manual exec cannot collide with the daemon on the same issue.
 
 ## Issue-state safety
 

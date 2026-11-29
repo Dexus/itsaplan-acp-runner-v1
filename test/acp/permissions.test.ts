@@ -140,13 +140,25 @@ describe('workspace permission mode', () => {
     for (const command of [
       'git push --force origin main',
       'git push -f origin main',
+      'git push origin +main',
+      'git push origin main:other --delete other',
+      'git push --delete origin main',
+      'git push origin :main',
+      'git -C . push origin +main',
+      'git -c user.name=x push --force origin main',
       'git reset --hard HEAD~1',
+      'git -C . reset --hard',
       'git clean -fdx',
       'git checkout -- .',
       'git checkout -- src/x.ts',
       'git restore src/x.ts',
       'git branch -D itsaplan/APP-1',
       'sudo git reset --hard HEAD',
+      // compound commands: every segment is analyzed on its own
+      'git status; git push --force origin main',
+      'echo ok && git reset --hard',
+      'pnpm test || git push origin +main',
+      'git log --oneline | git clean -fdx',
     ]) {
       const decision = await decide(workspace, root, {
         title: `Bash command: ${command}`,
@@ -157,7 +169,15 @@ describe('workspace permission mode', () => {
     }
 
     // Non-destructive git stays allowed inside the worktree.
-    for (const command of ['git checkout main', 'git restore --staged src/x.ts', 'git branch -d merged-name']) {
+    for (const command of [
+      'git checkout main',
+      'git restore --staged src/x.ts',
+      'git branch -d merged-name',
+      'git -C . status',
+      'git -c user.name=x commit -m ok',
+      'git push origin main',
+      'echo ok && git status',
+    ]) {
       const decision = await decide(workspace, root, {
         title: `Bash command: ${command}`,
         kind: 'execute',
@@ -165,6 +185,48 @@ describe('workspace permission mode', () => {
       });
       expect(decision.outcome, command).toBe('allow');
     }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('denies command tokens the policy cannot resolve (~, $, backtick)', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    for (const command of [
+      'cat ~/.ssh/id_rsa',
+      'cat ~',
+      'cat ~other/secrets.txt',
+      'cat $HOME/.ssh/id_rsa',
+      'echo "$ITSAPLAN_TOKEN"',
+      'cat `echo /etc/passwd`',
+    ]) {
+      const decision = await decide(workspace, root, {
+        title: `Bash command: ${command}`,
+        kind: 'execute',
+        rawInput: { command },
+      });
+      expect(decision.outcome, command).toBe('deny');
+      expect(decision.reason, command).toContain('unverifiable command token');
+    }
+
+    // A normal relative path (no expansion) stays allowed.
+    const relative = await decide(workspace, root, {
+      title: 'Bash command: cat src/notes.txt',
+      kind: 'execute',
+      rawInput: { command: 'cat src/notes.txt' },
+    });
+    expect(relative.outcome).toBe('allow');
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('denies unverifiable tokens in strict mode even when the allow-list matches', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const strict: PermissionsConfig = { mode: 'strict', allow: ['Bash command:*'], deny: [] };
+    const decision = await decide(strict, root, {
+      title: 'Bash command: cat ~/.ssh/id_rsa',
+      kind: 'execute',
+      rawInput: { command: 'cat ~/.ssh/id_rsa' },
+    });
+    expect(decision.outcome).toBe('deny');
+    expect(decision.reason).toContain('unverifiable command token');
     await fs.rm(root, { recursive: true, force: true });
   });
 
@@ -366,5 +428,26 @@ describe('destructiveCommandLabel', () => {
     // rm -rf is not label-deniable: it is denied by the path rules only when
     // its target resolves outside the worktree (see the rm test above).
     expect(destructiveCommandLabel('rm -rf build')).toBeNull();
+  });
+
+  it('matches the subcommand behind -C/-c wrappers and in later chain segments', () => {
+    expect(destructiveCommandLabel('git -C . reset --hard')).toBe('git reset --hard');
+    expect(destructiveCommandLabel('git -C. push --force origin main')).toBe('git push with --force');
+    expect(destructiveCommandLabel('git -c user.name=x push --force origin main')).toBe('git push with --force');
+    expect(destructiveCommandLabel('git status; git push --force origin main')).toBe('git push with --force');
+    expect(destructiveCommandLabel('echo ok && git reset --hard')).toBe('git reset --hard');
+    expect(destructiveCommandLabel('git log | git clean -fdx')).toBe('git clean -f');
+    expect(destructiveCommandLabel('git -C . status')).toBeNull();
+    expect(destructiveCommandLabel('git status && git push origin main')).toBeNull();
+  });
+
+  it('recognizes refspec force-push and remote-delete forms', () => {
+    expect(destructiveCommandLabel('git push origin +main')).toBe('git push with a force refspec (+ref)');
+    expect(destructiveCommandLabel('git push origin +main:other')).toBe('git push with a force refspec (+ref)');
+    expect(destructiveCommandLabel('git push --delete origin main')).toBe('git push --delete (removes a remote branch)');
+    expect(destructiveCommandLabel('git push -d origin main')).toBe('git push --delete (removes a remote branch)');
+    expect(destructiveCommandLabel('git push origin :main')).toBe('git push --delete (removes a remote branch)');
+    // A normal refspec is not a delete.
+    expect(destructiveCommandLabel('git push origin main:other')).toBeNull();
   });
 });

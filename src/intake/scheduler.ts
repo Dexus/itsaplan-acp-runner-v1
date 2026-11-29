@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   apiIssueRef,
+  configSecrets,
   expandHome,
   identifierIssueRef,
   projectRef,
@@ -254,6 +255,8 @@ export class Scheduler {
   private readonly leaseWaitMs: number;
   private readonly orcaCli: OrcaCliOptions | undefined;
   private readonly identityRefreshMs: number;
+  /** Every configured secret; intakes redact server-bound payloads with it. */
+  private readonly secrets: string[];
 
   private readonly active = new Map<string, ActiveRun>();
   private claimController = new AbortController();
@@ -277,6 +280,7 @@ export class Scheduler {
     this.leaseWaitMs = options.leaseWaitMs ?? DEFAULT_LEASE_WAIT_MS;
     this.orcaCli = options.orca;
     this.identityRefreshMs = options.identityRefreshMs ?? DEFAULT_IDENTITY_REFRESH_MS;
+    this.secrets = configSecrets({ instances: options.instances });
   }
 
   /** Stop claiming, cancel active runs, and let `run` return. */
@@ -471,6 +475,7 @@ export class Scheduler {
       apiKey: '',
       project: instance.project,
       signal: this.claimController.signal,
+      secrets: this.secrets,
     };
 
     // The single board scanner runs on the optional personal key.

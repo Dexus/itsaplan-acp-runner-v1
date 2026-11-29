@@ -7,7 +7,7 @@ import {
   type AgUiSendOutcome,
   type ChatResultPayload,
 } from '../report/agui.js';
-import { redactSecrets } from '../util/redact.js';
+import { redactSecrets, redactValue, StreamTextRedactor } from '../util/redact.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import { ItsaplanApiError, TrackerClient } from './client.js';
 
@@ -108,6 +108,8 @@ export interface ChatMessage {
 interface ChatRunState {
   task: RunTask;
   stream: AgUiStream | null;
+  /** Redacts streamed message text, holding back split-secret prefixes. */
+  gate: StreamTextRedactor;
   closed: boolean;
   resultSent: boolean;
   lastUsage: Record<string, unknown> | undefined;
@@ -188,6 +190,8 @@ export class ChatIntake implements Intake {
   private readonly instanceName: string;
   private readonly projectRef: string;
   private readonly apiKey: string;
+  /** Full configured secret set; everything sent to the server is redacted with it. */
+  private readonly secrets: string[];
   private readonly contextSignal: AbortSignal | undefined;
   private readonly client: TrackerClient;
   private readonly claimTimeoutMs: number;
@@ -205,6 +209,7 @@ export class ChatIntake implements Intake {
     this.instanceName = context.instanceName;
     this.projectRef = context.projectRef;
     this.apiKey = context.apiKey;
+    this.secrets = [...new Set([...(context.secrets ?? []), context.apiKey])];
     this.contextSignal = context.signal;
     this.claimTimeoutMs = options.claimTimeoutMs ?? CHAT_CLAIM_TIMEOUT_MS;
     this.retry = {
@@ -304,6 +309,9 @@ export class ChatIntake implements Intake {
     }
 
     const stream = this.streamFor(state);
+    // Release any text the gate held back for a possible split secret.
+    const tail = state.gate.flush();
+    if (tail !== '') stream.push({ type: 'message', text: tail, at: Date.now() });
     const failed = outcome.status !== 'success';
     let error: string | undefined;
     if (failed) {
@@ -343,6 +351,13 @@ export class ChatIntake implements Intake {
   async progress(task: RunTask, event: RunEvent): Promise<void> {
     const state = this.stateFor(task);
     if (state.closed || state.resultSent) return;
+    if (event.type === 'message') {
+      // Streamed text goes through the gate so a secret split across two
+      // message chunks is never sent in reassemblable pieces.
+      const text = typeof event.text === 'string' ? event.text : '';
+      this.streamFor(state).push({ ...event, text: state.gate.feed(text) });
+      return;
+    }
     if (event.type === 'usage') {
       if (event.data && typeof event.data === 'object' && !Array.isArray(event.data)) {
         state.lastUsage = event.data as Record<string, unknown>;
@@ -355,7 +370,8 @@ export class ChatIntake implements Intake {
       this.streamFor(state).push(text === undefined ? event : { ...event, text });
       return;
     }
-    this.streamFor(state).push(event);
+    // Tool titles, arguments, and result content can echo secrets.
+    this.streamFor(state).push(redactValue(event, this.secrets) as RunEvent);
   }
 
   // --- internals -----------------------------------------------------------
@@ -380,6 +396,7 @@ export class ChatIntake implements Intake {
       state = {
         task,
         stream: null,
+        gate: new StreamTextRedactor(this.secrets),
         closed: false,
         resultSent: false,
         lastUsage: undefined,
@@ -427,7 +444,7 @@ export class ChatIntake implements Intake {
   }
 
   private redact(text: string): string {
-    return redactSecrets(text, [this.apiKey]);
+    return redactSecrets(text, this.secrets);
   }
 
   private delayFor(retryIndex: number): number {

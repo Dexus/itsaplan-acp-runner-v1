@@ -23,6 +23,12 @@ export interface IntakeFactoryContext {
   apiKey: string;
   project: string;
   signal?: AbortSignal;
+  /**
+   * Full configured secret set (every agent key, the personal key, all
+   * `agent.env` values). Intakes redact event payloads and results with it
+   * before anything is sent to the server.
+   */
+  secrets?: string[];
 }
 
 export type IntakeFactory = (context: IntakeFactoryContext) => Intake;

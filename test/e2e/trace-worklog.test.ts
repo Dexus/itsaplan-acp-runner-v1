@@ -39,7 +39,7 @@ describe('e2e run trace and worklog parity', () => {
       remote,
       serverUrl: server.baseUrl,
       enable: { queue: true },
-      agentEnv: { FAKE_ACP_SESSION_ID: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d' },
+      agentEnv: { FAKE_ACP_SESSION_UUID: '1' },
     });
     server.enqueueRun({
       id: 'run_201',
@@ -66,7 +66,12 @@ describe('e2e run trace and worklog parity', () => {
       sent += events.length;
     }
     expect(sent).toBeGreaterThan(3);
-    expect(batches[0]!['sessionId']).toBe('a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d');
+    // The ACP session (a generated UUID; the server binding rejects
+    // free-form ids) rides the first batch and only the first.
+    expect(String(batches[0]!['sessionId'])).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+    );
+    for (const batch of batches.slice(1)) expect(batch['sessionId']).toBeUndefined();
     const types = batches.flatMap((batch: Record<string, unknown>) =>
       (batch['events'] as Array<{ type: string }>).map((e) => e.type));
     expect(types[0]).toBe('RUN_STARTED');

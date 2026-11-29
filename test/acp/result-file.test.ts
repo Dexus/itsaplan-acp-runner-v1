@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { AppError } from '../../src/util/errors.js';
-import { parseResultFile, readResultFile } from '../../src/report/result.js';
+import { parseResultFile, readResultFile, RESULT_FILE_MAX_BYTES } from '../../src/report/result.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
 
 const VALID = {
@@ -62,5 +62,25 @@ describe('readResultFile', () => {
 
   it('rejects a missing file', async () => {
     await expect(readResultFile('/nonexistent/itsaplan/run.json')).rejects.toThrow();
+  });
+
+  it('rejects a symlink instead of following it', async () => {
+    const dir = await makeTempDir('itsaplan-result-');
+    const target = path.join(dir, 'real.json');
+    const link = path.join(dir, 'link.json');
+    await fs.writeFile(target, JSON.stringify(VALID), 'utf8');
+    await fs.symlink(target, link);
+    await expect(readResultFile(link)).rejects.toThrow(/symlink/);
+    // The target itself still reads normally.
+    expect(await readResultFile(target)).toEqual(VALID);
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('rejects a file over 1 MiB without reading it', async () => {
+    const dir = await makeTempDir('itsaplan-result-');
+    const file = path.join(dir, 'big.json');
+    await fs.writeFile(file, `x`.repeat(RESULT_FILE_MAX_BYTES + 1), 'utf8');
+    await expect(readResultFile(file)).rejects.toThrow(/1 MiB/);
+    await fs.rm(dir, { recursive: true, force: true });
   });
 });

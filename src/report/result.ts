@@ -6,6 +6,9 @@ import type { ResultFile } from './types.js';
 const STATUSES: readonly ResultFile['status'][] = ['success', 'failed'];
 const CHECK_STATUSES: readonly RunCheck['status'][] = ['pass', 'fail', 'skip'];
 
+/** A result file larger than this is rejected without being read. */
+export const RESULT_FILE_MAX_BYTES = 1024 * 1024;
+
 function fail(message: string): never {
   throw new AppError(message, { code: 'result_file', exitCode: 1 });
 }
@@ -85,8 +88,23 @@ export function parseResultFile(text: string): ResultFile {
   return { status: status as ResultFile['status'], summary, checks, prs, commits };
 }
 
-/** Read and validate `.itsaplan/runs/<runId>.json` from disk. */
+/**
+ * Read and validate `.itsaplan/runs/<runId>.json` from disk. The file is
+ * agent-written inside the worktree, so it is inspected with `lstat` first:
+ * symlinks (they could point anywhere, including outside the worktree) and
+ * files over 1 MiB are rejected with a clear error instead of being read.
+ */
 export async function readResultFile(filePath: string): Promise<ResultFile> {
+  const stat = await fs.lstat(filePath);
+  if (stat.isSymbolicLink()) {
+    fail(`result file is a symlink and will not be followed: ${filePath}`);
+  }
+  if (!stat.isFile()) {
+    fail(`result file is not a regular file: ${filePath}`);
+  }
+  if (stat.size > RESULT_FILE_MAX_BYTES) {
+    fail(`result file is larger than 1 MiB (${stat.size} bytes): ${filePath}`);
+  }
   const text = await fs.readFile(filePath, 'utf8');
   return parseResultFile(text);
 }

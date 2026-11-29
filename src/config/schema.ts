@@ -287,6 +287,27 @@ export function identifierIssueRef(instanceName: string, project: string, identi
   return `${projectRef(instanceName, project)}:ident:${identifier}`;
 }
 
+/**
+ * Every configured secret value across the instances: each agent `apiKey`,
+ * the optional `personalApiKey`, and all `agent.env` values. One shared
+ * list feeds the log redactor and every server-bound payload redaction.
+ */
+export function configSecrets(config: Pick<Config, 'instances'>): string[] {
+  const secrets: string[] = [];
+  for (const instance of config.instances) {
+    if (typeof instance.personalApiKey === 'string' && instance.personalApiKey.length > 0) {
+      secrets.push(instance.personalApiKey);
+    }
+    for (const agent of instance.agents) {
+      if (typeof agent.apiKey === 'string' && agent.apiKey.length > 0) secrets.push(agent.apiKey);
+      for (const value of Object.values(agent.env)) {
+        if (typeof value === 'string' && value.length > 0) secrets.push(value);
+      }
+    }
+  }
+  return [...new Set(secrets)];
+}
+
 export function isHttpUrl(value: string): boolean {
   try {
     const url = new URL(value);

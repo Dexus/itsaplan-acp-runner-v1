@@ -200,6 +200,7 @@ describe('gc', () => {
     expect(await runGit(repo.path, ['rev-list', '--count', 'main..itsaplan/APP-2'])).toBe('1');
     // dirty worktree kept with its content, pointer intact
     expect(await fs.stat(path.join(dirtyPath, 'dirty.txt')).then(() => true)).toBe(true);
+    expect(ledger.getIssue(`${REF}:1`)?.worktreePath).toBeNull();
     expect(ledger.getIssue(`${REF}:3`)?.worktreePath).toBe(dirtyPath);
     // outside-root worktree untouched
     expect(await fs.stat(outsidePath).then(() => true)).toBe(true);
@@ -218,5 +219,143 @@ describe('gc', () => {
     await main(['gc', '--force', '--config', configPath], text.io);
     expect(text.stdout()).toContain('dirty worktrees kept: 1');
     expect(text.stdout()).toContain('dirty.txt');
+  });
+
+  it('--force never removes a worktree a live run holds a lease on', async () => {
+    const base = await tempDir();
+    const repo = await createTempRepo('itsaplan-gc-lease-');
+    cleanups.push(() => repo.cleanup());
+    const stateDir = path.join(base, 'state');
+    const root = path.join(base, 'worktrees');
+    const configPath = await writeTestConfig(base, { stateDir, worktreeRoot: root, repo: repo.path });
+
+    const leasedPath = await addWorktree(repo, root, 'itsaplan/APP-1', 'APP-1');
+    const worktreeLeasedPath = await addWorktree(repo, root, 'itsaplan/APP-2', 'APP-2');
+
+    const ledger = new Ledger(path.join(stateDir, 'ledger.db'));
+    cleanups.push(() => Promise.resolve(ledger.close()));
+    ledger.upsertIssue({
+      projectRef: REF,
+      issueId: 1,
+      identifier: 'APP-1',
+      worktreePath: leasedPath,
+      branch: 'itsaplan/APP-1',
+    });
+    ledger.upsertIssue({
+      projectRef: REF,
+      issueId: 2,
+      identifier: 'APP-2',
+      worktreePath: worktreeLeasedPath,
+      branch: 'itsaplan/APP-2',
+    });
+    // Live leases: this test process owns them and the TTL is unexpired, the
+    // same shape a scheduler run leaves while the backend executes.
+    ledger.acquireLease(`issue:${REF}:1`, 'run_live_1', { ttlMs: 60_000 });
+    ledger.acquireLease(`worktree:${worktreeLeasedPath}`, 'run_live_2', { ttlMs: 60_000 });
+
+    const run = capture(base);
+    const code = await main(['gc', '--force', '--config', configPath, '--json'], run.io);
+    expect(code).toBe(0);
+    const result = (JSON.parse(run.stdout()) as { result: Record<string, number> }).result!;
+
+    // Both leased worktrees are skipped: kept on disk, pointers intact.
+    expect(result['leasedWorktrees']).toBe(2);
+    expect(result['removedWorktrees']).toBe(0);
+    expect(await fs.stat(leasedPath).then(() => true)).toBe(true);
+    expect(await fs.stat(worktreeLeasedPath).then(() => true)).toBe(true);
+    expect(ledger.getIssue(`${REF}:1`)?.worktreePath).toBe(leasedPath);
+    expect(ledger.getIssue(`${REF}:2`)?.worktreePath).toBe(worktreeLeasedPath);
+    // The branches survive too.
+    expect(await runGit(repo.path, ['show-ref', '--verify', '--quiet', 'refs/heads/itsaplan/APP-1']).then(
+      () => true,
+      () => false,
+    )).toBe(true);
+
+    // The leases themselves are untouched by gc.
+    expect(ledger.leases.get(`issue:${REF}:1`)?.runId).toBe('run_live_1');
+
+    // Once no live lease remains, the same sweep removes the worktrees.
+    ledger.releaseLease(`issue:${REF}:1`, 'run_live_1');
+    ledger.releaseLease(`worktree:${worktreeLeasedPath}`, 'run_live_2');
+    const second = capture(base);
+    await main(['gc', '--force', '--config', configPath, '--json'], second.io);
+    const secondResult = (JSON.parse(second.stdout()) as { result: Record<string, number> }).result!;
+    expect(secondResult['removedWorktrees']).toBe(2);
+    await expect(fs.stat(leasedPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(fs.stat(worktreeLeasedPath)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('--force refuses to remove a worktree with gitignored files and prints them', async () => {
+    const base = await tempDir();
+    const repo = await createTempRepo('itsaplan-gc-ignored-');
+    await repo.write('.gitignore', 'ignored.txt\n');
+    await repo.commit('.gitignore', 'ignored.txt\n', 'add gitignore');
+    cleanups.push(() => repo.cleanup());
+    const stateDir = path.join(base, 'state');
+    const root = path.join(base, 'worktrees');
+    const configPath = await writeTestConfig(base, { stateDir, worktreeRoot: root, repo: repo.path });
+
+    const ignoredPath = await addWorktree(repo, root, 'itsaplan/APP-1', 'APP-1');
+    await fs.writeFile(path.join(ignoredPath, 'ignored.txt'), 'precious local state\n');
+
+    const ledger = new Ledger(path.join(stateDir, 'ledger.db'));
+    cleanups.push(() => Promise.resolve(ledger.close()));
+    ledger.upsertIssue({
+      projectRef: REF,
+      issueId: 1,
+      identifier: 'APP-1',
+      worktreePath: ignoredPath,
+      branch: 'itsaplan/APP-1',
+    });
+
+    const run = capture(base);
+    const code = await main(['gc', '--force', '--config', configPath, '--json'], run.io);
+    expect(code).toBe(0);
+    const result = (JSON.parse(run.stdout()) as { result: Record<string, unknown> }).result!;
+
+    // `git worktree remove` would delete ignored.txt; gc refuses.
+    expect(result['ignoredWorktrees']).toBe(1);
+    expect(result['removedWorktrees']).toBe(0);
+    expect(await fs.readFile(path.join(ignoredPath, 'ignored.txt'), 'utf8')).toContain('precious local state');
+    expect(ledger.getIssue(`${REF}:1`)?.worktreePath).toBe(ignoredPath);
+    expect(result['ignoredDetails']).toEqual(
+      expect.arrayContaining([expect.stringContaining('ignored files kept'), expect.stringContaining('ignored.txt')]),
+    );
+
+    // The human output prints the refused entries too.
+    const text = capture(base);
+    await main(['gc', '--force', '--config', configPath], text.io);
+    expect(text.stdout()).toContain('worktrees with ignored files kept: 1');
+    expect(text.stdout()).toContain('!! ignored.txt');
+  });
+
+  it('sweeps every issue row, not only the first 100', async () => {
+    const base = await tempDir();
+    const repo = await createTempRepo('itsaplan-gc-pages-');
+    cleanups.push(() => repo.cleanup());
+    const stateDir = path.join(base, 'state');
+    const root = path.join(base, 'worktrees');
+    const configPath = await writeTestConfig(base, { stateDir, worktreeRoot: root, repo: repo.path });
+
+    // 105 stale pointers: the repository's default 100-row limit must not
+    // stop the sweep at the first page.
+    const ledger = new Ledger(path.join(stateDir, 'ledger.db'));
+    cleanups.push(() => Promise.resolve(ledger.close()));
+    for (let index = 1; index <= 105; index += 1) {
+      ledger.upsertIssue({
+        projectRef: REF,
+        issueId: index,
+        identifier: `APP-${index}`,
+        worktreePath: path.join(root, 'test', 'APP', `APP-${index}`),
+        branch: `itsaplan/APP-${index}`,
+      });
+    }
+
+    const run = capture(base);
+    const code = await main(['gc', '--config', configPath, '--json'], run.io);
+    expect(code).toBe(0);
+    const result = (JSON.parse(run.stdout()) as { result: Record<string, number> }).result!;
+    expect(result['missingWorktrees']).toBe(105);
+    expect(ledger.listIssues({ limit: 1000 }).every((issue) => issue.worktreePath === null)).toBe(true);
   });
 });

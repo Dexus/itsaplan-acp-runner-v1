@@ -53,6 +53,20 @@ const DESTRUCTIVE_COMMAND_PATTERNS: Array<{ test: (tokens: string[]) => boolean;
     label: 'git push with --force',
   },
   {
+    // A refspec starting with `+` (`git push origin +main`) forces the push.
+    test: (tokens) => tokens[0] === 'git' && tokens[1] === 'push' && tokens.slice(2).some((t) => t.startsWith('+')),
+    label: 'git push with a force refspec (+ref)',
+  },
+  {
+    // `git push --delete/-d <branch>` and the empty-source refspec
+    // (`git push origin :branch`) remove a remote branch.
+    test: (tokens) =>
+      tokens[0] === 'git' &&
+      tokens[1] === 'push' &&
+      tokens.slice(2).some((t) => t === '--delete' || t === '-d' || t.startsWith(':')),
+    label: 'git push --delete (removes a remote branch)',
+  },
+  {
     test: (tokens) => tokens[0] === 'git' && tokens[1] === 'reset' && tokens.slice(2).includes('--hard'),
     label: 'git reset --hard',
   },
@@ -87,24 +101,75 @@ const DESTRUCTIVE_COMMAND_PATTERNS: Array<{ test: (tokens: string[]) => boolean;
 function tokenize(command: string): string[] {
   return command
     .trim()
-    .split(/(?:&&|\|\||;|\s)+/)
+    .split(/\s+/)
     .map((token) => token.replace(/^["']|["']$/g, ''))
     .filter((token) => token.length > 0);
 }
 
+/** Split a compound command into its `&&`/`||`/`;`/`|` segments. */
+function commandSegments(command: string): string[] {
+  return command
+    .split(/&&|\|\||;|\|/)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0);
+}
+
+/**
+ * Normalize one command segment to the git invocation it contains, with the
+ * subcommand first: `git -C . reset --hard` and `git -c x=y push --force`
+ * become `['git', 'reset', '--hard']` / `['git', 'push', '--force']`.
+ * Returns null when the segment mentions no `git`.
+ */
+function normalizedGitTokens(tokens: string[]): string[] | null {
+  const gitIndex = tokens.indexOf('git');
+  if (gitIndex === -1) return null;
+  let index = gitIndex + 1;
+  while (index < tokens.length) {
+    const token = tokens[index]!;
+    if (token === '-C' || token === '-c') {
+      index += 2; // the option and its value
+      continue;
+    }
+    if (/^-[Cc]./.test(token)) {
+      index += 1; // attached form: -C<path> / -c<k=v>
+      continue;
+    }
+    break;
+  }
+  if (index >= tokens.length) return null;
+  return ['git', ...tokens.slice(index)];
+}
+
 /** Detect commands that rewrite or destroy shared history/state. */
 export function destructiveCommandLabel(command: string): string | null {
-  const tokens = tokenize(command);
-  // Commands like `sudo git reset --hard`: look at the git subcommand anywhere.
-  const gitIndex = tokens.indexOf('git');
-  if (gitIndex >= 0) {
-    const shifted = tokens.slice(gitIndex);
+  // Every segment of a compound command is analyzed on its own: a later
+  // `git push --force` after a benign first segment must not hide it.
+  for (const segment of commandSegments(command)) {
+    const normalized = normalizedGitTokens(tokenize(segment));
+    if (normalized === null) continue;
     for (const pattern of DESTRUCTIVE_COMMAND_PATTERNS) {
-      if (pattern.test(shifted)) return pattern.label;
+      if (pattern.test(normalized)) return pattern.label;
     }
   }
   // `rm -rf` is only denied when its target resolves outside the worktree;
   // the path rules below decide that case.
+  return null;
+}
+
+/**
+ * A command token the policy cannot resolve: `~` prefixes expand to the real
+ * home in the agent's shell, and `$`/backtick tokens expand to arbitrary
+ * values — either way the containment check would inspect a path that is not
+ * the one the shell acts on.
+ */
+function unverifiableExpansion(command: string): string | null {
+  for (const token of command.trim().split(/\s+/)) {
+    if (token.length === 0) continue;
+    const bare = token.replace(/^["']|["']$/g, '');
+    if (bare.startsWith('~')) return `tilde in "${token}"`;
+    if (token.includes('$')) return `variable expansion in "${token}"`;
+    if (token.includes('`')) return `command substitution in "${token}"`;
+  }
   return null;
 }
 
@@ -275,6 +340,20 @@ export async function decidePermission(
 
   const mode: PermissionMode = config.mode;
 
+  const commands = collectCommands(request);
+
+  if (mode !== 'ask') {
+    // workspace and strict: a token the policy cannot resolve (~, $, or a
+    // backtick) makes the whole command unverifiable and unconfinable, so
+    // it is denied even when a strict allow-list entry matched the title.
+    for (const command of commands) {
+      const expansion = unverifiableExpansion(command);
+      if (expansion !== null) {
+        return describe('deny', `unverifiable command token (${expansion})`);
+      }
+    }
+  }
+
   if (mode === 'strict') {
     const denied = config.deny.find((entry) => entryMatches(entry, request));
     if (denied !== undefined) {
@@ -289,7 +368,6 @@ export async function decidePermission(
 
   // workspace and ask modes share the same workspace-confined analysis; ask
   // additionally defers the decision to the user.
-  const commands = collectCommands(request);
   for (const command of commands) {
     const destructive = destructiveCommandLabel(command);
     if (destructive !== null) {

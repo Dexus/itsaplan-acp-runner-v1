@@ -150,7 +150,7 @@ list: `agent` with its `apiKey` parses to one agent named after the preset.
 | `intake.board.labels` | `[]` | When non-empty, the issue needs one of these labels. |
 | `intake.board.assignee` | — | Optional assignee/delegate filter (id or name). |
 | `intake.board.anyAssignee` | `false` | Escape hatch from delegation-first: `true` drops the assigned-or-delegated-to-a-configured-agent requirement and restores the old any-assignee board behavior. |
-| `agent.preset` | `claude` | Shorthand only: `claude`, `codex`, `opencode` (local binary, else `npx`), or `custom` (requires `command`). |
+| `agent.preset` | `claude` | Shorthand only: `claude`, `codex`, `opencode` (local binary, else `npx` with a pinned adapter version), or `custom` (requires `command`). |
 | `agent.model` / `agent.effort` | — | Used by the Orca backend; ACP v1 has no standard switch for these. |
 | `workspace.branchTemplate` | `itsaplan/{identifier}` | Must contain `{identifier}`. |
 | `workspace.root` | `~/.itsaplan-acp/worktrees` | Where worktrees are created. |
@@ -244,16 +244,31 @@ unmerged commits is never deleted.
 
 - `workspace` (default): agent edits/commands inside the worktree are
   auto-approved. Anything resolving outside the worktree root — absolute
-  paths, `../` escapes, symlink targets — is denied. Destructive git is denied
-  wherever it points: `push --force`, `reset --hard`, `clean -f`,
-  `checkout --`, working-tree `restore`, `branch -D`. Unverifiable tool calls
-  are denied.
-- `strict`: allow-list only (tool names or `title*` prefixes); deny-list wins.
+  paths, `../` escapes, symlink targets — is denied. Command tokens the
+  policy cannot resolve (`~`, `$`, backticks) are denied: the agent's shell
+  would expand them to a path the confinement check never saw. Destructive
+  git is denied wherever it points, in every segment of a compound command
+  and behind `-C`/`-c` wrappers: `push --force`, force refspecs
+  (`push origin +main`), remote deletes (`push --delete`, `push origin
+  :branch`), `reset --hard`, `clean -f`, `checkout --`, working-tree
+  `restore`, `branch -D`. Unverifiable tool calls are denied.
+- `strict`: allow-list only (tool names or `title*` prefixes); deny-list
+  wins, and unverifiable command tokens are denied even when an allow-list
+  entry matched.
 - `ask`: the same analysis, then a terminal prompt (non-interactive denies).
 
 The runner itself never force-pushes, resets, or cleans, and never marks an
 issue complete: `reporting.board.moveTo` refuses completed/canceled columns.
 Details in [docs/security.md](docs/security.md).
+
+## Agent environment
+
+The spawned agent sees a minimal environment: `PATH`, `HOME`, `USER`,
+`LOGNAME`, `SHELL`, `TERM`, `LANG`, `LC_*`, `TZ`, `TMPDIR` (plus the
+Windows basics), the configured `agent.env`, and task variables. Nothing
+else from the operator's shell is inherited, so `printenv` in the worktree
+cannot read the operator's other secrets. The agent's own result file is
+read with `lstat` first: symlinks and files over 1 MiB are rejected.
 
 ## Multi-machine
 
@@ -271,7 +286,11 @@ Full rules and a per-machine checklist: [docs/multi-machine.md](docs/multi-machi
 Logs go to stderr and to `<stateDir>/logs/runner.log` (size-based rotation,
 5 × 5 MiB, `0600`) with timestamps, level, machine, and run id. API keys,
 `agent.env` values, bearer tokens, and `${VAR}` placeholders are redacted from
-every line, error, and JSON envelope.
+every line, error, and JSON envelope. The same full secret set (every agent
+key, the personal key, all `agent.env` values) redacts everything bound for
+the It's a Plan server — queue and chat event batches, results, and errors —
+including a secret an agent splits across two streamed message chunks, plus
+all CLI output.
 
 ## Commands
 
@@ -323,8 +342,10 @@ are 85–105 MB and never committed.
 - **Push fails after success** — a note is logged and the run status is
   unchanged; check `origin` access. The branch stays local.
 - **Agent not found (`claude-agent-acp` etc.)** — presets fall back to
-  `npx -y @agentclientprotocol/<preset>-agent-acp`; install the adapter or
-  set `agent.command`.
+  `npx -y @agentclientprotocol/claude-agent-acp@0.113.0` /
+  `@agentclientprotocol/codex-acp@2.12.1` (exact pins, so a spawn never
+  silently switches agent versions); install the adapter locally or set
+  `agent.command` to run a different or newer one.
 - **Board results not visible** — board scans report `complete: false` (with
   the reason) whenever the flat board route fails and the fallback list is
   used; never assume coverage from an incomplete scan.

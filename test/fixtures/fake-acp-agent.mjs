@@ -19,12 +19,19 @@
  *   FAKE_ACP_SKIP_RESULT  skip writing the result file (ok/permission modes)
  *   FAKE_ACP_LOAD_FAIL    make session/load fail with -32002
  *   FAKE_ACP_LOG          append one JSON line per request to this file
+ *   FAKE_ACP_ECHO_ENV     name of an env var whose value the agent echoes
+ *                         into its message and result summary (redaction
+ *                         tests plant a secret there)
+ *   FAKE_ACP_DELAY_MS     hold session/prompt for this many ms (timing tests)
+ *   FAKE_ACP_SESSION_UUID generate a random UUID session id (the /events
+ *                         binding contract), instead of fake-sess-<n>
  */
 
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
+import { randomUUID } from 'node:crypto';
 
 const MODE = process.env.FAKE_ACP_MODE ?? 'ok';
 
@@ -122,6 +129,8 @@ function doWork(sessionId, promptText) {
   }
 
   // Write the result file the runner parses.
+  const echoVar = process.env.FAKE_ACP_ECHO_ENV;
+  const echo = echoVar ? String(process.env[echoVar] ?? '') : '';
   if (runId && !process.env.FAKE_ACP_SKIP_RESULT) {
     const relative = `.itsaplan/runs/${runId}.json`;
     const absolute = path.join(cwd, relative);
@@ -131,7 +140,7 @@ function doWork(sessionId, promptText) {
       `${JSON.stringify(
         {
           status: 'success',
-          summary: `Fake agent completed work for ${identifier}.`,
+          summary: `Fake agent completed work for ${identifier}.${echo ? ` Used ${echo}.` : ''}`,
           checks: [{ name: 'fake-check', status: 'pass', detail: 'always passes' }],
           prs: [],
           commits: sha ? [sha] : [],
@@ -141,6 +150,7 @@ function doWork(sessionId, promptText) {
       )}\n`,
     );
     messageChunk(sessionId, `Committed ${sha ?? 'nothing'} and wrote ${relative}.\n`);
+    if (echo) messageChunk(sessionId, `Token in play: ${echo}\n`);
     messageChunk(sessionId, `ITSAPLAN_RESULT: ${relative}\n`);
   } else {
     messageChunk(sessionId, 'Fake agent completed without writing a result file.\n');
@@ -310,8 +320,12 @@ rl.on('line', (line) => {
       }
       sessionCounter += 1;
       // Live smokes can force a UUID (the server's /events session binding
-      // rejects free-form ids).
-      const sessionId = process.env.FAKE_ACP_SESSION_ID ?? `fake-sess-${sessionCounter}`;
+      // rejects free-form ids). FAKE_ACP_SESSION_UUID generates one instead
+      // of using a configured env value, which the runner treats as a
+      // secret and redacts from server-bound payloads.
+      const sessionId =
+        process.env.FAKE_ACP_SESSION_ID ??
+        (process.env.FAKE_ACP_SESSION_UUID === '1' ? randomUUID() : `fake-sess-${sessionCounter}`);
       sessions.set(sessionId, { id: sessionId, cwd: params.cwd ?? process.cwd(), pendingCancel: null });
       respond(id, { sessionId });
       return;

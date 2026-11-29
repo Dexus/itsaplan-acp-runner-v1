@@ -1,0 +1,128 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import type { RunOutcome, RunTask } from '../../src/backends/types.js';
+import { QueueIntake } from '../../src/tracker/queue.js';
+import { FakeQueueServer, respondJson } from './server.js';
+
+const API_KEY = 'test-queue-api-key';
+/** Disables the time-based flush; batches flush at explicit triggers only. */
+const NO_TIMER = 3_600_000;
+
+/** A configured agent.env value the agent must never leak to the server. */
+const AGENT_ENV_SECRET = 'split-secret-value-9f2a';
+
+const RUN = {
+  id: 123,
+  issueId: 456,
+  issueIdentifier: 'APP-456',
+  prompt: 'Fix the login flow',
+  trigger: 'external-agent',
+  attempts: 2,
+  traceEvents: true,
+};
+
+const OUTCOME: RunOutcome = {
+  status: 'success',
+  summary: 'Fixed the login flow.',
+  checks: [],
+  prs: [],
+  commits: [],
+};
+
+function makeIntake(server: FakeQueueServer, secrets: string[]): QueueIntake {
+  return new QueueIntake(
+    {
+      instanceName: 'work',
+      projectRef: 'APP',
+      baseUrl: server.baseUrl,
+      apiKey: API_KEY,
+      project: 'APP',
+      secrets,
+    },
+    { flushIntervalMs: NO_TIMER, retry: { maxRetries: 5, baseDelayMs: 5, maxDelayMs: 20, jitter: false } },
+  );
+}
+
+async function claim(intake: QueueIntake): Promise<RunTask> {
+  const task = await intake.next(new AbortController().signal);
+  expect(task).not.toBeNull();
+  return task!;
+}
+
+function eventBodies(server: FakeQueueServer): Array<Record<string, unknown>> {
+  return server.requests
+    .filter((request) => request.path === '/agent-runs/123/events')
+    .map((request) => request.json() as Record<string, unknown>);
+}
+
+function deltas(server: FakeQueueServer): string[] {
+  return eventBodies(server)
+    .flatMap((body) => body['events'] as Array<Record<string, unknown>>)
+    .filter((event) => event['type'] === 'TEXT_MESSAGE_CONTENT')
+    .map((event) => String(event['delta']));
+}
+
+describe('QueueIntake server-bound redaction', () => {
+  let server: FakeQueueServer;
+
+  beforeEach(async () => {
+    server = new FakeQueueServer();
+    await server.start();
+    server.on('/agent-runs/claim', (_request, response) => respondJson(response, 200, RUN));
+    server.on('/agent-runs/123/events', (_request, response) => respondJson(response, 200, { ok: true }));
+    server.on('/agent-runs/123/result', (_request, response) => respondJson(response, 200, { ok: true }));
+  });
+
+  afterEach(async () => {
+    await server.stop();
+  });
+
+  it('never streams a secret, including one split across two chunks', async () => {
+    const intake = makeIntake(server, [AGENT_ENV_SECRET]);
+    const task = await claim(intake);
+
+    // The secret arrives split across two message chunks.
+    await intake.progress(task, { type: 'message', text: 'Answer: split-', at: 1 });
+    await intake.progress(task, { type: 'message', text: 'secret-value-9f2a done.', at: 2 });
+    // And once whole inside a tool call's arguments.
+    await intake.progress(task, {
+      type: 'tool_call',
+      toolCallId: 'tool-1',
+      title: 'Bash command',
+      data: { arguments: `echo ${AGENT_ENV_SECRET}` },
+      at: 3,
+    });
+    await intake.report(task, OUTCOME);
+
+    // No POST body ever contains the full secret.
+    for (const request of server.requests) {
+      expect(request.body).not.toContain(AGENT_ENV_SECRET);
+    }
+    // Reassembling the streamed deltas still never yields the secret: the
+    // partial prefix was held back and the completed match was redacted.
+    expect(deltas(server).join('')).toBe('Answer: [REDACTED] done.');
+    // The tool arguments were redacted too.
+    const args = eventBodies(server)
+      .flatMap((body) => body['events'] as Array<Record<string, unknown>>)
+      .find((event) => event['type'] === 'TOOL_CALL_ARGS');
+    expect(String(args?.['delta'])).not.toContain(AGENT_ENV_SECRET);
+
+    // The result output carries the joined answer, redacted as a whole.
+    const result = server.requests.find((request) => request.path === '/agent-runs/123/result');
+    expect(result?.body).not.toContain(AGENT_ENV_SECRET);
+    expect(String(result?.body)).toContain('[REDACTED]');
+  });
+
+  it('streams benign text unchanged when no secret is configured', async () => {
+    const intake = makeIntake(server, []);
+    const task = await claim(intake);
+
+    await intake.progress(task, { type: 'message', text: 'Hello ', at: 1 });
+    await intake.progress(task, { type: 'message', text: 'world', at: 2 });
+    await intake.report(task, OUTCOME);
+
+    expect(deltas(server).join('')).toBe('Hello world');
+    expect(String(server.requests.find((request) => request.path === '/agent-runs/123/result')?.body)).toContain(
+      'Hello world',
+    );
+  });
+});

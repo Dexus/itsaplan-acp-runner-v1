@@ -6,6 +6,39 @@ export const STDERR_RING_BYTES = 64 * 1024;
 /** Default grace between SIGTERM and SIGKILL. */
 export const DEFAULT_KILL_GRACE_MS = 5_000;
 
+/**
+ * The only parent variables the agent child inherits. The agent can read
+ * its whole environment (`printenv`), so anything else the operator's
+ * shell happens to hold must stay out of the child. The agent's own `env`
+ * config and task variables (`ITSAPLAN_*`) are merged on top of this.
+ */
+const CHILD_ENV_KEYS = new Set(['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'LANG', 'TZ', 'TMPDIR']);
+/** Windows basics a child process needs to start at all. */
+const CHILD_ENV_KEYS_WIN = new Set([
+  ...CHILD_ENV_KEYS,
+  'USERNAME',
+  'SYSTEMROOT',
+  'SYSTEMDRIVE',
+  'COMSPEC',
+  'PATHEXT',
+]);
+
+/**
+ * Build the child environment: the allowlisted parent variables (plus
+ * `LC_*` locale variants), then `extra` (agent `env` config and any
+ * task variables) applied in full.
+ */
+export function childEnvironment(parent: NodeJS.ProcessEnv, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const allowed = process.platform === 'win32' ? CHILD_ENV_KEYS_WIN : CHILD_ENV_KEYS;
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(parent)) {
+    if (value === undefined) continue;
+    const upper = key.toUpperCase();
+    if (allowed.has(upper) || upper.startsWith('LC_')) env[key] = value;
+  }
+  return { ...env, ...extra };
+}
+
 export interface SpawnAcpOptions {
   command: string;
   args: string[];
@@ -60,7 +93,7 @@ export async function spawnAcpAgent(options: SpawnAcpOptions): Promise<SpawnedAg
 
   const child = spawn(options.command, options.args, {
     cwd: options.cwd,
-    env: { ...process.env, ...(options.env ?? {}) },
+    env: childEnvironment(process.env, options.env),
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
