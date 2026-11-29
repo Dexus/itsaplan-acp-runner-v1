@@ -140,6 +140,19 @@ describe('ledger runs and events', () => {
     expect(ledger.listRuns({ source: 'queue' })).toHaveLength(1);
     expect(ledger.listRuns({ issueRef: 'test/APP:1' })).toHaveLength(1);
     expect(ledger.listRuns({ limit: 1 })).toHaveLength(1);
+
+    // The per-issue helpers dedupe and board attempts rely on: newest row
+    // without loading the issue's whole history, and a count with no rows.
+    const newest = ledger.createRun({
+      issueRef: 'test/APP:1',
+      source: 'board',
+      trigger: 'board',
+      agent: 'claude',
+    });
+    expect(ledger.latestRunFor('test/APP:1')?.id).toBe(newest.id);
+    expect(ledger.latestRunFor('test/APP:none')?.id ?? null).toBeNull();
+    expect(ledger.countRunsFor('test/APP:1')).toBe(2);
+    expect(ledger.countRunsFor('test/APP:none')).toBe(0);
   });
 
   it('marks cancellation requests', async () => {

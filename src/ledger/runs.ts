@@ -137,6 +137,24 @@ export class RunsRepository {
     return rows.map(toRecord);
   }
 
+  /** The newest run of one issue. Dedupe and eligibility need exactly this
+   * row; `list` would load up to 1000 full rows (result JSON included) per
+   * issue on every scan cycle. */
+  latestFor(issueRef: string): RunRecord | null {
+    const row = this.db
+      .prepare('SELECT * FROM runs WHERE issue_ref = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+      .get(issueRef) as RunRow | undefined;
+    return row ? toRecord(row) : null;
+  }
+
+  /** How many runs an issue has, without loading any of them. */
+  countFor(issueRef: string): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE issue_ref = ?').get(issueRef) as
+      | { n: number }
+      | undefined;
+    return row?.n ?? 0;
+  }
+
   update(id: string, patch: UpdateRunPatch): RunRecord | null {
     const assignments: string[] = [];
     const params: Array<string | number | null> = [];

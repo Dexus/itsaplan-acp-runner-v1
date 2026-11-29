@@ -173,9 +173,8 @@ export function dedupeIssue(issue: DedupeIssueInput, context: DedupeContext): De
   const hash = stateHash(issue);
   if (existing.stateHash !== hash) return { eligible: true, reason: 'changed', issueRef };
 
-  const runs = context.ledger.listRuns({ issueRef, limit: 1000 });
-  const lastRun = runs[0];
-  if (lastRun === undefined) return { eligible: false, reason: 'no-runs', issueRef };
+  const lastRun = context.ledger.latestRunFor(issueRef);
+  if (lastRun === null) return { eligible: false, reason: 'no-runs', issueRef };
 
   if (lastRun.status === 'failed') {
     const failedAt = lastRun.endedAt ?? lastRun.createdAt;

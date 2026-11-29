@@ -107,6 +107,14 @@ export class Ledger {
     return this.runs.list(filter);
   }
 
+  latestRunFor(issueRef: string): RunRecord | null {
+    return this.runs.latestFor(issueRef);
+  }
+
+  countRunsFor(issueRef: string): number {
+    return this.runs.countFor(issueRef);
+  }
+
   markCancelRequested(id: string): boolean {
     return this.runs.markCancelRequested(id);
   }

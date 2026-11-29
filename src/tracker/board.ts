@@ -664,7 +664,7 @@ export class BoardIntake implements Intake {
     }
 
     const agent = this.agentFor(issue);
-    const attempt = this.ledger.listRuns({ issueRef, limit: 1000 }).length + 1;
+    const attempt = this.ledger.countRunsFor(issueRef) + 1;
     this.ledger.createRun({
       id: runId,
       issueRef,
