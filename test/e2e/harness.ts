@@ -64,6 +64,8 @@ export interface HarnessOptions {
   worktreeRoot?: string;
   machine?: string;
   enable?: { queue?: boolean; board?: boolean; chat?: boolean };
+  /** Per-channel API key overrides; distinct keys enable fallback tests. */
+  apiKeys?: { queue?: string; board?: string; chat?: string };
   concurrency?: number;
   agentPreset?: 'claude' | 'codex';
   /** ACP agent script run via the Node binary (defaults to the fake agent). */
@@ -77,6 +79,7 @@ export interface HarnessOptions {
   columns?: string[];
   labels?: string[];
   moveTo?: string | null;
+  worklog?: boolean;
 }
 
 export interface Harness {
@@ -97,6 +100,10 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
   const worktreeRoot = options.worktreeRoot ?? path.join(stateDir, 'worktrees');
   const enable = options.enable ?? { queue: true, board: false, chat: false };
   const apiKey = 'e2e-key';
+  const keys = options.apiKeys ?? {};
+  const queueKey = keys.queue ?? (enable.queue ? apiKey : undefined);
+  const boardKey = keys.board ?? (enable.board ? apiKey : undefined);
+  const chatKey = keys.chat ?? (enable.chat ? apiKey : undefined);
 
   const raw = {
     stateDir,
@@ -109,10 +116,12 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
         repo: options.repo ?? options.remote.clone,
         ...(options.machine ? { machine: options.machine } : {}),
         apiKeys: {
-          ...(enable.queue ? { queue: apiKey } : {}),
-          ...(enable.board ? { board: apiKey } : {}),
-          ...(enable.chat ? { chat: apiKey } : {}),
-          ...(!enable.queue && !enable.board && !enable.chat ? { board: apiKey } : {}),
+          ...(queueKey !== undefined ? { queue: queueKey } : {}),
+          ...(boardKey !== undefined ? { board: boardKey } : {}),
+          ...(chatKey !== undefined ? { chat: chatKey } : {}),
+          ...(queueKey === undefined && boardKey === undefined && chatKey === undefined
+            ? { board: apiKey }
+            : {}),
         },
         intake: {
           queue: { enabled: enable.queue ?? false, concurrency: options.concurrency ?? 1 },
@@ -152,6 +161,7 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
           queue: true,
           board: { comment: true, moveTo: options.moveTo ?? 'In Review' },
           chat: true,
+          worklog: options.worklog ?? true,
         },
       },
     ],

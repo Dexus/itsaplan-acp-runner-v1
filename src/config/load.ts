@@ -368,6 +368,7 @@ function parseReporting(value: unknown, jsonPath: string): ReportingConfig {
       moveTo: moveTo === undefined ? defaults.board.moveTo : moveTo,
     },
     chat: optionalBoolean(object, 'chat', `${jsonPath}.chat`) ?? defaults.chat,
+    worklog: optionalBoolean(object, 'worklog', `${jsonPath}.worklog`) ?? defaults.worklog,
   };
 }
 
@@ -529,6 +530,7 @@ export function configTemplate(): string {
           queue: true,
           board: { comment: true, moveTo: 'In Review' },
           chat: true,
+          worklog: true,
         },
       },
     ],

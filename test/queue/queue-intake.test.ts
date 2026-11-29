@@ -189,33 +189,25 @@ describe('QueueIntake', () => {
     expect(server.count('/agent-runs/claim')).toBe(1);
   });
 
-  it('tolerates a 404 on progress events and throttles them to one per interval', async () => {
+  it('posts no progress events when the claim has no traceEvents', async () => {
     server.on('/agent-runs/claim', (_request, response) => respondJson(response, 200, RUN));
     server.on('/agent-runs/123/heartbeat', (_request, response) => respondJson(response, 200, { canceled: false }));
-    server.on('/agent-runs/123/events', (_request, response) => respondJson(response, 404, { error: 'no events' }));
+    server.on('/agent-runs/123/result', (_request, response) => respondJson(response, 200, { ok: true }));
 
-    let clock = 10_000;
-    const intake = makeIntake(server, { now: () => clock });
+    const intake = makeIntake(server, { flushIntervalMs: 5 });
     const task = (await intake.next(new AbortController().signal))!;
+    expect(task.traceEvents).toBeUndefined();
 
-    await intake.progress(task, { type: 'status', text: 'starting', at: clock });
-    expect(server.count('/agent-runs/123/events')).toBe(1);
-    expect(server.last('/agent-runs/123/events').json()).toMatchObject({
-      type: 'status',
-      text: 'starting',
-      attempt: 2,
-    });
+    await intake.progress(task, { type: 'message', text: 'halfway', at: 1 });
+    await intake.progress(task, { type: 'tool_call', toolCallId: 't1', title: 'Read', at: 2 });
+    await intake.report(task, OUTCOME);
 
-    clock += 500;
-    await intake.progress(task, { type: 'status', text: 'still going', at: clock });
-    expect(server.count('/agent-runs/123/events')).toBe(1);
-
-    clock += 2_000;
-    await intake.progress(task, { type: 'message', text: 'halfway', at: clock });
-    expect(server.count('/agent-runs/123/events')).toBe(2);
-
-    // The 404s never surfaced; the run keeps beating.
+    // No event was streamed, and the run keeps beating and reporting.
+    expect(server.requests.filter((request) => request.path === '/agent-runs/123/events')).toHaveLength(0);
     await expect(intake.heartbeat(task)).resolves.toEqual({ canceled: false });
+    const body = resultBody(server);
+    expect(body['status']).toBe('success');
+    expect(body['usage']).toBeUndefined();
   });
 
   it('settles promptly when aborted during a claim and leaves no dangling request', async () => {

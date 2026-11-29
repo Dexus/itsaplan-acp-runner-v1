@@ -94,7 +94,7 @@ writes the `$schema` reference, so editors validate the file.
       },
       "execution": { "provider": "acp", "orca": { "mode": "worker", "runPerProject": true }, "timeoutMs": 1800000 },
       "permissions": { "mode": "workspace", "allow": [], "deny": [] },
-      "reporting": { "queue": true, "board": { "comment": true, "moveTo": "In Review" }, "chat": true }
+      "reporting": { "queue": true, "board": { "comment": true, "moveTo": "In Review" }, "chat": true, "worklog": true }
     }
   ]
 }
@@ -119,6 +119,7 @@ writes the `$schema` reference, so editors validate the file.
 | `execution.provider` | `acp` | `acp` or `orca` (see [docs/orca-backend.md](docs/orca-backend.md)). |
 | `permissions.mode` | `workspace` | See [Permissions](#permissions). |
 | `reporting.board.moveTo` | `In Review` | Success only; completed/canceled columns are always refused. |
+| `reporting.worklog` | `true` | Post invested time to `POST /issues/{id}/worklogs` after every issue-bound queue or board run (minutes rounded up, local date, `itsaplan-acp: <agent> run <id> (<status>)`). Chat never posts one; failures never fail the run. |
 
 ## Queue vs board vs chat
 
@@ -132,6 +133,8 @@ surfaces twice.
 | Eligibility | The server routes runs to the external agent. | Configured `columns` (plus `labels`, `assignee`); dedupe by state hash; never assumes a truncated scan is complete. | Any message addressed to the external agent. |
 | Fan-out | Safe on any number of machines (one key per machine). | **Exactly one scanner per project** — the server does not arbitrate. | Safe on any number of machines. |
 | Result | `POST /agent-runs/{id}/result`, fenced by the claimed attempt. | Structured comment with a machine-tagged marker; optional column move on success. | AG-UI streamed events + result. |
+| Run activity | AG-UI trace events streamed to `POST /agent-runs/{id}/events` when the claim carries `traceEvents: true` (`{attempt, offset, events}` batches, replayed on transient failure, 200-event cap) — exactly what the issue's run view renders. | — | AG-UI streamed events. |
+| Worklog | Posted after the run (agent key, board key as fallback). | Posted after the run (board key). | Never. |
 | Cancel | Heartbeat reports server cancels; `cancel <run>` works locally. | Dedupe prevents re-runs until the issue changes. | Server close and local cancel both work. |
 
 If a board claim and a queue claim race for the same issue, the queue loop's

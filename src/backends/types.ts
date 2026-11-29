@@ -31,6 +31,12 @@ export interface RunTask {
   systemPrompt?: string;
   trigger: string;
   attempt?: number;
+  /**
+   * Queue runs only: the claimed run asked for AG-UI trace events
+   * (`traceEvents` on the claim response). Progress events are streamed to
+   * `POST /agent-runs/{id}/events` only when this is true.
+   */
+  traceEvents?: boolean;
   chat?: RunChatContext;
 }
 

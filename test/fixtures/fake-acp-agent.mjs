@@ -305,7 +305,9 @@ rl.on('line', (line) => {
         return;
       }
       sessionCounter += 1;
-      const sessionId = `fake-sess-${sessionCounter}`;
+      // Live smokes can force a UUID (the server's /events session binding
+      // rejects free-form ids).
+      const sessionId = process.env.FAKE_ACP_SESSION_ID ?? `fake-sess-${sessionCounter}`;
       sessions.set(sessionId, { id: sessionId, cwd: params.cwd ?? process.cwd(), pendingCancel: null });
       respond(id, { sessionId });
       return;

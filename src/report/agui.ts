@@ -1,10 +1,13 @@
 import type { RunEvent } from '../backends/types.js';
 
 /**
- * AG-UI event reporting for chat (phase 5).
+ * AG-UI event reporting for chat (phase 5) and queue run traces.
  *
  * `AgUiStream` consumes the shared `RunEvent`s a backend emits and turns them
- * into AG-UI event batches for `POST /agent-chats/{id}/events`. Mapping:
+ * into AG-UI event batches. Chat posts them to
+ * `POST /agent-chats/{id}/events`; queue runs post them to
+ * `POST /agent-runs/{id}/events` with `{attempt, offset}` added by the queue
+ * intake's send closure. Mapping:
  *
  * - `message` chunks  -> `TEXT_MESSAGE_START` / `TEXT_MESSAGE_CONTENT` /
  *   `TEXT_MESSAGE_END`. Deltas are coalesced and flushed at ~1500 chars or
@@ -22,6 +25,11 @@ import type { RunEvent } from '../backends/types.js';
  *   completed AG-UI run; there is no cancel event in the locked set).
  * - `thought`        -> ignored; the locked event set has no reasoning type
  *   and mixing thoughts into the assistant text would corrupt the answer.
+ *
+ * `finish`/`fail` accept an optional `finalText` fallback (the queue result
+ * answer): when no text was streamed at all, it is emitted as one complete
+ * text message before the terminal event, so a trace never ends empty. Chat
+ * never passes it and behaves exactly as before.
  *
  * Batches carry at most 200 events per request. A batch whose send fails is
  * kept and replayed ahead of newer events. A `canceled: true` events response
@@ -296,18 +304,23 @@ export class AgUiStream {
 
   /**
    * Mark the AG-UI run complete. `failed` emits `RUN_ERROR` (unless one was
-   * already emitted); `success` and `canceled` emit `RUN_FINISHED`.
+   * already emitted); `success` and `canceled` emit `RUN_FINISHED`. When no
+   * text was streamed and `finalText` carries the run's answer (or partial
+   * answer, for failures), it is emitted as one complete text message before
+   * the terminal event.
    */
-  finish(status: 'success' | 'failed' | 'canceled', errorMessage?: string): void {
+  finish(status: 'success' | 'failed' | 'canceled', errorMessage?: string, finalText?: string): void {
     if (this.closed || this.finished) return;
     if (status === 'failed' && !this.errored) {
       this.closeMessage();
+      this.appendFinalText(finalText);
       const message =
         typeof errorMessage === 'string' && errorMessage.trim() !== '' ? errorMessage : 'run failed';
       this.queue.push({ type: 'RUN_ERROR', message: clampText(message, AGUI_MAX_ERROR_MESSAGE_CHARS) });
       this.errored = true;
     } else {
       this.closeMessage();
+      this.appendFinalText(finalText);
       if (!this.errored) {
         this.queue.push({ type: 'RUN_FINISHED', threadId: this.threadId, runId: this.runId });
       }
@@ -424,6 +437,23 @@ export class AgUiStream {
     this.errored = true;
     // RUN_ERROR terminates the AG-UI run; no RUN_FINISHED after it.
     this.finished = true;
+  }
+
+  /**
+   * Emit the final answer as one complete text message when the run streamed
+   * no text at all (queue traces use this so a trace never ends empty).
+   */
+  private appendFinalText(text: string | undefined): void {
+    if (typeof text !== 'string' || text.trim() === '') return;
+    if (this.lastMessageId !== null) return; // text was already streamed
+    this.messageSeq += 1;
+    const messageId = `${this.runId}:m${this.messageSeq}`;
+    this.queue.push({ type: 'TEXT_MESSAGE_START', messageId, role: 'assistant' });
+    for (const delta of chunkText(text)) {
+      this.queue.push({ type: 'TEXT_MESSAGE_CONTENT', messageId, delta });
+    }
+    this.queue.push({ type: 'TEXT_MESSAGE_END', messageId });
+    this.lastMessageId = messageId;
   }
 
   private onStatus(event: { data?: unknown }): void {

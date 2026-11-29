@@ -47,6 +47,8 @@ export interface QueueRunSpec {
   systemPrompt?: string | null;
   trigger?: string;
   attempts?: number;
+  /** Claimed runs ask for AG-UI trace events only when true. */
+  traceEvents?: boolean;
 }
 
 export interface BoardIssueSpec {
@@ -88,6 +90,13 @@ export class FakeItsaplanServer {
   private readonly canceledRuns = new Set<string>();
   readonly queueResults = new Map<string, Record<string, unknown>>();
   readonly queueEvents = new Map<string, Array<Record<string, unknown>>>();
+
+  // worklog state: recorded entries per issue, plus the api key that posted.
+  readonly worklogs = new Map<number, Array<{ entry: Record<string, unknown>; apiKey: string }>>();
+  /** When non-empty, worklog posts with other keys get 401/403. */
+  worklogAllowedKeys: string[] = [];
+  /** Scriptable worklog failure status; 0 means accept. */
+  worklogFailStatus = 0;
 
   // board state
   private columns: Array<{ id: string; name: string; stateType?: string }> = [
@@ -246,6 +255,7 @@ export class FakeItsaplanServer {
           systemPrompt: next.spec.systemPrompt ?? null,
           trigger: next.spec.trigger ?? 'queue',
           attempts: next.spec.attempts ?? 1,
+          traceEvents: next.spec.traceEvents === true,
         },
       });
       return;
@@ -339,6 +349,35 @@ export class FakeItsaplanServer {
         respondJson(response, 201, { ok: true });
         return;
       }
+    }
+
+    // `/issues/{id}/worklogs`
+    if (request.method === 'POST' && segments.length === 3 && segments[0] === 'issues' && segments[2] === 'worklogs') {
+      const issueId = Number(segments[1]);
+      if (!Number.isInteger(issueId)) {
+        respondJson(response, 404, { error: `no issue ${segments[1]}` });
+        return;
+      }
+      const apiKey = String(request.headers['x-api-key'] ?? '');
+      if (this.worklogFailStatus !== 0) {
+        respondJson(response, this.worklogFailStatus, { error: 'worklog refused' });
+        return;
+      }
+      if (this.worklogAllowedKeys.length > 0 && !this.worklogAllowedKeys.includes(apiKey)) {
+        respondJson(response, 403, { error: 'wrong key for worklogs' });
+        return;
+      }
+      const list = this.worklogs.get(issueId) ?? [];
+      list.push({ entry: (request.json() ?? {}) as Record<string, unknown>, apiKey });
+      this.worklogs.set(issueId, list);
+      respondJson(response, 201, { ok: true });
+      return;
+    }
+    if (request.method === 'GET' && segments.length === 3 && segments[0] === 'issues' && segments[2] === 'worklogs') {
+      const issueId = Number(segments[1]);
+      const entries = this.worklogs.get(issueId) ?? [];
+      respondJson(response, 200, { worklogs: entries.map((item) => item.entry) });
+      return;
     }
 
     // --- chat ---

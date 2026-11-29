@@ -93,6 +93,11 @@ export interface ReportingConfig {
   queue: boolean;
   board: BoardReportingConfig;
   chat: boolean;
+  /**
+   * Post a worklog of invested time (`POST /issues/{id}/worklogs`) after
+   * every issue-bound queue or board run. Chat never posts one.
+   */
+  worklog: boolean;
 }
 
 export interface InstanceConfig {
@@ -177,6 +182,7 @@ export function defaultReporting(): ReportingConfig {
     queue: true,
     board: { comment: true, moveTo: 'In Review' },
     chat: true,
+    worklog: true,
   };
 }
 

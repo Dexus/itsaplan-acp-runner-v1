@@ -5,22 +5,31 @@ import type { ReportContext } from './types.js';
  * Queue result reporting (phase 3).
  *
  * `outcomeToQueueResult` builds the exact payload for
- * `POST /agent-runs/{id}/result`: `{ attempt, status, output, error? }` minus
- * the attempt fence, which belongs to the queue intake (it stores the claimed
- * attempt). The output is a compact markdown block — status, summary,
- * branch/base/commits, a checks table, PR links, pushed yes/no, and the
- * result-file path when known. It never embeds full logs; free-text fields are
- * clamped.
+ * `POST /agent-runs/{id}/result`: `{ attempt, status, output, error?,
+ * usage? }` minus the attempt fence, which belongs to the queue intake (it
+ * stores the claimed attempt). The output leads with the agent's final answer
+ * text when it was captured from the stream, followed by a compact markdown
+ * block — status, branch/base/commits, a checks table, PR links, pushed
+ * yes/no, and the result-file path when known. It never embeds full logs;
+ * free-text fields are clamped.
  */
 
 /** Allowed `status` values on the queue result wire payload. */
 export type QueueResultStatus = 'success' | 'failed';
+
+/** Token totals the server accepts on the queue result (`usage`). */
+export interface QueueResultUsage {
+  inputTokens: number;
+  outputTokens: number;
+}
 
 /** Body posted to `POST /agent-runs/{id}/result` (without the attempt fence). */
 export interface QueueResult {
   status: QueueResultStatus;
   output: string;
   error?: string;
+  /** Captured from the ACP `usage_update` events when the agent reports any. */
+  usage?: QueueResultUsage;
 }
 
 /**
@@ -36,9 +45,17 @@ export interface QueueResultContext {
   resultPath?: string;
   /** Machine that executed the run; included in the output facts. */
   machine?: string;
+  /**
+   * The agent's final answer text (the concatenated stream messages). When
+   * present it leads the output, exactly as the official runner reports the
+   * stream answer; the compact facts and checks follow.
+   */
+  answer?: string;
 }
 
 const MAX_SUMMARY_CHARS = 2_000;
+/** The stream answer gets more room than a summary, but stays bounded. */
+const MAX_ANSWER_CHARS = 4_000;
 const MAX_ERROR_CHARS = 500;
 const MAX_CHECK_NAME_CHARS = 120;
 const MAX_CHECK_DETAIL_CHARS = 200;
@@ -71,8 +88,12 @@ export function formatQueueOutput(outcome: RunOutcome, context?: QueueResultCont
     outcome.status === 'success' ? 'succeeded' : outcome.status === 'canceled' ? 'canceled' : 'failed';
   lines.push(`**Agent run ${statusWord}**`);
   lines.push('');
+  // The stream answer (the agent's own final text) leads when known; without
+  // one the outcome summary is the best description of the run.
+  const answer = context?.answer !== undefined ? context.answer.trim() : '';
   const summary = clamp(outcome.summary ?? '', MAX_SUMMARY_CHARS);
-  lines.push(summary === '' ? '(no summary)' : summary);
+  const body = answer !== '' ? clamp(answer, MAX_ANSWER_CHARS) : summary;
+  lines.push(body === '' ? '(no summary)' : body);
 
   const facts: string[] = [];
   if (context?.branch !== undefined && context.branch.trim() !== '') {

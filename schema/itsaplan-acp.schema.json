@@ -228,7 +228,12 @@
             }
           }
         },
-        "chat": { "type": "boolean", "default": true }
+        "chat": { "type": "boolean", "default": true },
+        "worklog": {
+          "type": "boolean",
+          "default": true,
+          "description": "Post invested time to POST /issues/{id}/worklogs after every issue-bound queue or board run. Chat never posts one; failures never fail the run."
+        }
       }
     }
   }

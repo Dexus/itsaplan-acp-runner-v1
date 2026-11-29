@@ -15,11 +15,12 @@ import type { Backend, RunEvent, RunOutcome, RunTask, Workspace } from '../backe
 import { AcpBackend, ledgerHandoff } from '../backends/acp.js';
 import { OrcaBackend, type OrcaCliOptions } from '../backends/orca.js';
 import { AcpSessionStore } from '../acp/sessions.js';
-import { TrackerClient } from '../tracker/client.js';
+import { ItsaplanApiError, TrackerClient } from '../tracker/client.js';
 import { createQueueIntake, QUEUE_CLAIM_TIMEOUT_MS } from '../tracker/queue.js';
 import { createBoardIntake } from '../tracker/board.js';
 import { createChatIntake, CHAT_CLAIM_TIMEOUT_MS } from '../tracker/chat.js';
 import type { Intake, IntakeFactoryContext } from './types.js';
+import { worklogEntry } from '../report/worklog.js';
 import { WorkspaceManager, branchNameFor, isProcessAlive, resultFilePath } from '../workspace/index.js';
 import { buildHandoff, type HandoffComment, type HandoffRun } from '../workspace/handoff.js';
 import { OrcaWorkspaceProvider } from '../workspace/orca.js';
@@ -108,6 +109,8 @@ interface InstanceRunner {
   sessions: AcpSessionStore;
   client: TrackerClient;
   agentName: string;
+  /** Per-API-key worklog clients (queue key, board key). */
+  worklogClients: Map<string, TrackerClient>;
   counts: SchedulerRunCounts;
 }
 
@@ -397,6 +400,7 @@ export class Scheduler {
         ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
       }),
       agentName: instance.agent.preset,
+      worklogClients: new Map<string, TrackerClient>(),
       counts: { claimed: 0, started: 0, succeeded: 0, failed: 0, canceled: 0, dropped: 0 },
     };
 
@@ -407,6 +411,7 @@ export class Scheduler {
           logger,
           ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
           claimTimeoutMs: this.once ? Math.min(QUEUE_CLAIM_TIMEOUT_MS, 5_000) : undefined,
+          onServerClose: (task) => this.abortTask(task.runId, 'server closed the run'),
         },
       );
       runner.intakes.push(runner.queueIntake);
@@ -952,9 +957,10 @@ export class Scheduler {
     workspace: EnsureResult | null,
     log: Logger,
   ): Promise<void> {
+    const endedAt = this.now();
     this.ledger.updateRun(task.runId, {
       status: outcome.status,
-      endedAt: this.now(),
+      endedAt,
       acpSessionId: outcome.sessionId ?? null,
       ...(outcome.error === undefined ? {} : { error: outcome.error }),
       resultJson: JSON.stringify(outcome),
@@ -1017,6 +1023,11 @@ export class Scheduler {
       log.error('result report failed', { error });
     }
 
+    // Worklog of invested time: queue and board runs bound to an issue, never
+    // chat. Best-effort; a failure never fails the run.
+    const finalRow = this.ledger.getRun(task.runId);
+    await this.postWorklog(runner, task, outcome.status, finalRow?.startedAt ?? null, endedAt, log);
+
     await intake.release?.(task).catch(() => {});
     const issueRef = this.issueRefFor(runner.instance, task);
     this.ledger.releaseLease(`issue:${issueRef}`, task.runId);
@@ -1052,6 +1063,87 @@ export class Scheduler {
     }
     await intake.release?.(task).catch(() => {});
     this.ledger.releaseLease(`issue:${issueRef}`, task.runId);
+  }
+
+  // --- worklog ---------------------------------------------------------------
+
+  /**
+   * Post one worklog entry for a finished issue-bound run (queue or board;
+   * chat never posts). The queue's agent key is used for queue runs and the
+   * board/personal key for board runs; a 401/403 tries the other configured
+   * key once. Any failure is logged and swallowed — it can never fail the run.
+   */
+  private async postWorklog(
+    runner: InstanceRunner,
+    task: RunTask,
+    status: RunOutcome['status'],
+    startedAt: number | null,
+    endedAt: number,
+    log: Logger,
+  ): Promise<void> {
+    const instance = runner.instance;
+    if (instance.reporting.worklog !== true) return;
+    if (task.source !== 'queue' && task.source !== 'board') return;
+    const issueId = task.issue?.id;
+    if (issueId === null || issueId === undefined) {
+      log.debug('run has no issue id; skipping worklog', {});
+      return;
+    }
+    const entry = worklogEntry({
+      runId: task.runId,
+      agent: runner.agentName,
+      status,
+      startedAt,
+      endedAt,
+    });
+    const primary = task.source === 'queue' ? instance.apiKeys.queue : instance.apiKeys.board;
+    const fallback = task.source === 'queue' ? instance.apiKeys.board : instance.apiKeys.queue;
+    try {
+      await this.sendWorklog(runner, issueId, entry, primary!);
+      log.info('worklog posted', { issueId, minutes: entry.minutes, spentOn: entry.spentOn });
+    } catch (error) {
+      const permissionDenied = error instanceof ItsaplanApiError && (error.status === 401 || error.status === 403);
+      if (permissionDenied && fallback !== undefined && fallback !== primary) {
+        try {
+          await this.sendWorklog(runner, issueId, entry, fallback);
+          log.info('worklog posted with the fallback key', { issueId, minutes: entry.minutes });
+          return;
+        } catch (fallbackError) {
+          log.warn('worklog failed with both keys; continuing', {
+            issueId,
+            error: fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
+          });
+          return;
+        }
+      }
+      log.warn('worklog post failed; continuing', {
+        issueId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private async sendWorklog(
+    runner: InstanceRunner,
+    issueId: number,
+    entry: { minutes: number; spentOn: string; note: string },
+    apiKey: string,
+  ): Promise<void> {
+    const client = this.worklogClient(runner, apiKey);
+    await client.post(`/issues/${encodeURIComponent(String(issueId))}/worklogs`, entry);
+  }
+
+  private worklogClient(runner: InstanceRunner, apiKey: string): TrackerClient {
+    let client = runner.worklogClients.get(apiKey);
+    if (client === undefined) {
+      client = new TrackerClient({
+        baseUrl: runner.instance.url,
+        apiKey,
+        ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
+      });
+      runner.worklogClients.set(apiKey, client);
+    }
+    return client;
   }
 
   private abortTask(runId: string, reason: string): void {

@@ -1,0 +1,206 @@
+import { afterEach, afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { localDateString } from '../../src/report/worklog.js';
+import { FakeItsaplanServer } from './server.js';
+import { buildHarness, makeRemoteRepo, type Harness, type RemoteRepo } from './harness.js';
+
+describe('e2e run trace and worklog parity', () => {
+  let server: FakeItsaplanServer;
+  let remote: RemoteRepo;
+  let harness: Harness;
+
+  beforeAll(async () => {
+    server = new FakeItsaplanServer();
+    await server.start();
+    remote = await makeRemoteRepo();
+  });
+
+  beforeEach(() => {
+    server.worklogAllowedKeys = [];
+    server.worklogFailStatus = 0;
+  });
+
+  afterEach(async () => {
+    await harness?.cleanup();
+    server.queueResults.clear();
+    server.queueEvents.clear();
+    server.worklogs.clear();
+    server.comments.clear();
+    server.requests.length = 0;
+    server.setBoardIssues([]);
+  });
+
+  afterAll(async () => {
+    await server.stop();
+    await remote.cleanup();
+  });
+
+  it('streams the AG-UI trace for a traced queue run and posts a worklog', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { queue: true },
+      agentEnv: { FAKE_ACP_SESSION_ID: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d' },
+    });
+    server.enqueueRun({
+      id: 'run_201',
+      issueId: 9,
+      issueIdentifier: 'APP-9',
+      prompt: 'Fix the login flow.',
+      traceEvents: true,
+    });
+
+    const summary = await harness.runOnce();
+    expect(summary.instances[0]!.counts).toMatchObject({ claimed: 1, started: 1, succeeded: 1 });
+
+    // The trace arrived as {attempt, offset, events} batches, fenced and
+    // continuous, with the ACP session bound to the first batch.
+    const batches = server.queueEvents.get('run_201') ?? [];
+    expect(batches.length).toBeGreaterThanOrEqual(1);
+    let sent = 0;
+    for (const batch of batches) {
+      expect(batch['attempt']).toBe(1);
+      expect(batch['offset']).toBe(sent);
+      const events = batch['events'] as Array<{ type: string }>;
+      expect(events.length).toBeLessThanOrEqual(200);
+      expect(events.length).toBeGreaterThanOrEqual(1);
+      sent += events.length;
+    }
+    expect(sent).toBeGreaterThan(3);
+    expect(batches[0]!['sessionId']).toBe('a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d');
+    const types = batches.flatMap((batch: Record<string, unknown>) =>
+      (batch['events'] as Array<{ type: string }>).map((e) => e.type));
+    expect(types[0]).toBe('RUN_STARTED');
+    expect(types[types.length - 1]).toBe('RUN_FINISHED');
+    expect(types).toContain('TEXT_MESSAGE_CONTENT');
+    expect(types).not.toContain('RUN_ERROR');
+
+    // The result carries the agent's answer text.
+    const result = server.queueResults.get('run_201');
+    expect(result!['status']).toBe('success');
+    expect(String(result!['output'])).toContain('Fake agent working in');
+
+    // The worklog of invested time landed on the issue.
+    const entries = server.worklogs.get(9) ?? [];
+    expect(entries).toHaveLength(1);
+    const entry = entries[0]!;
+    expect(entry.apiKey).toBe('e2e-key');
+    expect(entry.entry['minutes']).toBe(1);
+    expect(entry.entry['spentOn']).toBe(localDateString(Date.now()));
+    expect(entry.entry['note']).toBe('itsaplan-acp: claude run run_201 (success)');
+  });
+
+  it('streams tool events and captures token usage end to end', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { queue: true },
+      agentEnv: { FAKE_ACP_MODE: 'tool-calls' },
+    });
+    server.enqueueRun({
+      id: 'run_210',
+      issueId: 13,
+      issueIdentifier: 'APP-13',
+      traceEvents: true,
+    });
+
+    const summary = await harness.runOnce();
+    expect(summary.instances[0]!.counts).toMatchObject({ started: 1, succeeded: 1 });
+
+    const batches = server.queueEvents.get('run_210') ?? [];
+    const types = batches.flatMap((batch: Record<string, unknown>) =>
+      (batch['events'] as Array<{ type: string }>).map((e) => e.type));
+    expect(types).toContain('TOOL_CALL_START');
+    // (No TOOL_CALL_ARGS: the fake agent sends rawInput, which the shared
+    // stream does not map — identical to chat behavior.)
+    expect(types).toContain('TOOL_CALL_END');
+    expect(types).toContain('TOOL_CALL_RESULT');
+    expect(types[types.length - 1]).toBe('RUN_FINISHED');
+
+    // The fake agent's usage_update (context tokens) lands in the result.
+    const result = server.queueResults.get('run_210');
+    expect(result!['usage']).toEqual({ inputTokens: 1000, outputTokens: 0 });
+    expect(String(result!['output'])).toContain('Ran echo hello.');
+    expect(server.worklogs.get(13)).toHaveLength(1);
+  });
+
+  it('keeps batches coming without a trace when the claim has traceEvents false', async () => {
+    harness = await buildHarness({ remote, serverUrl: server.baseUrl, enable: { queue: true } });
+    server.enqueueRun({ id: 'run_202', issueId: 10, issueIdentifier: 'APP-10' });
+
+    const summary = await harness.runOnce();
+    expect(summary.instances[0]!.counts.succeeded).toBe(1);
+    expect(server.queueEvents.get('run_202')).toBeUndefined();
+    // The worklog still lands: invested time is independent of the trace.
+    expect(server.worklogs.get(10)).toHaveLength(1);
+    expect((server.worklogs.get(10)!)[0]!.entry['note']).toBe('itsaplan-acp: claude run run_202 (success)');
+  });
+
+  it('posts the worklog with the board key after the queue key is refused', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { queue: true },
+      apiKeys: { queue: 'e2e-queue-key', board: 'e2e-board-key' },
+    });
+    server.worklogAllowedKeys = ['e2e-board-key'];
+    server.enqueueRun({ id: 'run_203', issueId: 11, issueIdentifier: 'APP-11' });
+
+    const summary = await harness.runOnce();
+    expect(summary.instances[0]!.counts.succeeded).toBe(1);
+
+    const entries = server.worklogs.get(11) ?? [];
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.apiKey).toBe('e2e-board-key');
+    expect(entries[0]!.entry['minutes']).toBe(1);
+  });
+
+  it('never fails a run when the worklog post fails', async () => {
+    harness = await buildHarness({ remote, serverUrl: server.baseUrl, enable: { queue: true } });
+    server.worklogFailStatus = 500;
+    server.enqueueRun({ id: 'run_204', issueId: 12, issueIdentifier: 'APP-12' });
+
+    const summary = await harness.runOnce();
+    expect(summary.instances[0]!.counts).toMatchObject({ succeeded: 1, failed: 0 });
+    expect(server.queueResults.get('run_204')!['status']).toBe('success');
+    expect(server.worklogs.get(12)).toBeUndefined();
+  });
+
+  it('posts a worklog for board runs with the board key', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { board: true },
+      apiKeys: { board: 'e2e-board-key' },
+      columns: ['To Do'],
+    });
+    server.setBoardIssues([
+      { id: 77, identifier: 'APP-77', columnId: 'col-1', updatedAt: '2026-01-01T00:00:00Z' },
+    ]);
+
+    const summary = await harness.runOnce();
+    expect(summary.instances[0]!.counts.succeeded).toBe(1);
+
+    const entries = server.worklogs.get(77) ?? [];
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.apiKey).toBe('e2e-board-key');
+    expect(entries[0]!.entry['note']).toMatch(/^itsaplan-acp: claude run .+ \(success\)$/);
+    expect(entries[0]!.entry['spentOn']).toBe(localDateString(Date.now()));
+  });
+
+  it('skips the worklog for chat runs and when reporting.worklog is false', async () => {
+    harness = await buildHarness({
+      remote,
+      serverUrl: server.baseUrl,
+      enable: { chat: true },
+      worklog: false,
+    });
+    server.enqueueChatMessage({ id: 9001, threadId: 'thread-1', prompt: 'Say hello.' });
+
+    const summary = await harness.runOnce();
+    expect(summary.instances[0]!.counts.succeeded).toBe(1);
+    expect(
+      server.requests.filter((request: { path: string }) => request.path.endsWith('/worklogs')),
+    ).toHaveLength(0);
+    expect(server.chatResults.get('9001')!['status']).toBe('success');
+  });
+});

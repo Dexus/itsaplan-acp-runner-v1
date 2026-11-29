@@ -39,9 +39,11 @@ sibling temp file, then rename).
 
 | Surface | Payload |
 | --- | --- |
-| Queue | `{ attempt, status: success|failed, output, error? }` — `output` is compact markdown with branch/base, commits, a checks table, PRs, pushed, result-file path, and machine; fenced by the claimed attempt. |
+| Queue | `{ attempt, status: success|failed, output, error?, usage? }` — `output` leads with the agent's final answer text (the stream answer) followed by compact markdown with branch/base, commits, a checks table, PRs, pushed, result-file path, and machine; fenced by the claimed attempt. `usage: { inputTokens, outputTokens }` is captured from the ACP `usage_update` events when the agent reports them. |
+| Queue trace | While the run executes, AG-UI events stream to `POST /agent-runs/{id}/events` as `{ attempt, offset, events, sessionId? }` batches — the same events the issue's run activity renders. `offset` starts at 0 and advances only after a successful post; a transient failure (408/429/5xx/network) keeps the batch and replays it byte-identical, a 404/405 disables the trace for that run, and the ACP session id rides the first batch. Runs claimed without `traceEvents: true` post nothing. |
 | Board | A structured comment `<!-- itsaplan-acp:run id=… agent=… status=… branch=… commits=… machine=… -->` plus the human summary; on success only, an optional move to `reporting.board.moveTo` (never into completed/canceled columns). |
 | Chat | AG-UI events streamed while the agent runs (`TEXT_MESSAGE_*`, `RUN_*`), then the result body; usage events are captured when the agent reports them. |
+| Worklog | After every issue-bound queue or board run (any status; never chat): `POST /issues/{issueId}/worklogs` with `{ minutes: max(1, ceil(elapsed/60s)), spentOn: <local end date>, note: "itsaplan-acp: <agent> run <runId> (<status>)" }`. Queue runs use the agent key with the board key as a 401/403 fallback, board runs the board key; a failure is logged and never fails the run. Disable with `reporting.worklog: false`. |
 
 Every report includes branch, base, commit SHAs, and pushed yes/no.
 `reportToQueue`/`reportToBoard` never embed full logs; free-text fields are

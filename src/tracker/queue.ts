@@ -1,6 +1,7 @@
 import type { RunEvent, RunOutcome, RunSource, RunTask } from '../backends/types.js';
 import type { HeartbeatResult, Intake, IntakeFactoryContext } from '../intake/types.js';
-import { outcomeToQueueResult, type QueueResultContext } from '../report/queue.js';
+import { outcomeToQueueResult, type QueueResultContext, type QueueResultUsage } from '../report/queue.js';
+import { AgUiStream, type AgUiBatch, type AgUiSendOutcome } from '../report/agui.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import { redactSecrets } from '../util/redact.js';
 import { ItsaplanApiError, TrackerClient } from './client.js';
@@ -9,19 +10,29 @@ import { ItsaplanApiError, TrackerClient } from './client.js';
  * Queue intake (phase 3). Claims external-agent runs from
  * `POST /agent-runs/claim` (long poll ~30s, client timeout 35s), keeps the
  * claim alive with heartbeats, reports results fenced by the claimed attempt,
- * and forwards progress events best-effort.
+ * and streams AG-UI trace events for runs claimed with `traceEvents: true`.
+ *
+ * Trace events (parity with the official `@itsaplan/runner`): backend events
+ * are mapped by the shared `AgUiStream` and posted in batches to
+ * `POST /agent-runs/{id}/events` as `{attempt, offset, events, sessionId?}`.
+ * `offset` starts at 0 and advances by `events.length` only after a
+ * successful post; a batch that fails transitively (408/429/5xx/network) is
+ * kept and replayed byte-identical ahead of newer events. A 404/405 (trace
+ * not supported) or any other permanent client error disables further posts
+ * for that run. An event post can never fail the run.
  *
  * All HTTP goes through the shared `TrackerClient` (`x-api-key`, redacted
- * errors). 5xx and network failures retry with exponential backoff + jitter
- * (at most 5 retries, delays capped at 30s); 429 honors `Retry-After`; other
- * 4xx fail immediately. A 409/410 means the claimed attempt is stale: the
- * heartbeat reports the run as canceled and the result is logged, not retried.
+ * errors). Claim, heartbeat, and result retry 5xx/network failures with
+ * exponential backoff + jitter (at most 5 retries, delays capped at 30s); 429
+ * honors `Retry-After`; other 4xx fail immediately. A 409/410 means the
+ * claimed attempt is stale: the heartbeat reports the run as canceled and the
+ * result is logged, not retried.
  */
 
 /** Client timeout for the claim long poll (server holds ~30s). */
 export const QUEUE_CLAIM_TIMEOUT_MS = 35_000;
-/** At most one progress event request per interval. */
-export const QUEUE_PROGRESS_INTERVAL_MS = 2_000;
+/** Trace batches flush on at most this cadence (the `AgUiStream` timer). */
+export const QUEUE_TRACE_FLUSH_MS = 500;
 
 export interface QueueRetryPolicy {
   /** Extra attempts after the first; default 5. */
@@ -39,12 +50,17 @@ export interface QueueIntakeOptions {
   fetch?: typeof fetch;
   claimTimeoutMs?: number;
   retry?: QueueRetryPolicy;
-  /** Progress throttle window; default 2s. */
-  progressIntervalMs?: number;
+  /** Trace batch flush window; default 500ms. */
+  flushIntervalMs?: number;
   logger?: Logger;
   /** Injectable clock and sleep for tests. */
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /**
+   * Fired once when the server closes a traced run (an events response
+   * reports `canceled: true`). The scheduler aborts the backend here.
+   */
+  onServerClose?: (task: RunTask) => void;
 }
 
 /** Wire shape of a claimed agent run; fields are intentionally lenient. */
@@ -111,7 +127,27 @@ function queueRunToTask(run: QueueAgentRun, instanceName: string, projectRef: st
     attempt: typeof run.attempts === 'number' && Number.isFinite(run.attempts) ? run.attempts : undefined,
   };
   if (typeof run.systemPrompt === 'string') task.systemPrompt = run.systemPrompt;
+  if (run.traceEvents === true) task.traceEvents = true;
   return task;
+}
+
+/** Per-run trace/report state, keyed by run id. */
+interface QueueRunState {
+  task: RunTask;
+  /** Lazily created on the first progress event of a traced run. */
+  stream: AgUiStream | null;
+  /** Trace disabled for this run (route unsupported or permanent client error). */
+  disabled: boolean;
+  /** The server closed the run; nothing is sent after this. */
+  closed: boolean;
+  /** Events sent successfully so far; the fence for the next batch. */
+  offset: number;
+  /** Last captured `usage_update` totals, when the agent reports any. */
+  lastUsage: QueueResultUsage | null;
+  /** Redacted text of the last `error` event. */
+  errorText: string | undefined;
+  /** Concatenated agent message text (the stream answer). */
+  answer: string;
 }
 
 function isFencedError(error: unknown): error is ItsaplanApiError {
@@ -120,6 +156,33 @@ function isFencedError(error: unknown): error is ItsaplanApiError {
 
 function isCanceledPayload(payload: unknown): boolean {
   return Boolean(payload) && typeof payload === 'object' && (payload as Record<string, unknown>)['canceled'] === true;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function firstFiniteNumber(source: Record<string, unknown>, keys: string[]): number | undefined {
+  for (const key of keys) {
+    const value = source[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value;
+  }
+  return undefined;
+}
+
+/**
+ * Token totals from an ACP `usage_update` record. Standard ACP carries
+ * `used` (tokens in context) and `size`; agents that report true
+ * input/output token counts win when the fields are present.
+ */
+function usageTotalsFrom(data: unknown): QueueResultUsage | null {
+  const record = asRecord(data);
+  if (record === null) return null;
+  const input = firstFiniteNumber(record, ['inputTokens', 'input_tokens', 'used']);
+  const output = firstFiniteNumber(record, ['outputTokens', 'output_tokens']);
+  if (input === undefined && output === undefined) return null;
+  return { inputTokens: Math.round(input ?? 0), outputTokens: Math.round(output ?? 0) };
 }
 
 function abortErrorFrom(signal: AbortSignal): Error {
@@ -193,6 +256,11 @@ function mergeSignals(primary: AbortSignal, secondary: AbortSignal | undefined):
   return AbortSignal.any([primary, secondary]);
 }
 
+/** True for UUID-shaped session ids (the server's `/events` contract). */
+function isUuidLike(value: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+}
+
 export class QueueIntake implements Intake {
   readonly source: RunSource = 'queue';
 
@@ -204,16 +272,17 @@ export class QueueIntake implements Intake {
   private readonly client: TrackerClient;
   private readonly claimTimeoutMs: number;
   private readonly retry: Required<QueueRetryPolicy>;
-  private readonly progressIntervalMs: number;
+  private readonly flushIntervalMs: number;
   private readonly logger: Logger;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly onServerClose?: (task: RunTask) => void;
   /** `Retry-After` hints keyed by request URL (pruned by the fetch wrapper). */
   private readonly retryAfterMs = new Map<string, number>();
   /** Claimed attempts keyed by run id; the fence for heartbeat and result. */
   private readonly attempts = new Map<string, number>();
-  private progressLastSentAt: number | null = null;
-  private progressInFlight = false;
+  /** Per-run trace state keyed by run id. */
+  private readonly runs = new Map<string, QueueRunState>();
 
   constructor(context: IntakeFactoryContext, options: QueueIntakeOptions = {}) {
     this.instanceName = context.instanceName;
@@ -228,10 +297,11 @@ export class QueueIntake implements Intake {
       maxDelayMs: options.retry?.maxDelayMs ?? 30_000,
       jitter: options.retry?.jitter ?? true,
     };
-    this.progressIntervalMs = options.progressIntervalMs ?? QUEUE_PROGRESS_INTERVAL_MS;
+    this.flushIntervalMs = options.flushIntervalMs ?? QUEUE_TRACE_FLUSH_MS;
     this.logger = (options.logger ?? silentLogger).child({ source: 'queue' });
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? abortAwareSleep;
+    this.onServerClose = options.onServerClose;
     this.client = new TrackerClient({
       baseUrl: context.baseUrl,
       apiKey: context.apiKey,
@@ -248,12 +318,18 @@ export class QueueIntake implements Intake {
     );
     const run = extractQueueRun(payload);
     if (run === null) return null;
+    // A redelivery of the same run id starts fresh state (a new attempt);
+    // stop any stream the previous delivery left retrying.
+    const prior = this.runs.get(String(run.id));
+    prior?.stream?.close();
+    this.runs.delete(String(run.id));
     const task = queueRunToTask(run, this.instanceName, this.projectRef);
     if (task.attempt !== undefined) this.attempts.set(task.runId, task.attempt);
     this.logger.debug('claimed queue run', {
       runId: task.runId,
       issue: task.issue?.identifier,
       attempt: task.attempt,
+      traceEvents: task.traceEvents === true,
     });
     return task;
   }
@@ -281,26 +357,39 @@ export class QueueIntake implements Intake {
   }
 
   /**
-   * Post the run result, fenced by the claimed attempt. A `canceled` outcome
-   * maps to `failed` with `error: 'canceled'`. A 409/410 means another attempt
-   * owns the run: it is logged and never retried.
+   * Flush the AG-UI trace, then post the run result, fenced by the claimed
+   * attempt. A `canceled` outcome maps to `failed` with `error: 'canceled'`.
+   * A 409/410 means another attempt owns the run: it is logged and never
+   * retried.
    *
-   * The optional context carries workspace facts (branch/base/pushed and the
-   * result-file path) into the markdown output; the shared `Intake` contract
-   * has no slot for them yet.
+   * The result body carries the captured token `usage` and the `output` leads
+   * with the agent's final answer text (the stream answer), exactly as the
+   * official runner reports. The optional context carries workspace facts
+   * (branch/base/pushed and the result-file path) into the markdown tail.
    */
   async report(task: RunTask, outcome: RunOutcome, context?: QueueResultContext): Promise<void> {
+    const state = this.stateFor(task);
+    await this.finishTrace(state, outcome);
     const attempt = this.attemptFor(task);
     const route = `/agent-runs/${encodeURIComponent(task.runId)}/result`;
-    const result = outcomeToQueueResult(outcome, context);
+    const result = outcomeToQueueResult(outcome, {
+      ...context,
+      answer: this.redact(state.answer),
+    });
     const body: Record<string, unknown> = {};
     if (attempt !== undefined) body['attempt'] = attempt;
     body['status'] = result.status;
     body['output'] = this.redact(result.output);
     if (result.error !== undefined) body['error'] = this.redact(result.error);
+    if (state.lastUsage !== null) body['usage'] = state.lastUsage;
     try {
       await this.post<unknown>(route, body, { signal: this.contextSignal });
-      this.logger.info('reported queue result', { runId: task.runId, status: result.status, attempt });
+      this.logger.info('reported queue result', {
+        runId: task.runId,
+        status: result.status,
+        attempt,
+        usage: state.lastUsage,
+      });
     } catch (error) {
       if (isFencedError(error)) {
         this.logger.warn('queue result fenced: stale attempt, not retrying', {
@@ -318,39 +407,192 @@ export class QueueIntake implements Intake {
 
   /** Best-effort: the queue has nothing to release server-side. */
   async release(task: RunTask): Promise<void> {
+    const state = this.runs.get(task.runId);
+    if (state !== undefined) {
+      // The result is out; stop any parked-batch retries and drop the state.
+      state.stream?.close();
+      this.runs.delete(task.runId);
+    }
     this.attempts.delete(task.runId);
   }
 
   /**
-   * Forward a progress event to `POST /agent-runs/{id}/events`.
+   * Feed one backend event into the per-run state.
    *
-   * Not part of the shared `Intake` contract yet; the scheduler can call it
-   * when present. Best-effort: throttled to at most one request per
-   * `progressIntervalMs`, never retried past the standard policy, and errors
-   * (including 404/405) are swallowed so they can never fail the run.
+   * Not part of the shared `Intake` contract; the scheduler calls it when
+   * present. `message` text always accumulates into the stream answer (the
+   * result output reports it), `usage` events are captured for the result
+   * body, and everything else is mapped into the AG-UI trace stream when the
+   * claimed run asked for `traceEvents`. Never throws: trace delivery is
+   * best-effort with replay, and no event can fail the run.
    */
   async progress(task: RunTask, event: RunEvent): Promise<void> {
-    if (this.progressInFlight) return;
-    const at = this.now();
-    if (this.progressLastSentAt !== null && at - this.progressLastSentAt < this.progressIntervalMs) return;
-    this.progressLastSentAt = at;
-    this.progressInFlight = true;
-    const attempt = this.attemptFor(task);
-    const body: Record<string, unknown> = { ...(event as Record<string, unknown>) };
+    const state = this.stateFor(task);
+    if (event.type === 'message') {
+      state.answer += typeof event.text === 'string' ? event.text : '';
+    }
+    switch (event.type) {
+      case 'usage': {
+        const usage = usageTotalsFrom(event.data);
+        if (usage !== null) state.lastUsage = usage;
+        return;
+      }
+      case 'error': {
+        const text = typeof event.text === 'string' && event.text !== '' ? this.redact(event.text) : undefined;
+        if (text !== undefined) state.errorText = text;
+        this.tracePush(state, text === undefined ? event : { ...event, text });
+        return;
+      }
+      case 'message':
+      case 'thought':
+      case 'tool_call':
+      case 'tool_result':
+      case 'plan':
+      case 'status':
+        this.tracePush(state, event);
+        return;
+    }
+  }
+
+  // --- trace internals -----------------------------------------------------
+
+  private tracePush(state: QueueRunState, event: RunEvent): void {
+    if (state.task.traceEvents !== true || state.disabled || state.closed) return;
+    this.streamFor(state).push(event);
+  }
+
+  private stateFor(task: RunTask): QueueRunState {
+    let state = this.runs.get(task.runId);
+    if (state === undefined) {
+      state = {
+        task,
+        stream: null,
+        disabled: false,
+        closed: false,
+        offset: 0,
+        lastUsage: null,
+        errorText: undefined,
+        answer: '',
+      };
+      this.runs.set(task.runId, state);
+    }
+    return state;
+  }
+
+  private streamFor(state: QueueRunState): AgUiStream {
+    if (state.stream !== null) return state.stream;
+    const task = state.task;
+    const stream = new AgUiStream({
+      // The official runner labels queue traces `run-<id>`.
+      threadId: `run-${task.runId}`,
+      runId: task.runId,
+      sessionId: null,
+      send: (batch) => this.sendTraceBatch(state, batch),
+      flushIntervalMs: this.flushIntervalMs,
+      onSendError: (error) => this.onTraceSendError(state, error),
+      onServerCancel: () => this.markTraceClosed(state, 'events'),
+    });
+    state.stream = stream;
+    return stream;
+  }
+
+  /**
+   * Post one AG-UI batch. No inline retry: a failed batch is parked by the
+   * `AgUiStream` and replayed byte-identical. `offset` advances only after a
+   * successful post, so the server can dedupe replays. The session id rides
+   * only when it is UUID-shaped — the server rejects anything else, so an
+   * agent with free-form session ids keeps its trace without the binding
+   * (the same guard the official runner applies).
+   */
+  private async sendTraceBatch(state: QueueRunState, batch: AgUiBatch): Promise<AgUiSendOutcome> {
+    const attempt = this.attemptFor(state.task);
+    const body: Record<string, unknown> = {
+      offset: state.offset,
+      events: batch.events,
+    };
     if (attempt !== undefined) body['attempt'] = attempt;
-    try {
-      await this.post<unknown>(
-        `/agent-runs/${encodeURIComponent(task.runId)}/events`,
-        body,
-        { signal: this.contextSignal },
-      );
-    } catch (error) {
-      this.logger.debug('queue progress post failed; ignoring', {
-        runId: task.runId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      this.progressInFlight = false;
+    if (batch.sessionId !== undefined && isUuidLike(batch.sessionId)) body['sessionId'] = batch.sessionId;
+    const payload = await this.client.post<unknown>(
+      `/agent-runs/${encodeURIComponent(state.task.runId)}/events`,
+      body,
+      { signal: this.contextSignal },
+    );
+    state.offset += batch.events.length;
+    return { canceled: isCanceledPayload(payload) ? true : undefined };
+  }
+
+  /**
+   * Classify a failed trace post. Transient failures (408/429/5xx/network)
+   * leave the batch parked for replay; 404/405 mean the route is not
+   * supported, and other permanent 4xx mean the server will not accept the
+   * batch as-is — both disable further posts for this run. The run itself
+   * always continues.
+   */
+  private onTraceSendError(state: QueueRunState, error: unknown): void {
+    const runId = state.task.runId;
+    if (error instanceof ItsaplanApiError) {
+      const status = error.status;
+      if (status === 408 || status === 429 || status >= 500 || status === 0) {
+        this.logger.debug('queue trace post failed; batch kept for replay', { runId, status });
+        return;
+      }
+      const reason =
+        status === 404 || status === 405
+          ? 'trace events not supported by this instance'
+          : 'trace events rejected; disabling for this run';
+      this.disableTrace(state, `${reason} (${status})`);
+      return;
+    }
+    this.logger.debug('queue trace post failed; batch kept for replay', {
+      runId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+
+  private disableTrace(state: QueueRunState, reason: string): void {
+    if (state.disabled) return;
+    state.disabled = true;
+    state.stream?.close();
+    this.logger.info('queue trace disabled for run', { runId: state.task.runId, reason });
+  }
+
+  private markTraceClosed(state: QueueRunState, via: string): void {
+    if (state.closed) return;
+    state.closed = true;
+    state.stream?.close();
+    this.logger.info('queue run closed by server; stopping trace events', { runId: state.task.runId, via });
+    this.onServerClose?.(state.task);
+  }
+
+  /**
+   * End the AG-UI run: terminal event plus the final answer text on success,
+   * `RUN_ERROR` plus the partial text on failure. Flushes once; a parked
+   * batch gets a single timer-cycle retry, mirroring the official runner's
+   * one final retry. Best-effort: a trace that still cannot be sent is
+   * dropped (never fails the run), and `release` stops the retries.
+   */
+  private async finishTrace(state: QueueRunState, outcome: RunOutcome): Promise<void> {
+    if (state.task.traceEvents !== true || state.disabled || state.closed) return;
+    // A traced run that emitted no events still gets its lifecycle posted.
+    const stream = state.stream ?? this.streamFor(state);
+    const failed = outcome.status !== 'success';
+    let error: string | undefined;
+    if (failed) {
+      const raw =
+        outcome.error ?? state.errorText ?? (outcome.status === 'canceled' ? 'canceled' : 'run failed');
+      error = this.redact(raw);
+    }
+    const fallback =
+      state.answer.trim() !== ''
+        ? undefined
+        : outcome.summary.trim() !== ''
+          ? this.redact(outcome.summary)
+          : undefined;
+    stream.finish(failed ? 'failed' : 'success', error, fallback);
+    await stream.flush();
+    if (!stream.closed && stream.pendingCount > 0) {
+      await this.sleep(this.flushIntervalMs, this.contextSignal).catch(() => {});
+      await stream.flush();
     }
   }
 

@@ -189,8 +189,11 @@ export class AcpBackend implements Backend {
     try {
       resultFile = await readResultFile(resultPath);
     } catch (error) {
+      // A missing or invalid result file is not an agent failure: the run
+      // falls back to the stop reason below, and the status note records it.
+      // (An `error` event here would surface as a terminal RUN_ERROR in the
+      // AG-UI trace of a run that actually succeeded.)
       resultError = (error as Error).message;
-      input.onEvent({ type: 'error', text: `result file: ${resultError}`, at: Date.now() });
     }
 
     const lastMessage = acp.lastMessage.trim();

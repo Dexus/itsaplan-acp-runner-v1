@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Run trace and worklog parity with `@itsaplan/runner`
+
+- Queue runs claimed with `traceEvents: true` now stream AG-UI event batches
+  to `POST /agent-runs/{id}/events` (`{attempt, offset, events, sessionId?}`):
+  the shared `AgUiStream` maps `TEXT_MESSAGE_*`/`TOOL_CALL_*` during the run,
+  ends with `RUN_FINISHED` plus the final answer text on success or
+  `RUN_ERROR` plus the partial text on failure. Batches flush at most every
+  500ms with a 200-event cap; `offset` advances only after a successful post;
+  transient failures (408/429/5xx/network) replay the failed batch
+  byte-identical; 404/405 disables the trace for that run; an event post can
+  never fail the run. The ACP session id rides the first batch.
+- The queue result body now carries `usage: { inputTokens, outputTokens }`
+  captured from ACP `usage_update` events, and its `output` leads with the
+  agent's final answer text (the stream answer), matching the official
+  runner's report.
+- Every issue-bound queue or board run posts a worklog of invested time to
+  `POST /issues/{issueId}/worklogs` (`reporting.worklog`, default `true`):
+  minutes rounded up from the elapsed time, the local end date, and a
+  `itsaplan-acp: <agent> run <id> (<status>)` note. Queue runs use the agent
+  key (board key as a 401/403 fallback), board runs the board key; a worklog
+  failure never fails the run. Chat runs never post one.
+- ACP backend: a missing or invalid result file no longer emits an `error`
+  event (it previously ended the AG-UI trace with `RUN_ERROR` even when the
+  run succeeded); the `status` note still records it.
+
 ## 0.1.0 — 2026-11-29
 
 Initial release of `itsaplan-acp`, the standalone runner that drives coding
