@@ -1,18 +1,444 @@
-import { NotImplementedError } from '../util/errors.js';
+import { Readable, Writable } from 'node:stream';
+import {
+  client,
+  ndJsonStream,
+  RequestError,
+  type ClientContext,
+  type PromptResponse,
+  type RequestPermissionResponse,
+} from '@agentclientprotocol/sdk';
+import { PACKAGE_NAME, VERSION } from '../version.js';
+import type { RunEvent } from '../backends/types.js';
+import { AcpAuthRequiredError, AcpCrashError, AcpError, AcpSpawnError, AcpTimeoutError } from './errors.js';
+import { createPermissionHandler, type PermissionRequest } from './permissions.js';
+import { spawnAcpAgent, type AgentExit, type SpawnedAgent } from './spawn.js';
+import { mapSessionUpdate, SessionUpdateQueue } from './updates.js';
+import { silentLogger, type Logger } from '../util/log.js';
 
-/** Phase 2: connect an ACP client to an agent over stdio. */
+/** JSON-RPC error code for the ACP "authentication required" error. */
+const AUTH_REQUIRED_CODE = -32_000;
+/** Grace between sending session/cancel and killing the agent. */
+const DEFAULT_CANCEL_GRACE_MS = 5_000;
+/** Time the agent gets to exit on stdin EOF before SIGTERM. */
+const SHUTDOWN_EOF_GRACE_MS = 2_000;
+
 export interface ConnectAcpOptions {
   command: string;
   args: string[];
+  /** Working directory for the agent process and the ACP session. */
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  clientName?: string;
+  clientVersion?: string;
+  /** Login command named in auth errors, e.g. `claude login`. */
+  loginHint?: string | null;
+  logger?: Logger;
+  /** Grace after cancel before the child is killed (default 5s). */
+  cancelGraceMs?: number;
 }
 
-export async function connectAcp(_options: ConnectAcpOptions): Promise<never> {
-  throw new NotImplementedError('acp.connect');
+export interface AcpSessionInfo {
+  sessionId: string;
+  /** True when a prior session was resumed via session/load. */
+  loaded: boolean;
+  /** Set when a prior session existed but a new session was started. */
+  note?: string;
 }
 
-/** Doctor probe; the ACP phase replaces this. */
-export async function probeAcp(): Promise<never> {
-  throw new NotImplementedError('acp.probe');
+export interface AcpPromptSpec {
+  /** Full prompt text (the handoff pack plus the task prompt). */
+  prompt: string;
+  /** Prior ACP session for this issue/agent, when one exists. */
+  priorSessionId?: string | null;
+  signal: AbortSignal;
+  /** Overall prompt timeout; missing means no timeout. */
+  timeoutMs?: number;
+  onEvent: (event: RunEvent) => void;
+  /** Called once the session id is known. */
+  onSession?: (info: AcpSessionInfo) => void;
+  /** Optional prebuilt permission handler; defaults to workspace-deny. */
+  permissions?: (request: PermissionRequest) => Promise<RequestPermissionResponse>;
+}
+
+export interface AcpPromptOutcome {
+  sessionId: string;
+  session: AcpSessionInfo;
+  stopReason: string;
+  /** True when the turn ended because of an abort (or the agent said cancelled). */
+  canceled: boolean;
+  /** Concatenated agent message text for the turn. */
+  lastMessage: string;
+}
+
+interface TurnResult {
+  kind: 'completed' | 'cancelled' | 'timeout';
+  response?: PromptResponse;
+  error?: unknown;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function truncate(text: string, max: number): string {
+  const compact = text.trim();
+  return compact.length <= max ? compact : `${compact.slice(0, max)}…`;
+}
+
+function authMessage(options: ConnectAcpOptions, detail: string): string {
+  const hint = options.loginHint ? ` Run \`${options.loginHint}\` to authenticate, then retry.` : '';
+  return `the agent requires authentication before it can run.${detail ? ` (${detail})` : ''}${hint}`;
+}
+
+function mapProtocolError(error: unknown, options: ConnectAcpOptions): Error {
+  if (error instanceof AcpError) return error;
+  if (error instanceof RequestError) {
+    if (error.code === AUTH_REQUIRED_CODE) {
+      const data = error.data as { authMethods?: Array<{ name?: string }> } | undefined;
+      const methods = data?.authMethods?.map((method) => method.name).filter(Boolean).join(', ');
+      return new AcpAuthRequiredError(authMessage(options, methods ?? truncate(error.message, 200)), {
+        details: { loginHint: options.loginHint ?? null, authMethods: data?.authMethods ?? null },
+      });
+    }
+    if (error.code === -32_800) {
+      return new AcpError(`the agent cancelled the request: ${truncate(error.message, 300)}`);
+    }
+    return new AcpError(`agent error ${error.code}: ${truncate(error.message, 300)}`, { details: { data: error.data } });
+  }
+  return new AcpError(`agent communication failed: ${(error as Error).message}`);
+}
+
+function mapTerminalError(error: unknown, options: ConnectAcpOptions, spawned: SpawnedAgent): Promise<Error> {
+  return (async (): Promise<Error> => {
+    // Every Acp* error already carries its own code and message.
+    if (error instanceof AcpError) return error;
+    // The stream usually closes slightly before the process 'exit' event.
+    let exit = spawned.exitInfo();
+    if (exit === null) {
+      exit = await Promise.race([spawned.exit, sleep(250).then((): AgentExit | null => null)]);
+    }
+    if (exit?.spawnError) {
+      return new AcpSpawnError(exit.spawnError.message, { details: { command: options.command, cwd: options.cwd } });
+    }
+    if (exit && exit.code !== null && exit.code !== 0) {
+      return new AcpCrashError(
+        `the agent process exited unexpectedly (code ${exit.code}): ${truncate(spawned.stderrTail(), 1_000)}`,
+        { details: { code: exit.code, command: options.command } },
+      );
+    }
+    if (exit && exit.signal !== null) {
+      return new AcpCrashError(`the agent process was terminated by ${exit.signal}: ${truncate(spawned.stderrTail(), 1_000)}`, {
+        details: { signal: exit.signal, command: options.command },
+      });
+    }
+    if (error instanceof RequestError) return mapProtocolError(error, options);
+    return new AcpError(`agent failed: ${(error as Error).message}`);
+  })();
+}
+
+async function newSessionId(agent: ClientContext, cwd: string, options: ConnectAcpOptions): Promise<string> {
+  try {
+    const response = await agent.request('session/new', { cwd, mcpServers: [] });
+    return response.sessionId;
+  } catch (error) {
+    throw mapProtocolError(error, options);
+  }
+}
+
+async function runTurn(
+  agent: ClientContext,
+  spawned: SpawnedAgent,
+  options: ConnectAcpOptions,
+  spec: AcpPromptSpec,
+  events: {
+    queue: SessionUpdateQueue;
+    messages: string[];
+  },
+): Promise<AcpPromptOutcome> {
+  const logger = options.logger ?? silentLogger;
+  const clientName = options.clientName ?? PACKAGE_NAME;
+  const clientVersion = options.clientVersion ?? VERSION;
+
+  let init;
+  try {
+    init = await agent.request('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: {},
+      clientInfo: { name: clientName, version: clientVersion },
+    });
+  } catch (error) {
+    throw mapProtocolError(error, options);
+  }
+  if (init.protocolVersion !== 1) {
+    throw new AcpError(`agent requires ACP protocol version ${init.protocolVersion}; this client speaks v1`);
+  }
+  const capabilities = init.agentCapabilities ?? {};
+  if (init.agentInfo) {
+    logger.info('agent initialized', {
+      agent: `${init.agentInfo.name ?? 'unknown'} ${init.agentInfo.version ?? ''}`.trim(),
+      loadSession: capabilities.loadSession === true,
+    });
+  }
+
+  let sessionId: string;
+  let loaded = false;
+  let note: string | undefined;
+
+  if (spec.priorSessionId && capabilities.loadSession === true) {
+    try {
+      await agent.request('session/load', { sessionId: spec.priorSessionId, cwd: options.cwd, mcpServers: [] });
+      sessionId = spec.priorSessionId;
+      loaded = true;
+      logger.info('loaded prior ACP session', { sessionId });
+    } catch (error) {
+      note = `session/load for ${spec.priorSessionId} failed (${(error as Error).message}); started a new session`;
+      logger.warn('session/load failed; falling back to a new session', {
+        sessionId: spec.priorSessionId,
+        error: (error as Error).message,
+      });
+      spec.onEvent({ type: 'status', text: note, at: Date.now() });
+      sessionId = await newSessionId(agent, options.cwd, options);
+    }
+  } else {
+    if (spec.priorSessionId) {
+      note = 'the agent does not support session/load; started a new session';
+      logger.info('agent lacks loadSession; starting a new session', { prior: spec.priorSessionId });
+      spec.onEvent({ type: 'status', text: note, at: Date.now() });
+    }
+    sessionId = await newSessionId(agent, options.cwd, options);
+  }
+
+  const sessionInfo: AcpSessionInfo = { sessionId, loaded, ...(note === undefined ? {} : { note }) };
+  spec.onSession?.(sessionInfo);
+
+  const turn = await promptTurn(agent, spawned, options, spec, sessionId);
+  await events.queue.drain(sessionId);
+
+  if (turn.kind === 'timeout') {
+    throw new AcpTimeoutError(`the agent did not finish within ${spec.timeoutMs}ms`, {
+      details: { timeoutMs: spec.timeoutMs ?? null },
+    });
+  }
+  if (turn.error !== undefined && turn.response === undefined && turn.kind === 'completed') {
+    throw (await mapTerminalError(turn.error, options, spawned));
+  }
+
+  const stopReason = turn.response?.stopReason ?? 'cancelled';
+  return {
+    sessionId,
+    session: sessionInfo,
+    stopReason,
+    canceled: turn.kind === 'cancelled' || stopReason === 'cancelled',
+    lastMessage: events.messages.join(''),
+  };
+}
+
+async function promptTurn(
+  agent: ClientContext,
+  spawned: SpawnedAgent,
+  options: ConnectAcpOptions,
+  spec: AcpPromptSpec,
+  sessionId: string,
+): Promise<TurnResult> {
+  const cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
+  const promptPromise = agent.request('session/prompt', {
+    sessionId,
+    prompt: [{ type: 'text', text: spec.prompt }],
+  });
+
+  return new Promise<TurnResult>((resolve) => {
+    let settled = false;
+    let pendingKind: 'cancelled' | 'timeout' | null = null;
+    let graceTimer: NodeJS.Timeout | undefined;
+    let timeoutTimer: NodeJS.Timeout | undefined;
+
+    const clearTimers = (): void => {
+      if (graceTimer !== undefined) clearTimeout(graceTimer);
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+    };
+
+    const finish = (value: TurnResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      spec.signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    };
+
+    const escalate = (kind: 'cancelled' | 'timeout'): void => {
+      if (settled) return;
+      pendingKind = kind;
+      agent.notify('session/cancel', { sessionId }).catch(() => {});
+      graceTimer = setTimeout(() => {
+        // The agent did not settle within the grace period; kill the child.
+        // Its pending prompt request then rejects and the handlers below
+        // resolve the turn with `pendingKind`.
+        void spawned.kill(cancelGraceMs);
+      }, cancelGraceMs);
+    };
+
+    const onAbort = (): void => escalate('cancelled');
+    if (spec.signal.aborted) {
+      escalate('cancelled');
+    } else {
+      spec.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (spec.timeoutMs !== undefined && spec.timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => escalate('timeout'), spec.timeoutMs);
+    }
+
+    promptPromise.then(
+      (response) => {
+        // A timeout escalation stands even when the agent manages to answer
+        // inside the grace period: the run overran its budget.
+        finish({ kind: pendingKind === 'timeout' ? 'timeout' : 'completed', response });
+      },
+      (error) => {
+        if (pendingKind !== null) {
+          finish({ kind: pendingKind, error });
+          return;
+        }
+        finish({ kind: 'completed', error });
+      },
+    );
+  });
+}
+
+async function shutdownAgent(spawned: SpawnedAgent): Promise<void> {
+  spawned.endInput();
+  if (!spawned.exited()) {
+    await Promise.race([spawned.exit, sleep(SHUTDOWN_EOF_GRACE_MS)]);
+  }
+  if (!spawned.exited()) {
+    await spawned.kill();
+  }
+}
+
+/**
+ * Spawn an ACP agent, connect over ndjson stdio, initialize, resume or create
+ * a session, run one prompt to completion, and shut the agent down cleanly.
+ *
+ * - `session/load` is used only when the agent advertises `loadSession` and a
+ *   prior session exists; failures fall back to a new session with a note.
+ * - `session/cancel` is sent on abort, with a grace period before SIGTERM.
+ * - `auth_required` becomes an actionable `AcpAuthRequiredError`.
+ */
+export async function connectAcp(options: ConnectAcpOptions, spec: AcpPromptSpec): Promise<AcpPromptOutcome> {
+  const logger = options.logger ?? silentLogger;
+  const spawned = await spawnAcpAgent({
+    command: options.command,
+    args: options.args,
+    cwd: options.cwd,
+    env: options.env,
+    logger,
+  });
+
+  // A failed spawn reports asynchronously; give it one tick so the caller gets
+  // the clear "command not found" error instead of a broken stream.
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+  const earlyExit = spawned.exitInfo();
+  if (earlyExit?.spawnError) {
+    throw new AcpSpawnError(earlyExit.spawnError.message, {
+      details: { command: options.command, cwd: options.cwd },
+    });
+  }
+
+  const stream = ndJsonStream(
+    Writable.toWeb(spawned.child.stdin as NodeJS.WritableStream),
+    Readable.toWeb(spawned.child.stdout as NodeJS.ReadableStream),
+  );
+
+  const app = client({ name: options.clientName ?? PACKAGE_NAME });
+  const queue = new SessionUpdateQueue();
+  const messages: string[] = [];
+
+  app.onNotification('session/update', (context) => {
+    const { sessionId, update } = context.params;
+    // Serialize per session so events are emitted in arrival order.
+    void queue.enqueue(sessionId, () => {
+      const event = mapSessionUpdate(update);
+      if (event.type === 'message' && event.text.length > 0) messages.push(event.text);
+      spec.onEvent(event);
+    });
+  });
+
+  const permissions =
+    spec.permissions ??
+    createPermissionHandler({ mode: 'workspace', allow: [], deny: [] }, options.cwd, {
+      logger,
+      signal: spec.signal,
+    });
+  app.onRequest('session/request_permission', (context) => {
+    const params = context.params;
+    const toolCall = params.toolCall ?? {};
+    return permissions({
+      sessionId: params.sessionId,
+      toolCallId: toolCall.toolCallId ?? undefined,
+      title: toolCall.title ?? undefined,
+      toolName: toolCall.name ?? null,
+      kind: toolCall.kind ?? null,
+      rawInput: toolCall.rawInput,
+      locations: toolCall.locations ?? undefined,
+      options: params.options ?? [],
+    });
+  });
+
+  try {
+    return await app.connectWith(stream, (agent) => runTurn(agent, spawned, options, spec, { queue, messages }));
+  } catch (error) {
+    throw (await mapTerminalError(error, options, spawned));
+  } finally {
+    await shutdownAgent(spawned);
+  }
+}
+
+export interface AcpProbeResult {
+  ok: true;
+  runtime: string;
+  note: string;
+}
+
+/**
+ * Doctor probe: verifies the transport primitives this runner needs (web
+ * stream adaptation plus ndjson framing) without spawning an agent.
+ */
+export async function probeAcp(): Promise<AcpProbeResult> {
+  const sink = new Writable({
+    write(_chunk, _encoding, callback): void {
+      callback();
+    },
+  });
+  // The fake agent's real child stdout yields Buffer chunks; mirror that so
+  // the ndjson line buffer sees actual bytes.
+  const source = new Readable({
+    read(): void {},
+  });
+  source.push(Buffer.from('{"jsonrpc":"2.0","method":"probe/ping","params":{}}\n', 'utf8'));
+  source.push(null);
+
+  const webOut = Writable.toWeb(sink);
+  const stream = ndJsonStream(webOut, Readable.toWeb(source));
+
+  const reader = stream.readable.getReader();
+  const first = await reader.read();
+  await reader.cancel().catch(() => {});
+  try {
+    await webOut.close();
+  } catch {
+    // The readable cancel can close the writable first.
+  }
+
+  if (first.done || typeof first.value !== 'object' || first.value === null) {
+    throw new AcpError('ACP stdio transport produced no messages');
+  }
+  return {
+    ok: true,
+    runtime: `node ${process.versions.node}`,
+    note: 'ACP stdio transport available',
+  };
 }
