@@ -23,6 +23,7 @@ import { createBoardIntake } from '../tracker/board.js';
 import { createChatIntake, CHAT_CLAIM_TIMEOUT_MS } from '../tracker/chat.js';
 import type { Intake, IntakeFactoryContext } from './types.js';
 import { worklogEntry } from '../report/worklog.js';
+import { removeResultFile } from '../report/result.js';
 import { WorkspaceManager, branchNameFor, isProcessAlive, resultFilePath } from '../workspace/index.js';
 import { buildHandoff, type HandoffComment, type HandoffRun } from '../workspace/handoff.js';
 import { OrcaWorkspaceProvider } from '../workspace/orca.js';
@@ -939,9 +940,7 @@ export class Scheduler {
       // A previous attempt on this run id may have left its result file in
       // the reused worktree; without this deletion a redelivered attempt
       // would report the stale file as its own success.
-      await fs
-        .rm(path.join(workspace.path, resultFilePath(task.runId)), { force: true })
-        .catch(() => {});
+      await removeResultFile(workspace.path, path.join(workspace.path, resultFilePath(task.runId))).catch(() => {});
 
       handle.started = true;
       runner.counts.started += 1;

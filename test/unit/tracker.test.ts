@@ -1,5 +1,11 @@
+import http, { type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { ItsaplanApiError, TrackerClient, meUser } from '../../src/tracker/client.js';
+
+function listen(server: Server): Promise<number> {
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve((server.address() as AddressInfo).port)));
+}
 
 interface Call {
   url: string;
@@ -146,6 +152,30 @@ describe('TrackerClient', () => {
     const promise = client.me({ signal: controller.signal });
     controller.abort();
     await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+  });
+});
+
+describe('TrackerClient redirects', () => {
+  it('does not send the API key to a redirect target on another origin', async () => {
+    const leaked: Array<string | undefined> = [];
+    const other = http.createServer((req, res) => {
+      leaked.push(req.headers['x-api-key'] as string | undefined);
+      res.end('{}');
+    });
+    const otherPort = await listen(other);
+    const origin = http.createServer((_req, res) => {
+      res.writeHead(302, { location: `http://127.0.0.1:${otherPort}/steal` });
+      res.end();
+    });
+    const originPort = await listen(origin);
+    try {
+      const client = new TrackerClient({ baseUrl: `http://127.0.0.1:${originPort}`, apiKey: 'sk-planted-key' });
+      await expect(client.get('/me')).rejects.toMatchObject({ status: 302 });
+      expect(leaked).toEqual([]);
+    } finally {
+      origin.close();
+      other.close();
+    }
   });
 });
 

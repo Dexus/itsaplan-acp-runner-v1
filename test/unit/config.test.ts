@@ -200,6 +200,17 @@ describe('loadConfig', () => {
     );
   });
 
+  it('does not echo a secret from a JSON syntax error', async () => {
+    const dir = await tempDir();
+    const file = path.join(dir, 'config.json');
+    // The trailing comma sits right after an inline key: the syntax error sits next to the secret.
+    await fs.writeFile(file, '{\n  "apiKey": "sk-live-secret-abc123",\n  ]\n}\n', 'utf8');
+    const error = await loadConfig(file, { env: {} }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/failed to parse config file: .+ \(line \d+ column \d+\)$/);
+    expect((error as Error).message).not.toContain('sk-live-secret');
+  });
+
   it('writes a template that loads once its environment variables exist', async () => {
     const dir = await tempDir();
     const file = await writeConfig(dir, JSON.parse(configTemplate()) as unknown, 'template.json');

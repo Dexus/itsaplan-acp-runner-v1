@@ -65,19 +65,32 @@ export function createRedactor(secrets: Iterable<string> = []): Redactor {
   return (input: string) => redactSecrets(input, list);
 }
 
-/** Redact every string value in an object (used for JSON log metadata). */
+/**
+ * Redact every string in an object, keys included (used for JSON log metadata
+ * and envelopes). Cycles become `[Circular]`; bigints become strings so a later
+ * `JSON.stringify` cannot throw.
+ */
 export function redactValue(value: unknown, secrets: Iterable<string> = []): unknown {
   const redact = createRedactor(secrets);
-  if (typeof value === 'string') return redact(value);
-  if (Array.isArray(value)) return value.map((item) => redactValue(item, secrets));
-  if (value && typeof value === 'object') {
-    const result: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      result[key] = redactValue(item, secrets);
+  const ancestors = new Set<object>();
+  const walk = (node: unknown): unknown => {
+    if (typeof node === 'string') return redact(node);
+    if (typeof node === 'bigint') return node.toString();
+    if (node === null || typeof node !== 'object') return node;
+    if (ancestors.has(node)) return '[Circular]';
+    ancestors.add(node);
+    try {
+      if (Array.isArray(node)) return node.map(walk);
+      const result: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(node as Record<string, unknown>)) {
+        result[redact(key)] = walk(item);
+      }
+      return result;
+    } finally {
+      ancestors.delete(node);
     }
-    return result;
-  }
-  return value;
+  };
+  return walk(value);
 }
 
 /** End position of the last full secret occurrence in `text` (0 when none). */
@@ -109,12 +122,20 @@ function secretPrefixLength(tail: string, secrets: string[]): number {
 }
 
 /**
+ * A trailing key assignment whose value may still be growing, such as
+ * `token=ab`, `x-api-key: `, or `bearer `. The generic patterns only match a
+ * complete value, so this tail is held back until a later chunk completes it.
+ */
+const OPEN_GENERIC_VALUE =
+  /(?:x-api-key\s*[:=]|authorization\s*[:=]|api[_-]?key\s*[:=]|token\s*[:=]|secret\s*[:=]|password\s*[:=]|bearer\s+)\s*[^\s,;'"]*$/i;
+
+/**
  * Redacts streamed message text while a secret may span chunk boundaries.
- * Each `feed` returns only the text that is safe to stream now; a trailing
- * partial prefix of any secret is held back until a later chunk resolves it,
- * so a secret split across two chunks never reaches the wire in pieces a
- * receiver could reassemble. `flush` releases whatever is left when the
- * run ends (never a full secret: full matches are replaced by feed).
+ * Raw text is held back until it cannot change: a trailing partial prefix of a
+ * configured secret, or an open generic `key=value` tail. Each `feed` returns
+ * the redacted text of the complete part only, so the output never depends on
+ * a length from before redaction. `flush` releases the held text when the run
+ * ends.
  */
 export class StreamTextRedactor {
   private pending = '';
@@ -126,14 +147,17 @@ export class StreamTextRedactor {
 
   feed(chunk: string): string {
     this.pending += chunk;
-    const redacted = redactSecrets(this.pending, this.secrets);
-    // Everything after the last full match stays verbatim in `redacted` and
-    // is aligned with its end, so dropping the trailing `hold` characters
-    // withholds exactly the raw prefix that might become a secret.
-    const rawTail = this.pending.slice(lastMatchEnd(this.pending, this.secrets));
-    const hold = secretPrefixLength(rawTail, this.secrets);
-    this.pending = rawTail.slice(rawTail.length - hold);
-    return redacted.slice(0, redacted.length - hold);
+    // Full secret matches lie before `last`, so only the tail after it can
+    // still grow into one.
+    const last = lastMatchEnd(this.pending, this.secrets);
+    const tail = this.pending.slice(last);
+    const secretHold = secretPrefixLength(tail, this.secrets);
+    const open = OPEN_GENERIC_VALUE.exec(tail);
+    const genericHold = open === null ? 0 : tail.length - open.index;
+    const hold = Math.max(secretHold, genericHold);
+    const complete = this.pending.slice(0, this.pending.length - hold);
+    this.pending = this.pending.slice(this.pending.length - hold);
+    return redactSecrets(complete, this.secrets);
   }
 
   flush(): string {

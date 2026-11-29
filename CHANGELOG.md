@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Security wave from the second audits
+
+- Permission policy reads commands the way a shell does: backslash escapes,
+  split quotes, separators and redirect targets are resolved before checks.
+  Unresolvable syntax, `cd`/`pushd`/`popd`, and bare `..`/`.` path words are
+  denied in `workspace` and `strict` modes. Git global options (`--no-pager`,
+  `--git-dir <p>`, ...) no longer hide a subcommand; `--force-with-lease=<ref>`
+  is denied; `checkout` restore forms, `checkout -f`/`-B`, `branch -f`,
+  `update-ref`, `symbolic-ref`, `replace`, and `rm -r` on `.`/`.git` are denied.
+- A result file is accepted only when its real path resolves inside the
+  worktree, parent directories included; the retry cleanup follows the same
+  rule. The size cap applies to the bytes read.
+- Tracker requests no longer follow redirects, so the API key header is never
+  sent to another origin; a redirect surfaces as an HTTP error.
+- Streamed text redaction no longer garbles output when a secret or a generic
+  `token=`/`password=` value spans chunks, and holds such values back until they
+  are complete. `redactValue` redacts object keys, handles cycles and bigints.
+- Chat result payloads (including agent usage metadata) are redacted before
+  posting. `exec --print-events` redacts streamed message text, tool titles and
+  errors.
+- A JSON config syntax error reports the path and `line/column` only, never the
+  parser's message text (which can quote an inline key).
+
 ### Quality and lean wave from the three audits
 
 - `permissions.mode: "ask"` now runs the workspace-confined analysis

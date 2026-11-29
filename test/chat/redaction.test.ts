@@ -90,6 +90,24 @@ describe('ChatIntake server-bound redaction', () => {
     }
   });
 
+  it('redacts agent usage metadata in the final result', async () => {
+    const intake = makeIntake(server, ledger, [AGENT_ENV_SECRET]);
+    const task = (await intake.next(new AbortController().signal))!;
+    await intake.progress(task, { type: 'usage', data: { model: 'x', note: AGENT_ENV_SECRET }, at: 1 });
+    await intake.report(task, {
+      status: 'success',
+      summary: 'done',
+      checks: [],
+      prs: [],
+      commits: [],
+      sessionId: 'acp-s1',
+    });
+    const result = server.requests.find((request) => request.path === '/agent-chats/501/result');
+    expect(result).toBeDefined();
+    expect(result!.body).toContain('[REDACTED]');
+    expect(result!.body).not.toContain(AGENT_ENV_SECRET);
+  });
+
   it('streams benign text unchanged when no secret is configured', async () => {
     const intake = makeIntake(server, ledger, []);
     const task = (await intake.next(new AbortController().signal))!;

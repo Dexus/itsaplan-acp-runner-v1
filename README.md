@@ -255,8 +255,13 @@ unmerged commits is never deleted.
   git is denied wherever it points, in every segment of a compound command
   and behind `-C`/`-c` wrappers: `push --force`, force refspecs
   (`push origin +main`), remote deletes (`push --delete`, `push origin
-  :branch`), `reset --hard`, `clean -f`, `checkout --`, working-tree
-  `restore`, `branch -D`. Unverifiable tool calls are denied.
+  :branch`), `reset --hard`, `clean -f`, `checkout --`, `checkout <tree>
+  <path>` and `checkout .` (restore forms), `checkout -f`/`-B`, working-tree
+  `restore`, `branch -D`/`-f`, `update-ref`, `symbolic-ref`, `replace`, and
+  `rm -r` aimed at `.` or `.git`. Shell syntax the policy cannot read
+  (unbalanced quotes, unresolved escapes) and `cd`/`pushd`/`popd` are denied,
+  because the confinement check cannot follow them. Unverifiable tool calls
+  are denied.
 - `strict`: allow-list only (tool names or `title*` prefixes); deny-list
   wins, and unverifiable command tokens are denied even when an allow-list
   entry matched.
@@ -273,7 +278,8 @@ The spawned agent sees a minimal environment: `PATH`, `HOME`, `USER`,
 Windows basics), the configured `agent.env`, and task variables. Nothing
 else from the operator's shell is inherited, so `printenv` in the worktree
 cannot read the operator's other secrets. The agent's own result file is
-read with `lstat` first: symlinks and files over 1 MiB are rejected.
+must resolve inside the worktree (parent directories included), is opened
+without following links, and files over 1 MiB are rejected.
 
 ## Multi-machine
 

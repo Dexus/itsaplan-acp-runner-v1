@@ -534,6 +534,12 @@ export async function loadConfig(configPath?: string, options: LoadConfigOptions
   return loaded.config;
 }
 
+/** 1-based line and column of a character offset in `text`. */
+function lineColumn(text: string, position: number): string {
+  const before = text.slice(0, position);
+  return `line ${before.split('\n').length} column ${position - before.lastIndexOf('\n')}`;
+}
+
 export async function loadConfigWithSource(configPath?: string, options: LoadConfigOptions = {}): Promise<LoadedConfig> {
   const env = options.env ?? process.env;
   const home = options.home ?? os.homedir();
@@ -556,9 +562,11 @@ export async function loadConfigWithSource(configPath?: string, options: LoadCon
   try {
     raw = JSON.parse(text) as unknown;
   } catch (error) {
-    throw new ConfigError(`failed to parse config file: ${location.path}: ${(error as Error).message}`, {
-      cause: error,
-    });
+    // SyntaxError messages can quote the offending input, which may hold an
+    // inline apiKey. Only the numeric position is kept, re-derived as line/column.
+    const position = /position (\d+)/.exec((error as Error).message)?.[1];
+    const where = position === undefined ? '' : ` (${lineColumn(text, Number(position))})`;
+    throw new ConfigError(`failed to parse config file: ${location.path}${where}`, { cause: error });
   }
 
   const interpolated = interpolateConfig(raw, env);

@@ -1,5 +1,6 @@
 import path from 'node:path';
-import { expandHome, identifierIssueRef, projectRef, type AgentConfig, type InstanceConfig } from '../config/schema.js';
+import { configSecrets, expandHome, identifierIssueRef, projectRef, type AgentConfig, type InstanceConfig } from '../config/schema.js';
+import { redactSecrets, StreamTextRedactor } from '../util/redact.js';
 import { AcpSessionStore } from '../acp/sessions.js';
 import { agentFromOverride, resolvePreset } from '../acp/presets.js';
 import { localRunId, newRunId } from '../ledger/runs.js';
@@ -28,7 +29,7 @@ import type { RunOutcome, RunTask } from '../backends/types.js';
 import { WorkspaceManager, type EnsureResult } from '../workspace/worktree.js';
 import { UsageError, toAppError } from '../util/errors.js';
 import { booleanFlag, parseFlags, stringFlag } from './args.js';
-import { requireInstance, requireLedger, type CommandContext, type CommandDefinition, type CommandResult } from './context.js';
+import { requireConfig, requireInstance, requireLedger, type CommandContext, type CommandDefinition, type CommandResult } from './context.js';
 
 function summarizeOutcome(outcome: RunOutcome, workspace: { path: string; branch: string; base: string }): string[] {
   const lines = [
@@ -165,6 +166,8 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
   });
 
   const printEvents = !context.json && (booleanFlag(parsed, 'print-events') || (context.stderr as { isTTY?: boolean }).isTTY === true);
+  const secrets = configSecrets(requireConfig(context));
+  const streamText = new StreamTextRedactor(secrets);
   let outcome: RunOutcome;
   const worktreeResource = `worktree:${workspace.path}`;
   if (!ledger.acquireLease(worktreeResource, run.id, { ttlMs: DEFAULT_LEASE_TTL_MS })) {
@@ -212,18 +215,20 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
           if (!printEvents) return;
           switch (event.type) {
             case 'message':
-              context.stderr.write(event.text);
+              context.stderr.write(streamText.feed(event.text));
               break;
             case 'tool_call':
-              context.stderr.write(`\n[tool] ${event.title ?? event.toolCallId}\n`);
+              context.stderr.write(`\n[tool] ${redactSecrets(event.title ?? event.toolCallId, secrets)}\n`);
               break;
             case 'tool_result':
               if (event.status !== undefined) {
-                context.stderr.write(`\n[tool ${event.status}] ${event.title ?? event.toolCallId}\n`);
+                context.stderr.write(
+                  `\n[tool ${event.status}] ${redactSecrets(event.title ?? event.toolCallId, secrets)}\n`,
+                );
               }
               break;
             case 'error':
-              context.stderr.write(`\n[error] ${event.text ?? ''}\n`);
+              context.stderr.write(`\n[error] ${redactSecrets(event.text ?? '', secrets)}\n`);
               break;
             default:
               break;
@@ -246,6 +251,8 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
       clearInterval(renewTimer);
       ledger.releaseLease(worktreeResource, run.id);
       process.removeListener('SIGINT', onInterrupt);
+      // Text the stream redactor held back for a possible secret is released here.
+      if (printEvents) context.stderr.write(streamText.flush());
     }
   }
   ledger.releaseLease(`issue:${issueRef}`, run.id);

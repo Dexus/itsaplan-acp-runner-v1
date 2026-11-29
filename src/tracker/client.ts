@@ -148,6 +148,9 @@ export class TrackerClient {
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
         signal,
+        // The API key header must never follow a redirect to another origin.
+        // `manual` returns the 3xx as a non-ok response instead of following it.
+        redirect: 'manual',
       });
     } catch (error) {
       if (isAbortError(error)) {

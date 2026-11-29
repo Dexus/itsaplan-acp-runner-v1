@@ -42,15 +42,23 @@ touch, and (2) the credentials the runner itself holds.
     path that is not the one the shell acts on, so the whole command is
     unverifiable and denied — even when a strict allow-list entry matched
     the tool title.
-  - Destructive git is denied wherever it points. Compound commands are
-    split on `&&`, `||`, `;`, and `|` and every segment is analyzed, and
-    `git -C <path>`/`git -c <k=v>` wrappers are skipped before the
-    subcommand is matched, so `git -C . reset --hard` and
-    `git status; git push --force` are denied. The list: `push --force`
-    (and `--force-with-lease`), force refspecs (`push origin +main`),
-    remote deletes (`push --delete`, `-d`, the empty-source `push origin
-    :branch`), `reset --hard`, `clean -f`, `checkout --`, working-tree
-    `restore`, `branch -D`. `rm -rf` is denied whenever its target resolves
+  - Commands are read the way a POSIX shell reads them: backslash escapes,
+    adjacent quoted and unquoted parts, and separators (`&&`, `||`, `;`,
+    `|`, `&`, newline, parentheses) are resolved into argv before any check.
+    A redirect target (`> ../x`) is checked as an argument. Shell syntax the
+    reader cannot resolve, and `cd`/`pushd`/`popd` (a directory change the
+    confinement check cannot follow), are denied as unverifiable.
+  - Destructive git is denied wherever it points, in every segment, and
+    after any global option (`git -C <path>`, `-c <k=v>`, `--no-pager`,
+    `--git-dir <p>`, `--work-tree=<p>`, ...), so `git -C . reset --hard`,
+    `git --no-pager push --force` and `git status; git push --force` are
+    denied. The list: `push --force` (and any `--force-with-lease=...`),
+    force refspecs (`push origin +main`), remote deletes (`push --delete`,
+    `-d`, the empty-source `push origin :branch`), `reset --hard`, `clean -f`,
+    `checkout --`, `checkout` restore forms (`checkout .`, `checkout <tree>
+    <path>`), `checkout -f`/`-B`, working-tree `restore`, `branch -D`,
+    `branch -f`, `update-ref`, `symbolic-ref`, `replace`. `rm -r` aimed at `.`
+    or `.git` is denied. `rm -rf` is also denied whenever its target resolves
     outside the worktree root.
   - Tools with no verifiable target are denied ("unable to verify").
 - `strict` — only the allow-list runs; the deny-list wins over it, and the
@@ -67,9 +75,11 @@ operator's shell holds stays out of the child, so a spawned agent cannot
 `printenv` the machine's other secrets. The agent's own `env` config and the
 task variables the backend sets (`ITSAPLAN_*`) are merged in full on top.
 
-The agent-written `.itsaplan/runs/<runId>.json` is read with `lstat` first:
-symlinks (which could point outside the worktree) and files over 1 MiB are
-rejected with a clear error instead of being read.
+The agent-written `.itsaplan/runs/<runId>.json` is rejected when it is a
+symlink, when its real path (parent directories included) resolves outside the
+worktree, or when it is over 1 MiB. It is opened without following links, and
+the size cap applies to the bytes actually read. A retry deletes a previous
+result only when its directory resolves inside the worktree.
 
 ## Git safety
 

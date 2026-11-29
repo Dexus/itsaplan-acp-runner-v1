@@ -313,4 +313,13 @@ describe('exec command (E2E with the fake agent)', () => {
     await main(['exec', '--issue', 'APP-2', '--config', env.configPath], text.io);
     expect(text.stdout()).not.toContain('super-secret-token-42');
   });
+
+  it('redacts configured secrets from streamed --print-events output', async () => {
+    const env = await setupConfig({ LEAKABLE_TOKEN: 'super-secret-token-42', FAKE_ACP_ECHO_ENV: 'LEAKABLE_TOKEN' });
+    const io = capture(env.stateDir);
+    const code = await main(['exec', '--issue', 'APP-1', '--config', env.configPath, '--print-events'], io.io);
+    expect(code).toBe(0);
+    expect(io.stderr()).toContain('[REDACTED]');
+    expect(io.stderr()).not.toContain('super-secret-token-42');
+  });
 });

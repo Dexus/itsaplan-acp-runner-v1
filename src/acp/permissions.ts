@@ -46,114 +46,221 @@ const READ_ONLY_KINDS = new Set(['read', 'search', 'think', 'fetch']);
 const PATH_FIELDS = ['path', 'file', 'filePath', 'filename', 'target', 'cwd', 'directory', 'dir', 'root'];
 const PATH_LIST_FIELDS = ['paths', 'files', 'locations', 'directories'];
 
-/** Commands that are denied outright regardless of target path. */
-const DESTRUCTIVE_COMMAND_PATTERNS: Array<{ test: (tokens: string[]) => boolean; label: string }> = [
+const DEVICE_PATHS = new Set(['/dev/null', '/dev/stdout', '/dev/stderr']);
+
+/** `cd`, `pushd` and `popd` move the working directory; the analyzer cannot follow that. */
+const DIRECTORY_CHANGES = new Set(['cd', 'pushd', 'popd']);
+
+/** Git global options whose value is the next token (`--git-dir <p>`); `--opt=value` is one token. */
+const GIT_GLOBAL_OPTIONS_WITH_VALUE = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--config-env',
+]);
+
+/** A short-option cluster such as `-f` or `-uf` that contains `letter`. */
+function hasShortFlag(token: string, letter: string): boolean {
+  return /^-[a-zA-Z]+$/.test(token) && token.includes(letter);
+}
+
+/**
+ * Split a command into argv segments the way a POSIX shell reads them:
+ * backslash escapes, adjacent quoted and unquoted parts, and `;`, `&`, `|`,
+ * newline and parentheses as separators. Returns null for syntax the policy
+ * cannot resolve (`~`, `$`, backtick, unterminated quotes or a trailing `\`).
+ */
+function shellSegments(command: string): string[][] | null {
+  const segments: string[][] = [];
+  let argv: string[] = [];
+  let word: string | null = null;
+  const endWord = (): void => {
+    if (word !== null) argv.push(word);
+    word = null;
+  };
+  const endSegment = (): void => {
+    endWord();
+    if (argv.length > 0) segments.push(argv);
+    argv = [];
+  };
+  let i = 0;
+  while (i < command.length) {
+    const ch = command[i]!;
+    if (ch === ' ' || ch === '\t') {
+      endWord();
+      i += 1;
+    } else if (ch === '\n' || ch === ';' || ch === '|' || ch === '&' || ch === '(' || ch === ')') {
+      endSegment();
+      i += 1;
+    } else if (ch === '<' || ch === '>') {
+      // A redirection ends the word; its target is the next word and is checked as an argument.
+      endWord();
+      while (command[i] === '<' || command[i] === '>' || command[i] === '&') i += 1;
+    } else if (ch === '\\') {
+      const next = command[i + 1];
+      if (next === undefined) return null;
+      if (next !== '\n') word = (word ?? '') + next;
+      i += 2;
+    } else if (ch === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end === -1) return null;
+      word = (word ?? '') + command.slice(i + 1, end);
+      i = end + 1;
+    } else if (ch === '"') {
+      let text = '';
+      i += 1;
+      while (command[i] !== '"') {
+        if (i >= command.length) return null;
+        const c = command[i]!;
+        const next = command[i + 1];
+        if (c === '\\' && next !== undefined && '$`"\\\n'.includes(next)) {
+          if (next !== '\n') text += next;
+          i += 2;
+        } else {
+          text += c;
+          i += 1;
+        }
+      }
+      word = (word ?? '') + text;
+      i += 1;
+    } else if (ch === '~' || ch === '$' || ch === '`') {
+      return null;
+    } else {
+      word = (word ?? '') + ch;
+      i += 1;
+    }
+  }
+  endSegment();
+  return segments;
+}
+
+/** The git subcommand and its arguments, after skipping every global option before it. */
+function gitInvocation(argv: string[]): string[] | null {
+  const gitIndex = argv.indexOf('git');
+  if (gitIndex === -1) return null;
+  let index = gitIndex + 1;
+  while (index < argv.length && argv[index]!.startsWith('-')) {
+    index += GIT_GLOBAL_OPTIONS_WITH_VALUE.has(argv[index]!) ? 2 : 1;
+  }
+  return index < argv.length ? argv.slice(index) : null;
+}
+
+/**
+ * `checkout .`, `checkout <tree> <path>`, `checkout -f` and `checkout -B`
+ * discard working-tree changes or rewrite a branch. A single plain word is a
+ * branch switch; a single path-like word is a pathspec restore.
+ */
+function checkoutRewrites(args: string[]): boolean {
+  const positionals: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === '-B' || token === '--force' || hasShortFlag(token, 'f')) return true;
+    if (token === '-b') {
+      i += 1; // the new branch name
+      continue;
+    }
+    if (!token.startsWith('-')) positionals.push(token);
+  }
+  if (positionals.length >= 2) return true;
+  return positionals.length === 1 && /[.*?\[\\]/.test(positionals[0]!);
+}
+
+interface GitRule {
+  test: (subcommand: string, args: string[]) => boolean;
+  label: string;
+}
+
+const GIT_RULES: GitRule[] = [
   {
-    test: (tokens) =>
-      tokens[0] === 'git' && tokens[1] === 'push' && tokens.slice(2).some((t) => t === '--force' || t === '-f' || t === '--force-with-lease'),
+    test: (sub, args) => sub === 'push' && args.some((t) => t.startsWith('--force') || hasShortFlag(t, 'f')),
     label: 'git push with --force',
   },
   {
     // A refspec starting with `+` (`git push origin +main`) forces the push.
-    test: (tokens) => tokens[0] === 'git' && tokens[1] === 'push' && tokens.slice(2).some((t) => t.startsWith('+')),
+    test: (sub, args) => sub === 'push' && args.some((t) => t.startsWith('+')),
     label: 'git push with a force refspec (+ref)',
   },
   {
     // `git push --delete/-d <branch>` and the empty-source refspec
     // (`git push origin :branch`) remove a remote branch.
-    test: (tokens) =>
-      tokens[0] === 'git' &&
-      tokens[1] === 'push' &&
-      tokens.slice(2).some((t) => t === '--delete' || t === '-d' || t.startsWith(':')),
+    test: (sub, args) =>
+      sub === 'push' && args.some((t) => t === '--delete' || hasShortFlag(t, 'd') || t.startsWith(':')),
     label: 'git push --delete (removes a remote branch)',
   },
   {
-    test: (tokens) => tokens[0] === 'git' && tokens[1] === 'reset' && tokens.slice(2).includes('--hard'),
+    test: (sub, args) => sub === 'reset' && args.includes('--hard'),
     label: 'git reset --hard',
   },
   {
-    test: (tokens) => tokens[0] === 'git' && tokens[1] === 'clean' && tokens.slice(2).some((t) => t.startsWith('-') && t.includes('f')),
+    test: (sub, args) => sub === 'clean' && args.some((t) => t.startsWith('-') && t.includes('f')),
     label: 'git clean -f',
   },
   {
     // `git checkout -- <path>` discards uncommitted worktree changes.
-    test: (tokens) => tokens[0] === 'git' && tokens[1] === 'checkout' && tokens.slice(2).includes('--'),
+    test: (sub, args) => sub === 'checkout' && args.includes('--'),
     label: 'git checkout -- (discards worktree changes)',
+  },
+  {
+    test: (sub, args) => sub === 'checkout' && checkoutRewrites(args),
+    label: 'git checkout restore/force form (discards worktree changes)',
   },
   {
     // `git restore` rewrites working-tree files from another source; there is
     // no non-destructive form except `--staged`, which just unstages.
-    test: (tokens) =>
-      tokens[0] === 'git' &&
-      tokens[1] === 'restore' &&
-      !(tokens.slice(2).includes('--staged') && !tokens.slice(2).includes('--worktree')),
+    test: (sub, args) => sub === 'restore' && !(args.includes('--staged') && !args.includes('--worktree')),
     label: 'git restore (rewrites working-tree files)',
   },
   {
-    test: (tokens) =>
-      tokens[0] === 'git' &&
-      tokens[1] === 'branch' &&
-      tokens.slice(2).some((t) => t === '-D' || t === '-d' || t === '--delete' || t === '--force-delete') &&
-      tokens.slice(2).some((t) => t === '-D' || t === '--force' || t === '--force-delete'),
+    test: (sub, args) =>
+      sub === 'branch' &&
+      args.some((t) => t === '-D' || t === '-d' || t === '--delete' || t === '--force-delete') &&
+      args.some((t) => t === '-D' || t === '--force' || t === '--force-delete'),
     label: 'git branch -D (deletes branches)',
+  },
+  {
+    test: (sub, args) =>
+      sub === 'branch' && args.some((t) => t === '--force' || hasShortFlag(t, 'f') || hasShortFlag(t, 'M')),
+    label: 'git branch -f (moves or overwrites a branch)',
+  },
+  {
+    test: (sub) => sub === 'update-ref' || sub === 'symbolic-ref' || sub === 'replace',
+    label: 'git update-ref / symbolic-ref / replace (rewrites refs)',
   },
 ];
 
-function tokenize(command: string): string[] {
-  return command
-    .trim()
-    .split(/\s+/)
-    .map((token) => token.replace(/^["']|["']$/g, ''))
-    .filter((token) => token.length > 0);
+function gitLabel(argv: string[]): string | null {
+  const invocation = gitInvocation(argv);
+  if (invocation === null) return null;
+  const [subcommand = '', ...args] = invocation;
+  return GIT_RULES.find((rule) => rule.test(subcommand, args))?.label ?? null;
 }
 
-/** Split a compound command into its `&&`/`||`/`;`/`|` segments. */
-function commandSegments(command: string): string[] {
-  return command
-    .split(/&&|\|\||;|\|/)
-    .map((segment) => segment.trim())
-    .filter((segment) => segment.length > 0);
-}
-
-/**
- * Normalize one command segment to the git invocation it contains, with the
- * subcommand first: `git -C . reset --hard` and `git -c x=y push --force`
- * become `['git', 'reset', '--hard']` / `['git', 'push', '--force']`.
- * Returns null when the segment mentions no `git`.
- */
-function normalizedGitTokens(tokens: string[]): string[] | null {
-  const gitIndex = tokens.indexOf('git');
-  if (gitIndex === -1) return null;
-  let index = gitIndex + 1;
-  while (index < tokens.length) {
-    const token = tokens[index]!;
-    if (token === '-C' || token === '-c') {
-      index += 2; // the option and its value
-      continue;
-    }
-    if (/^-[Cc]./.test(token)) {
-      index += 1; // attached form: -C<path> / -c<k=v>
-      continue;
-    }
-    break;
-  }
-  if (index >= tokens.length) return null;
-  return ['git', ...tokens.slice(index)];
+/** `rm -r` aimed at the worktree root or `.git` wipes the repository. */
+function rmLabel(argv: string[]): string | null {
+  if (argv[0] !== 'rm') return null;
+  const rest = argv.slice(1);
+  const recursive = rest.some((t) => t === '--recursive' || hasShortFlag(t, 'r') || hasShortFlag(t, 'R'));
+  if (!recursive) return null;
+  const hits = rest
+    .filter((t) => !t.startsWith('-'))
+    .some((t) => {
+      const normal = path.posix.normalize(t).replace(/\/+$/, '');
+      return normal === '.' || normal === '.git';
+    });
+  return hits ? 'rm -r on the worktree root or .git' : null;
 }
 
 /** Detect commands that rewrite or destroy shared history/state. */
 export function destructiveCommandLabel(command: string): string | null {
   // Every segment of a compound command is analyzed on its own: a later
   // `git push --force` after a benign first segment must not hide it.
-  for (const segment of commandSegments(command)) {
-    const normalized = normalizedGitTokens(tokenize(segment));
-    if (normalized === null) continue;
-    for (const pattern of DESTRUCTIVE_COMMAND_PATTERNS) {
-      if (pattern.test(normalized)) return pattern.label;
-    }
+  for (const argv of shellSegments(command) ?? []) {
+    const label = rmLabel(argv) ?? gitLabel(argv);
+    if (label !== null) return label;
   }
-  // `rm -rf` is only denied when its target resolves outside the worktree;
-  // the path rules below decide that case.
   return null;
 }
 
@@ -174,11 +281,25 @@ function unverifiableExpansion(command: string): string | null {
   return null;
 }
 
-function absolutePathsIn(command: string): string[] {
-  // Any token that names a path (absolute or relative with separators) is a
-  // target candidate; relative candidates resolve against the worktree root.
-  const tokens = command.match(/[^\s'"]+/g) ?? [];
-  return tokens.filter((token) => token.includes('/') || token.includes('\\'));
+/** Shell syntax or a directory change the policy cannot confine to the worktree. */
+function unverifiableShell(command: string): string | null {
+  const segments = shellSegments(command);
+  if (segments === null) return 'shell syntax the policy cannot read (escape, quote, or expansion)';
+  if (segments.some((argv) => argv.some((word) => DIRECTORY_CHANGES.has(word)))) {
+    return 'directory change (cd/pushd/popd) the policy cannot confine';
+  }
+  return null;
+}
+
+/** Words that name a path: anything with a separator, plus bare `.` and `..`. */
+function pathWordsIn(command: string): string[] {
+  const segments = shellSegments(command);
+  const words = segments !== null ? segments.flat() : (command.match(/[^\s'"]+/g) ?? []);
+  return words
+    .flatMap((word) => word.split(/\s+/))
+    .filter((word) => word.includes('/') || word.includes('\\') || word === '.' || word === '..')
+    // Redirecting to the null/stdio devices is harmless and very common (`2>/dev/null`).
+    .filter((word) => !DEVICE_PATHS.has(word));
 }
 
 function pushPath(targets: string[], value: unknown): void {
@@ -195,7 +316,7 @@ function collectPaths(request: PermissionRequest): string[] {
   const raw = request.rawInput;
   if (typeof raw === 'string') {
     // A raw command string: treat absolute paths it mentions as targets.
-    targets.push(...absolutePathsIn(raw));
+    targets.push(...pathWordsIn(raw));
   } else if (raw !== null && typeof raw === 'object') {
     const record = raw as Record<string, unknown>;
     for (const field of PATH_FIELDS) pushPath(targets, record[field]);
@@ -210,7 +331,7 @@ function collectPaths(request: PermissionRequest): string[] {
     }
     const commandLike = record.command ?? record.cmd ?? record.script;
     if (typeof commandLike === 'string') {
-      targets.push(...absolutePathsIn(commandLike));
+      targets.push(...pathWordsIn(commandLike));
     }
   }
 
@@ -345,6 +466,10 @@ export async function decidePermission(
       const expansion = unverifiableExpansion(command);
       if (expansion !== null) {
         return describe('deny', `unverifiable command token (${expansion})`);
+      }
+      const shell = unverifiableShell(command);
+      if (shell !== null) {
+        return describe('deny', `unverifiable command (${shell})`);
       }
     }
   }

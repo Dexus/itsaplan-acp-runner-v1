@@ -546,7 +546,7 @@ export function dispatchRunStatus(view: DispatchView): RunStatus {
  */
 async function readWorkerResult(workspacePath: string, runId: string, logger: Logger): Promise<ResultFile | null> {
   try {
-    return await readResultFile(path.join(workspacePath, resultFilePath(runId)));
+    return await readResultFile(path.join(workspacePath, resultFilePath(runId)), workspacePath);
   } catch (error) {
     logger.warn('no usable result file; the dispatch state decides the outcome', {
       runId,

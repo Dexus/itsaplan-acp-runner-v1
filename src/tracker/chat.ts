@@ -314,10 +314,11 @@ export class ChatIntake implements Intake {
     const result: ChatResultPayload = { status: failed ? 'failed' : 'success' };
     if (error !== undefined) result.error = error;
     if (state.lastUsage !== undefined) result.usage = state.lastUsage;
+    // Usage metadata is agent-provided, so the whole payload is redacted before it is posted.
     await reportToChat(
       (route, body) => this.post<unknown>(route, body, { signal: state.reportSignal ?? this.contextSignal }),
       this.serverIdFor(task),
-      result,
+      redactValue(result, this.secrets) as ChatResultPayload,
     );
     state.resultSent = true;
     this.logger.info('reported chat result', { runId: task.runId, status: result.status });

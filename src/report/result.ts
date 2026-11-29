@@ -1,5 +1,7 @@
-import { promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs } from 'node:fs';
+import path from 'node:path';
 import { AppError } from '../util/errors.js';
+import { pathContains } from '../util/paths.js';
 import type { PullRequestRef, RunCheck } from '../backends/types.js';
 import type { ResultFile } from './types.js';
 
@@ -90,11 +92,13 @@ export function parseResultFile(text: string): ResultFile {
 
 /**
  * Read and validate `.itsaplan/runs/<runId>.json` from disk. The file is
- * agent-written inside the worktree, so it is inspected with `lstat` first:
- * symlinks (they could point anywhere, including outside the worktree) and
- * files over 1 MiB are rejected with a clear error instead of being read.
+ * agent-written inside the worktree, so: the final component must not be a
+ * symlink (`lstat`); the real path, including every parent directory, must
+ * resolve inside the real worktree root; and the file is opened with
+ * `O_NOFOLLOW` and read through the descriptor with the 1 MiB cap enforced on
+ * the bytes actually read.
  */
-export async function readResultFile(filePath: string): Promise<ResultFile> {
+export async function readResultFile(filePath: string, worktreeRoot: string): Promise<ResultFile> {
   const stat = await fs.lstat(filePath);
   if (stat.isSymbolicLink()) {
     fail(`result file is a symlink and will not be followed: ${filePath}`);
@@ -102,9 +106,42 @@ export async function readResultFile(filePath: string): Promise<ResultFile> {
   if (!stat.isFile()) {
     fail(`result file is not a regular file: ${filePath}`);
   }
-  if (stat.size > RESULT_FILE_MAX_BYTES) {
-    fail(`result file is larger than 1 MiB (${stat.size} bytes): ${filePath}`);
+  const realPath = await fs.realpath(filePath);
+  if (!pathContains(await fs.realpath(worktreeRoot), realPath)) {
+    fail(`result file resolves outside the worktree: ${filePath}`);
   }
-  const text = await fs.readFile(filePath, 'utf8');
-  return parseResultFile(text);
+  // shortcut: realpath and open are two calls, so a parent directory swapped
+  // between them still escapes; closing that needs openat-style resolution.
+  const handle = await fs.open(realPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile()) {
+      fail(`result file is not a regular file: ${filePath}`);
+    }
+    // Read one byte past the cap so an oversized file is detected, not truncated.
+    const buffer = Buffer.alloc(RESULT_FILE_MAX_BYTES + 1);
+    let total = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > RESULT_FILE_MAX_BYTES) {
+        fail(`result file is larger than 1 MiB: ${filePath}`);
+      }
+    }
+    return parseResultFile(buffer.subarray(0, total).toString('utf8'));
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Delete a previous attempt's result file. The directory must resolve inside
+ * the worktree first, otherwise a symlinked `.itsaplan` could make the runner
+ * delete a file outside it; in that case nothing is removed.
+ */
+export async function removeResultFile(worktreeRoot: string, filePath: string): Promise<void> {
+  const realDir = await fs.realpath(path.dirname(filePath)).catch(() => null);
+  if (realDir === null || !pathContains(await fs.realpath(worktreeRoot), realDir)) return;
+  await fs.rm(filePath, { force: true });
 }

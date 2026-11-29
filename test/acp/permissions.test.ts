@@ -473,3 +473,94 @@ describe('destructiveCommandLabel', () => {
     expect(destructiveCommandLabel('git push origin main:other')).toBeNull();
   });
 });
+
+describe('workspace policy bypasses from the second audit', () => {
+  it('denies every bypass the auditors listed', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    for (const command of [
+      // claude#1: bare `..` and `.` path words
+      'rm -rf ..',
+      'cd .. && rm -rf *',
+      'find .. -delete',
+      // claude#2: git global options before the subcommand
+      'git --no-pager push --force origin main',
+      'git --git-dir=.git push -f origin main',
+      'git --git-dir .git push --force origin main',
+      'git --work-tree . reset --hard',
+      'git -p push --force origin main',
+      // opencode#1: shell escapes and split quotes hiding a force flag
+      'git push origin main --forc\\e',
+      "git push origin main --forc'e'",
+      'git push origin main --forc"e"',
+      "git push origin main --for''ce",
+      'git push origin +ma\\in',
+      'git push origin main --force-with-lease=main',
+      'git push origin main --force-with-lease=main:abc123',
+      'git push -fu origin main',
+      // codex#1: newline separator and redirection targets
+      'git status\ngit push --force origin main',
+      'echo x > ../outside.txt',
+      'echo x >../outside.txt',
+      // codex#1: directory changes before a relative access
+      'cd /tmp && cat secret.txt',
+      'pushd .. && rm -rf build',
+      // opencode#2: restore forms of checkout, and ref rewrites
+      'git checkout .',
+      'git checkout HEAD .',
+      'git checkout HEAD~1 .',
+      'git checkout HEAD src/x.ts',
+      'git checkout -f main',
+      'git checkout -B main HEAD',
+      'git branch -f main HEAD~1',
+      'git branch --force main HEAD',
+      'git update-ref refs/heads/main abc123',
+      'git update-ref -d refs/heads/main',
+      'git symbolic-ref HEAD refs/heads/other',
+      'git replace abc123 def456',
+      'rm -rf .',
+      'rm -rf .git',
+      'rm -r ./.git/',
+      // an unresolvable escape: a quoted-then-unquoted $ is never verified
+      'git push origin main $(echo --force)',
+      'git push origin main "unclosed',
+    ]) {
+      const decision = await decide(workspace, root, {
+        title: `Bash command: ${command}`,
+        kind: 'execute',
+        rawInput: { command },
+      });
+      expect(decision.outcome, command).toBe('deny');
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('keeps ordinary agent commands allowed', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    for (const command of [
+      'pnpm test',
+      'git status',
+      'git commit -m "x"',
+      'git push origin HEAD',
+      'git checkout main',
+      'git branch -d merged-name',
+      'git add -A',
+      'cat src/a.ts',
+      'ls -la',
+      'echo "a b"',
+      'grep -rn foo src/',
+      'echo x > out.txt',
+      'pnpm test 2>&1 | tail -5',
+      'pnpm test 2>/dev/null',
+      'echo x >/dev/null',
+      'rm -rf build',
+    ]) {
+      const decision = await decide(workspace, root, {
+        title: `Bash command: ${command}`,
+        kind: 'execute',
+        rawInput: { command },
+      });
+      expect(decision.outcome, command).toBe('allow');
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  });
+});

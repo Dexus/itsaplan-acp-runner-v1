@@ -173,7 +173,7 @@ function fail(error: unknown, json: boolean, io: CliIo, secrets: string[] = []):
     if (details && typeof details === 'object' && 'path' in details) {
       const detailPath = String((details as { path?: unknown }).path ?? '');
       if (detailPath.length > 0 && !appError.message.includes(detailPath)) {
-        write(io.stderr, `  path: ${detailPath}`);
+        write(io.stderr, `  path: ${redactSecretValues(detailPath, secrets)}`);
       }
     }
   }

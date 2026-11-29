@@ -196,7 +196,7 @@ export class AcpBackend implements Backend {
     let resultFile: ResultFile | null = null;
     let resultError: string | null = null;
     try {
-      resultFile = await readResultFile(resultPath);
+      resultFile = await readResultFile(resultPath, input.workspace.path);
     } catch (error) {
       // A missing or invalid result file is not an agent failure: the run
       // falls back to the stop reason below, and the status note records it.

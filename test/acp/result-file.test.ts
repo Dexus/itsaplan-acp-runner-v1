@@ -2,7 +2,12 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { AppError } from '../../src/util/errors.js';
-import { parseResultFile, readResultFile, RESULT_FILE_MAX_BYTES } from '../../src/report/result.js';
+import {
+  parseResultFile,
+  readResultFile,
+  removeResultFile,
+  RESULT_FILE_MAX_BYTES,
+} from '../../src/report/result.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
 
 const VALID = {
@@ -56,12 +61,12 @@ describe('readResultFile', () => {
     const dir = await makeTempDir('itsaplan-result-');
     const file = path.join(dir, 'run.json');
     await fs.writeFile(file, JSON.stringify(VALID), 'utf8');
-    expect(await readResultFile(file)).toEqual(VALID);
+    expect(await readResultFile(file, dir)).toEqual(VALID);
     await fs.rm(dir, { recursive: true, force: true });
   });
 
   it('rejects a missing file', async () => {
-    await expect(readResultFile('/nonexistent/itsaplan/run.json')).rejects.toThrow();
+    await expect(readResultFile('/nonexistent/itsaplan/run.json', '/nonexistent')).rejects.toThrow();
   });
 
   it('rejects a symlink instead of following it', async () => {
@@ -70,17 +75,42 @@ describe('readResultFile', () => {
     const link = path.join(dir, 'link.json');
     await fs.writeFile(target, JSON.stringify(VALID), 'utf8');
     await fs.symlink(target, link);
-    await expect(readResultFile(link)).rejects.toThrow(/symlink/);
+    await expect(readResultFile(link, dir)).rejects.toThrow(/symlink/);
     // The target itself still reads normally.
-    expect(await readResultFile(target)).toEqual(VALID);
+    expect(await readResultFile(target, dir)).toEqual(VALID);
     await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('rejects a file reached through a symlinked parent directory outside the worktree', async () => {
+    const root = await makeTempDir('itsaplan-result-');
+    const outside = await makeTempDir('itsaplan-result-outside-');
+    await fs.writeFile(path.join(outside, 'run.json'), JSON.stringify(VALID), 'utf8');
+    // `.itsaplan` inside the worktree points at a directory outside it.
+    await fs.symlink(outside, path.join(root, '.itsaplan'));
+    const viaParent = path.join(root, '.itsaplan', 'run.json');
+    await expect(readResultFile(viaParent, root)).rejects.toThrow(/outside the worktree/);
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(outside, { recursive: true, force: true });
+  });
+
+  it('removes a stale result file only when its directory is inside the worktree', async () => {
+    const root = await makeTempDir('itsaplan-result-');
+    const outside = await makeTempDir('itsaplan-result-outside-');
+    const outsideFile = path.join(outside, 'run.json');
+    await fs.writeFile(outsideFile, JSON.stringify(VALID), 'utf8');
+    await fs.symlink(outside, path.join(root, '.itsaplan'));
+    await removeResultFile(root, path.join(root, '.itsaplan', 'run.json'));
+    // The escaping directory link must not let the retry cleanup delete outside the worktree.
+    expect(await fs.stat(outsideFile).then(() => true, () => false)).toBe(true);
+    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(outside, { recursive: true, force: true });
   });
 
   it('rejects a file over 1 MiB without reading it', async () => {
     const dir = await makeTempDir('itsaplan-result-');
     const file = path.join(dir, 'big.json');
     await fs.writeFile(file, `x`.repeat(RESULT_FILE_MAX_BYTES + 1), 'utf8');
-    await expect(readResultFile(file)).rejects.toThrow(/1 MiB/);
+    await expect(readResultFile(file, dir)).rejects.toThrow(/1 MiB/);
     await fs.rm(dir, { recursive: true, force: true });
   });
 });
