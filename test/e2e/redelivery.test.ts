@@ -6,8 +6,7 @@ import { buildHarness, makeRemoteRepo, type Harness, type RemoteRepo } from './h
 
 /**
  * A redelivered run reuses the worktree. Attempt 1's result file must never
- * pass as attempt 2's own result: the scheduler deletes the previous
- * `.itsaplan/runs/<runId>.json` before launching the new attempt.
+ * pass as attempt 2's own result: each attempt has a separate local id and file.
  */
 describe('e2e queue redelivery and the stale result file', () => {
   let server: FakeItsaplanServer;
@@ -66,20 +65,21 @@ describe('e2e queue redelivery and the stale result file', () => {
     // Attempt 1: the agent writes a success result file.
     server.enqueueRun({ id: 'run_9', issueId: 1, issueIdentifier: 'APP-1', prompt: 'First delivery.' });
     await harnessA.runOnce();
-    const firstRun = harnessA.ledger.getRun('q-work-run_9');
+    const firstRun = harnessA.ledger.getRun('q-work-run_9~1');
     expect(firstRun?.status).toBe('success');
     const firstResult = JSON.parse(firstRun!.resultJson!) as { summary: string };
     expect(firstResult.summary).toContain('Fake agent completed work for APP-1');
     const worktree = firstRun!.workspacePath!;
-    const resultFile = path.join(worktree, '.itsaplan', 'runs', 'q-work-run_9.json');
+    const resultFile = path.join(worktree, '.itsaplan', 'runs', 'q-work-run_9~1.json');
     await expect(fs.readFile(resultFile, 'utf8')).resolves.toContain('Fake agent completed work');
 
     // Attempt 2 (same server run id, same worktree): the agent writes
-    // nothing. Without the deletion, attempt 1's file would pass as its own.
-    server.enqueueRun({ id: 'run_9', issueId: 1, issueIdentifier: 'APP-1', prompt: 'Redelivery.' });
+    // nothing. The previous result file must not be accepted for this attempt.
+    server.enqueueRun({ id: 'run_9', issueId: 1, issueIdentifier: 'APP-1', prompt: 'Redelivery.', attempts: 2 });
     await harnessB.runOnce();
 
-    const secondRun = harnessB.ledger.getRun('q-work-run_9');
+    const secondRun = harnessB.ledger.getRun('q-work-run_9~2');
+    expect(secondRun?.workspacePath).toBe(worktree);
     expect(secondRun?.status).toBe('success');
     const secondResult = JSON.parse(secondRun!.resultJson!) as { summary: string; checks: Array<{ name: string }> };
     // The stale file was not consumed: no fake-check, and the summary is
@@ -88,8 +88,9 @@ describe('e2e queue redelivery and the stale result file', () => {
     expect(secondResult.summary).not.toContain('Fake agent completed work for APP-1');
     expect(secondResult.summary).toContain('without writing a result file');
 
-    // The previous file was deleted from the reused worktree before launch.
-    await expect(fs.stat(resultFile)).rejects.toThrow();
+    // The previous attempt's artifact remains isolated from the new attempt.
+    await expect(fs.readFile(resultFile, 'utf8')).resolves.toContain('Fake agent completed work');
+    expect(harnessA.ledger.getRun('q-work-run_9~1')?.status).toBe('success');
 
     // The server result carries no stale result-file path either.
     const reported = server.queueResults.get('run_9')!;

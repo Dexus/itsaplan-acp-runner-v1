@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { AppError } from '../util/errors.js';
 import { ensureDir } from '../util/atomic.js';
 
@@ -74,7 +75,7 @@ export class StateLock {
   }
 
   private async isStale(info: LockInfo | null): Promise<boolean> {
-    if (info === null) return true;
+    if (info === null) return false;
     if (info.pid === process.pid) return false;
     // A dead owner is stale whatever the recorded host or age.
     if (!isProcessAlive(info.pid)) return true;
@@ -95,33 +96,40 @@ export class StateLock {
       version: 1,
     };
 
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        await fs.writeFile(this.path, `${JSON.stringify(info, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-        this.held = true;
-        return info;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        const existing = await this.read();
-        if (existing?.pid === process.pid) {
+    const temporary = `${this.path}.${randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(temporary, `${JSON.stringify(info, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          // Publish complete contents without replacing another owner's lock.
+          await fs.link(temporary, this.path);
           this.held = true;
-          return existing;
-        }
-        if (await this.isStale(existing)) {
-          try {
-            await fs.unlink(this.path);
-          } catch {
-            // Another process may have removed it first.
+          return info;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+          const existing = await this.read();
+          if (existing?.pid === process.pid) {
+            this.held = true;
+            return existing;
           }
-          continue;
+          if (await this.isStale(existing)) {
+            try {
+              await fs.unlink(this.path);
+            } catch {
+              // Another process may have removed it first.
+            }
+            continue;
+          }
+          throw new LockError(
+            `another runner is active (pid ${existing?.pid ?? 'unknown'}) for ${path.dirname(this.path)}`,
+            { path: this.path, pid: existing?.pid ?? null },
+          );
         }
-        throw new LockError(
-          `another runner is active (pid ${existing?.pid ?? 'unknown'}) for ${path.dirname(this.path)}`,
-          { path: this.path, pid: existing?.pid ?? null },
-        );
       }
+      throw new LockError(`could not acquire runner lock at ${this.path}`, { path: this.path });
+    } finally {
+      await fs.unlink(temporary).catch(() => {});
     }
-    throw new LockError(`could not acquire runner lock at ${this.path}`, { path: this.path });
   }
 
   async release(): Promise<void> {

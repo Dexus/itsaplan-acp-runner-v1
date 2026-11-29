@@ -6,6 +6,9 @@ import { Ledger } from '../../src/ledger/db.js';
 import { parseConfig } from '../../src/config/load.js';
 import { buildTestConfig } from '../fixtures/tmp-repo.js';
 import { logsCommandDefinition } from '../../src/commands/logs.js';
+import { cancelCommandDefinition } from '../../src/commands/cancel.js';
+import { localRunId, serverRunIdFromLocal } from '../../src/ledger/runs.js';
+import { resultFilePath } from '../../src/workspace/handoff.js';
 import type { CommandContext } from '../../src/commands/context.js';
 import { createLogger } from '../../src/util/log.js';
 
@@ -97,6 +100,26 @@ describe('logs server trace', () => {
       expect(calls.map((call) => call.key)).toEqual(['board-key']);
     } finally {
       restore();
+    }
+  });
+
+  it.each([undefined, 2])('keeps cancel, trace routing and result paths working for attempt %s', async (attempt) => {
+    const { ledger, config } = queueRunLedger();
+    const id = localRunId('queue', 'work', 'server-run-273', attempt);
+    expect(serverRunIdFromLocal(id, 'queue', 'work')).toBe('server-run-273');
+    expect(id).toBe(attempt === undefined ? 'q-work-server-run-273' : 'q-work-server-run-273~2');
+    expect(resultFilePath(id)).toBe(`.itsaplan/runs/${id}.json`);
+    ledger.createRun({ id, issueRef: 'work/APP:1', source: 'queue', trigger: 'test', agent: 'claude-primary', status: 'running' });
+    const { calls, restore } = stubFetch(() => jsonResponse({ attempt: 2, events: [] }));
+    try {
+      await cancelCommandDefinition.run([id], context(ledger, config));
+      expect(ledger.getRun(id)?.cancelRequested).toBe(true);
+      expect(calls).toHaveLength(0); // cancel is local; heartbeat reports to the server.
+      await logsCommandDefinition.run([id], context(ledger, config));
+      expect(calls[0]?.url).toBe('https://itsaplan.test/agent-runs/server-run-273/trace');
+    } finally {
+      restore();
+      ledger.close();
     }
   });
 

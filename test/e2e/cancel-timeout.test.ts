@@ -45,7 +45,7 @@ describe('e2e cancel and timeout', () => {
     expect(result!['status']).toBe('failed');
     expect(result!['error']).toBe('canceled');
 
-    const run = harness.ledger.getRun('q-work-run_401');
+    const run = harness.ledger.getRun('q-work-run_401~1');
     expect(run?.status).toBe('canceled');
     expect(harness.ledger.listLeases().filter((lease) => lease.resource.startsWith('issue:'))).toHaveLength(0);
   });
@@ -73,7 +73,7 @@ describe('e2e cancel and timeout', () => {
     expect(result!['status']).toBe('failed');
     expect(String(result!['error'] ?? '')).toContain('did not finish within 2500ms');
 
-    const run = harness.ledger.getRun('q-work-run_402');
+    const run = harness.ledger.getRun('q-work-run_402~1');
     expect(run?.status).toBe('failed');
     expect(run?.error).toContain('did not finish within 2500ms');
   });

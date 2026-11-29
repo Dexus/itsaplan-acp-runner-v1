@@ -46,7 +46,7 @@ describe('e2e queue intake', () => {
     expect(result!['attempt']).toBe(1);
 
     // The ledger recorded the finished run with its branch and workspace.
-    const run = harness.ledger.getRun('q-work-run_101');
+    const run = harness.ledger.getRun('q-work-run_101~1');
     expect(run?.status).toBe('success');
     expect(run?.branch).toBe('itsaplan/APP-1');
     expect(run?.workspacePath).toContain(path.join('work', 'APP', 'APP-1'));
@@ -56,7 +56,7 @@ describe('e2e queue intake', () => {
     expect(parsed.commits).toHaveLength(1);
 
     // The agent wrote its result file inside the worktree.
-    const resultFile = path.join(run!.workspacePath!, '.itsaplan', 'runs', 'q-work-run_101.json');
+    const resultFile = path.join(run!.workspacePath!, '.itsaplan', 'runs', 'q-work-run_101~1.json');
     await expect(fs.readFile(resultFile, 'utf8')).resolves.toContain('Fake agent completed work');
 
     // The branch was pushed to the bare remote without force.
@@ -81,7 +81,7 @@ describe('e2e queue intake', () => {
     expect(result!['status']).toBe('failed');
     expect(String(result!['error'] ?? '')).toContain('repository does not exist');
 
-    const run = harness.ledger.getRun('q-work-run_102');
+    const run = harness.ledger.getRun('q-work-run_102~1');
     expect(run?.status).toBe('failed');
   });
 
@@ -108,7 +108,7 @@ describe('e2e queue intake', () => {
     expect(server.chatResults.get('1')!['status']).toBe('success');
     await expect(
       fs.readFile(
-        path.join(harness.ledger.getRun('q-work-1')!.workspacePath!, '.itsaplan', 'runs', 'q-work-1.json'),
+        path.join(harness.ledger.getRun('q-work-1~1')!.workspacePath!, '.itsaplan', 'runs', 'q-work-1~1.json'),
         'utf8',
       ),
     ).resolves.toContain('Fake agent completed work');

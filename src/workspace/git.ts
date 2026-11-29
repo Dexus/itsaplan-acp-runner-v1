@@ -1,6 +1,7 @@
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 
 export interface GitOptions {
+  signal?: AbortSignal;
   cwd?: string;
   timeoutMs?: number;
   maxBuffer?: number;
@@ -46,29 +47,55 @@ function gitEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 
 /** Run git and return the raw result; never rejects for a non-zero exit. */
 export function gitTry(args: string[], options: GitOptions = {}): Promise<GitRawResult> {
-  return new Promise((resolve) => {
-    execFile(
-      'git',
-      args,
-      {
-        cwd: options.cwd,
-        timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-        maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,
-        encoding: 'utf8',
-        env: gitEnv(options.env),
-        windowsHide: true,
-      },
-      (error, stdout, stderr) => {
-        const out = typeof stdout === 'string' ? stdout : '';
-        const err = typeof stderr === 'string' ? stderr : '';
-        if (!error) {
-          resolve({ stdout: out, stderr: err, code: 0 });
-          return;
-        }
-        const code = typeof error.code === 'number' ? error.code : null;
-        resolve({ stdout: out, stderr: err || error.message, code: code ?? 1 });
-      },
-    );
+  return new Promise((resolve, reject) => {
+    options.signal?.throwIfAborted();
+    const child = spawn('git', args, {
+      cwd: options.cwd,
+      env: gitEnv(options.env),
+      windowsHide: true,
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let failure = '';
+    // Kill the git process group too: fetch/push can leave a transport child holding pipes.
+    const abort = (): void => {
+      failure ||= 'git aborted';
+      if (process.platform !== 'win32' && child.pid !== undefined) {
+        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Already exited. */ }
+      } else {
+        child.kill('SIGKILL');
+      }
+    };
+    const timer = setTimeout(() => {
+      failure = 'git timed out';
+      abort();
+    }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+    const maxBuffer = options.maxBuffer ?? DEFAULT_MAX_BUFFER;
+    for (const [name, stream] of [['stdout', child.stdout], ['stderr', child.stderr]] as const) {
+      let bytes = 0;
+      stream.setEncoding('utf8');
+      stream.on('data', (chunk: string) => {
+        bytes += Buffer.byteLength(chunk);
+        if (bytes > maxBuffer) {
+          failure = `git ${name} maxBuffer exceeded`;
+          abort();
+        } else if (name === 'stdout') stdout += chunk;
+        else stderr += chunk;
+      });
+    }
+    child.on('error', (error) => { failure = error.message; });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', abort);
+      if (options.signal?.aborted) {
+        reject(options.signal.reason);
+        return;
+      }
+      resolve({ stdout, stderr: stderr || failure, code: failure ? (code || 1) : (code ?? 1) });
+    });
+    options.signal?.addEventListener('abort', abort, { once: true });
   });
 }
 

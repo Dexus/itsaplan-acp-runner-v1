@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 
-export const LEDGER_SCHEMA_VERSION = 1;
+export const LEDGER_SCHEMA_VERSION = 2;
 
 export interface Migration {
   version: number;
@@ -94,6 +94,25 @@ export const MIGRATIONS: readonly Migration[] = [
         agent TEXT,
         updated_at INTEGER NOT NULL
       );
+    `,
+  },
+  {
+    version: 2,
+    name: 'scope_chat_sessions_by_instance',
+    sql: `
+      ALTER TABLE chat_threads RENAME TO chat_threads_unscoped;
+      CREATE TABLE chat_threads (
+        instance_name TEXT NOT NULL,
+        thread_id TEXT NOT NULL,
+        acp_session_id TEXT,
+        agent TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (instance_name, thread_id)
+      );
+      -- Legacy bindings have no trustworthy instance; retain them without resuming them.
+      INSERT INTO chat_threads
+        SELECT '', thread_id, acp_session_id, agent, updated_at FROM chat_threads_unscoped;
+      DROP TABLE chat_threads_unscoped;
     `,
   },
 ];

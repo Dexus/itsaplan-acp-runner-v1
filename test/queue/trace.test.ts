@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { RunOutcome, RunTask } from '../../src/backends/types.js';
+import { Ledger } from '../../src/ledger/db.js';
 import { QueueIntake, type QueueIntakeOptions } from '../../src/tracker/queue.js';
 import { FakeQueueServer, respondJson, type RecordedRequest } from './server.js';
 
@@ -90,6 +91,58 @@ describe('QueueIntake trace events', () => {
   afterEach(async () => {
     await server.stop();
   });
+
+  it('keeps overlapping deliveries fenced with separate leases, answers and streams', async () => {
+    let attempts = 1;
+    server.on('/agent-runs/claim', (_request, response) => respondJson(response, 200, { ...RUN, attempts: ++attempts }));
+    server.on('/agent-runs/123/events', (_request, response) => respondJson(response, 200, {}));
+    server.on('/agent-runs/123/result', (_request, response) => respondJson(response, 200, {}));
+    const intake = makeIntake(server);
+    const first = await claim(intake);
+    await intake.progress(first, { type: 'message', text: 'first answer', at: 1 });
+    const second = await claim(intake);
+    await intake.progress(second, { type: 'message', text: 'second answer', at: 2 });
+    expect(first.runId).not.toBe(second.runId);
+    const ledger = new Ledger(':memory:');
+    try {
+      expect(ledger.acquireLease('issue:work/APP:456', first.runId)).toBe(true);
+      expect(ledger.acquireLease('issue:work/APP:456', second.runId)).toBe(false);
+      await intake.report(first, OUTCOME);
+      expect(resultBody(server)).toMatchObject({ attempt: 2, output: expect.stringContaining('first answer') });
+      expect(eventBodies(server)[0]).toMatchObject({ attempt: 2, offset: 0 });
+      await intake.release(first);
+      ledger.releaseLease('issue:work/APP:456', first.runId);
+      expect(ledger.acquireLease('issue:work/APP:456', second.runId)).toBe(true);
+      await intake.report(second, OUTCOME);
+      expect(resultBody(server)).toMatchObject({ attempt: 3, output: expect.stringContaining('second answer') });
+      expect(String(resultBody(server).output)).not.toContain('first answer');
+      expect(eventBodies(server).at(-1)).toMatchObject({ attempt: 3, offset: 0 });
+    } finally {
+      await intake.release(first);
+      await intake.release(second);
+      ledger.close();
+    }
+  });
+
+  it('abandons an already in-flight stalled trace and still posts the result', async () => {
+    server.on('/agent-runs/claim', (_request, response) => respondJson(response, 200, RUN));
+    let traceClosed = false;
+    server.on('/agent-runs/123/events', (_request, response) => {
+      response.on('close', () => { traceClosed = true; });
+    });
+    server.on('/agent-runs/123/result', (_request, response) => respondJson(response, 200, {}));
+    const intake = makeIntake(server, { flushIntervalMs: 10 });
+    const task = await claim(intake);
+    try {
+      await intake.progress(task, { type: 'message', text: 'finished answer', at: 1 });
+      await waitFor(() => server.count('/agent-runs/123/events') > 0);
+      await intake.report(task, OUTCOME);
+      expect(resultBody(server)).toMatchObject({ status: 'success', output: expect.stringContaining('finished answer') });
+      await waitFor(() => traceClosed);
+    } finally {
+      await intake.release(task);
+    }
+  }, 5_000);
 
   it('streams one lifecycle batch with attempt, offset, and the session id once', async () => {
     const intake = makeIntake(server);
@@ -356,7 +409,7 @@ describe('QueueIntake trace events', () => {
     await intake.progress(task, { type: 'status', data: { sessionId: 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d' }, at: 1 });
     await intake.progress(task, { type: 'message', text: 'Working', at: 2 });
     await waitFor(() => closed.length === 1);
-    expect(closed).toEqual(['q-work-123']);
+    expect(closed).toEqual(['q-work-123~2']);
     expect(eventRequests(server)).toHaveLength(1);
 
     // Nothing after the server closed the run.

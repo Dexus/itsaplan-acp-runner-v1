@@ -85,14 +85,14 @@ describe('e2e two agents, one issue', () => {
 
     server.enqueueRun({ id: 'run_1', issueId: 1, issueIdentifier: 'APP-1', prompt: 'First agent: add the feature.' });
     await harnessA.runOnce();
-    const firstRun = harnessA.ledger.getRun('q-work-run_1');
+    const firstRun = harnessA.ledger.getRun('q-work-run_1~1');
     expect(firstRun?.status).toBe('success');
     const firstSummary = JSON.parse(firstRun!.resultJson!) as { summary: string; commits: string[] };
     expect(firstSummary.commits).toHaveLength(1);
 
     server.enqueueRun({ id: 'run_2', issueId: 1, issueIdentifier: 'APP-1', prompt: 'Second agent: continue.' });
     await harnessB.runOnce();
-    const secondRun = harnessB.ledger.getRun('q-work-run_2');
+    const secondRun = harnessB.ledger.getRun('q-work-run_2~1');
     expect(secondRun?.status).toBe('success');
 
     // Same branch and same worktree, reused rather than recreated.
@@ -112,7 +112,7 @@ describe('e2e two agents, one issue', () => {
     const prompts = lines.filter((line) => line.method === 'session/prompt');
     expect(prompts.length).toBeGreaterThanOrEqual(2);
     const secondPrompt = JSON.stringify(prompts.at(-1));
-    expect(secondPrompt).toContain('q-work-run_1');
+    expect(secondPrompt).toContain('q-work-run_1~1');
     expect(secondPrompt).toContain(firstSummary.summary);
     expect(secondPrompt).toContain(firstSummary.commits[0]!);
 
@@ -137,7 +137,7 @@ describe('e2e two agents, one issue', () => {
       });
       server.enqueueRun({ id: 'run_9', issueId: 2, issueIdentifier: 'APP-2', prompt: 'Fresh machine: continue.' });
       await harness.runOnce();
-      const run = harness.ledger.getRun('q-work-run_9');
+      const run = harness.ledger.getRun('q-work-run_9~1');
       expect(run?.status).toBe('success');
 
       // The prompt carries the server's prior comment into a fresh machine.

@@ -60,6 +60,11 @@ State lives in `~/.itsaplan-acp` (override with `stateDir`): the SQLite
 ledger, the rotating logs (`logs/runner.log`, 5 files), the PID lock, and by
 default the worktrees under `worktrees/`.
 
+On shutdown the scheduler cancels active work and waits for task cleanup before
+releasing its lock or closing the ledger. Final reports can finish during the
+15-second drain; remaining network requests are then aborted. An unreadable
+lock is refused rather than reclaimed automatically.
+
 ## Config reference
 
 Discovery order: `--config <path>`, `$ITSAPLAN_ACP_CONFIG`,
@@ -176,7 +181,7 @@ the agent it belongs to. One deployment can run any number of agents:
 
 - one queue loop per agent (that agent's key, that agent's preset/env),
 - one chat loop per agent that has a chat key (threads stay bound to their
-  agent's sessions and are never shared),
+  agent's sessions within that instance and are never shared across instances),
 - ONE board scanner per project using the optional personalApiKey,
 - per-agent `concurrency` (default 1) with the existing lease and gate
   machinery; the ledger's `runs.agent`, reports, comments, trace events,
@@ -239,6 +244,11 @@ handoff. Pushes follow the `push` policy and never use `--force`. The handoff
 pack the agent receives carries issue metadata, `base..branch` history,
 prior runs, structured issue comments, and the
 [result protocol](docs/result-protocol.md).
+
+Created, reused, and adopted worktree paths are stored in their real filesystem
+form, so symlink aliases use the same worktree lease. Chat sessions are keyed by
+instance and thread; upgrading an older ledger retains its unscoped session
+bindings but does not resume them unless the server supplies a binding.
 
 `gc` reaps leases and stale records by default; `gc --force` additionally
 removes **clean** worktrees under the root, prints the status diff for dirty

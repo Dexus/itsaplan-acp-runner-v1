@@ -60,7 +60,7 @@ describe('e2e chat intake', () => {
     const firstResult = server.chatResults.get('201');
     expect(firstResult).toMatchObject({ status: 'success' });
 
-    const thread = harness.ledger.chatThreads.get('thread-1');
+    const thread = harness.ledger.chatThreads.get('work', 'thread-1');
     expect(thread?.acpSessionId).toMatch(/^fake-sess-/);
     const sessionId = thread!.acpSessionId!;
 

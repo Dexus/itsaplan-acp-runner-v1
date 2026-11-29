@@ -142,7 +142,7 @@ describe('exec command (E2E with the fake agent)', () => {
 
     // The workspace was created and the agent edited and committed a file.
     const worktree = run.worktree;
-    expect(worktree.startsWith(env.worktreeRoot)).toBe(true);
+    expect(worktree.startsWith(await fs.realpath(env.worktreeRoot))).toBe(true);
     const edited = await fs.readFile(path.join(worktree, 'fake-agent.txt'), 'utf8');
     expect(edited).toContain('fake agent output for APP-1');
     expect(run.commits.length).toBe(1);
@@ -217,7 +217,7 @@ describe('exec command (E2E with the fake agent)', () => {
     const text = io.stdout();
     expect(text).toContain('status: success');
     expect(text).toContain('branch: itsaplan/APP-1');
-    expect(text).toContain(`worktree: ${path.join(env.worktreeRoot, 'test', 'APP', 'APP-1')}`);
+    expect(text).toContain(`worktree: ${await fs.realpath(path.join(env.worktreeRoot, 'test', 'APP', 'APP-1'))}`);
     expect(text).toContain('Fake agent completed work for APP-1');
   });
 
@@ -264,9 +264,34 @@ describe('exec command (E2E with the fake agent)', () => {
     }
   });
 
+  it('cannot bypass a canonical worktree lease through a configured root alias', async () => {
+    const env = await setupConfig({});
+    await fs.mkdir(env.worktreeRoot);
+    const alias = path.join(env.stateDir, 'worktree-alias');
+    await fs.symlink(env.worktreeRoot, alias, 'dir');
+    const config = JSON.parse(await fs.readFile(env.configPath, 'utf8'));
+    config.instances[0].workspace.root = alias;
+    await fs.writeFile(env.configPath, JSON.stringify(config));
+    const branch = capture(env.stateDir);
+    expect(await main(['branch', 'APP-1', '--print-path', '--config', env.configPath], branch.io)).toBe(0);
+    const real = await fs.realpath(branch.stdout().trim());
+    const ledger = new Ledger(path.join(env.stateDir, 'ledger.db'));
+    try {
+      ledger.acquireLease(`worktree:${real}`, 'other-run');
+      const blocked = capture(env.stateDir);
+      expect(await main(['exec', '--issue', 'APP-1', '--config', env.configPath], blocked.io)).toBe(1);
+      expect(blocked.stdout()).toContain('leased');
+      expect(ledger.leases.get(`worktree:${real}`)?.runId).toBe('other-run');
+      ledger.releaseLease(`worktree:${real}`, 'other-run');
+      expect(await main(['exec', '--issue', 'APP-1', '--config', env.configPath], capture(env.stateDir).io)).toBe(0);
+    } finally {
+      ledger.close();
+    }
+  });
+
   it('holds the issue and worktree leases through backend execution', async () => {
     const env = await setupConfig({ FAKE_ACP_DELAY_MS: '600' });
-    const worktree = path.join(env.worktreeRoot, 'test', 'APP', 'APP-1');
+    const worktree = path.join(await fs.realpath(env.stateDir), 'worktrees', 'test', 'APP', 'APP-1');
     const issueLease = 'issue:test/APP:ident:APP-1';
     const worktreeLease = `worktree:${worktree}`;
     const ledger = new Ledger(path.join(env.stateDir, 'ledger.db'));

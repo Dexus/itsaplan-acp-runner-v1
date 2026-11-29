@@ -11,7 +11,7 @@
  *   FAKE_ORCA_TRANSCRIPT  JSON array of transcript lines for worker-read
  *   FAKE_ORCA_ROOT        base directory for created worktrees
  */
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
 const argv = process.argv.slice(2);
 const logFile = process.env.FAKE_ORCA_LOG;
@@ -126,6 +126,7 @@ try {
     } else {
       const actualBranch = suffixBranch ? `${requestedBranch}-2` : requestedBranch;
       const worktreePath = `${root}/${name}`;
+      mkdirSync(worktreePath, { recursive: true });
       const worktree = {
         id: `repo-fake::${worktreePath}`,
         path: worktreePath,

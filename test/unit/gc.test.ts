@@ -201,10 +201,10 @@ describe('gc', () => {
     // dirty worktree kept with its content, pointer intact
     expect(await fs.stat(path.join(dirtyPath, 'dirty.txt')).then(() => true)).toBe(true);
     expect(ledger.getIssue(`${REF}:1`)?.worktreePath).toBeNull();
-    expect(ledger.getIssue(`${REF}:3`)?.worktreePath).toBe(dirtyPath);
+    expect(ledger.getIssue(`${REF}:3`)?.worktreePath).toBe(await fs.realpath(dirtyPath));
     // outside-root worktree untouched
     expect(await fs.stat(outsidePath).then(() => true)).toBe(true);
-    expect(ledger.getIssue(`${REF}:4`)?.worktreePath).toBe(outsidePath);
+    expect(ledger.getIssue(`${REF}:4`)?.worktreePath).toBe(await fs.realpath(outsidePath));
 
     // the JSON result carries the dirty diff and the kept-branch detail
     expect(result['dirtyDetails']).toEqual(
@@ -231,6 +231,10 @@ describe('gc', () => {
 
     const leasedPath = await addWorktree(repo, root, 'itsaplan/APP-1', 'APP-1');
     const worktreeLeasedPath = await addWorktree(repo, root, 'itsaplan/APP-2', 'APP-2');
+    const alias = path.join(base, 'root-alias');
+    await fs.symlink(root, alias, 'dir');
+    const worktreeAlias = path.join(alias, 'test', 'APP', 'APP-2');
+    const worktreeLease = `worktree:${await fs.realpath(worktreeLeasedPath)}`;
 
     const ledger = new Ledger(path.join(stateDir, 'ledger.db'));
     cleanups.push(() => Promise.resolve(ledger.close()));
@@ -245,13 +249,13 @@ describe('gc', () => {
       projectRef: REF,
       issueId: 2,
       identifier: 'APP-2',
-      worktreePath: worktreeLeasedPath,
+      worktreePath: worktreeAlias,
       branch: 'itsaplan/APP-2',
     });
     // Live leases: this test process owns them and the TTL is unexpired, the
     // same shape a scheduler run leaves while the backend executes.
     ledger.acquireLease(`issue:${REF}:1`, 'run_live_1', { ttlMs: 60_000 });
-    ledger.acquireLease(`worktree:${worktreeLeasedPath}`, 'run_live_2', { ttlMs: 60_000 });
+    ledger.acquireLease(worktreeLease, 'run_live_2', { ttlMs: 60_000 });
 
     const run = capture(base);
     const code = await main(['gc', '--force', '--config', configPath, '--json'], run.io);
@@ -264,7 +268,7 @@ describe('gc', () => {
     expect(await fs.stat(leasedPath).then(() => true)).toBe(true);
     expect(await fs.stat(worktreeLeasedPath).then(() => true)).toBe(true);
     expect(ledger.getIssue(`${REF}:1`)?.worktreePath).toBe(leasedPath);
-    expect(ledger.getIssue(`${REF}:2`)?.worktreePath).toBe(worktreeLeasedPath);
+    expect(ledger.getIssue(`${REF}:2`)?.worktreePath).toBe(worktreeAlias);
     // The branches survive too.
     expect(await runGit(repo.path, ['show-ref', '--verify', '--quiet', 'refs/heads/itsaplan/APP-1']).then(
       () => true,
@@ -276,7 +280,7 @@ describe('gc', () => {
 
     // Once no live lease remains, the same sweep removes the worktrees.
     ledger.releaseLease(`issue:${REF}:1`, 'run_live_1');
-    ledger.releaseLease(`worktree:${worktreeLeasedPath}`, 'run_live_2');
+    ledger.releaseLease(worktreeLease, 'run_live_2');
     const second = capture(base);
     await main(['gc', '--force', '--config', configPath, '--json'], second.io);
     const secondResult = (JSON.parse(second.stdout()) as { result: Record<string, number> }).result!;
@@ -317,7 +321,7 @@ describe('gc', () => {
     expect(result['ignoredWorktrees']).toBe(1);
     expect(result['removedWorktrees']).toBe(0);
     expect(await fs.readFile(path.join(ignoredPath, 'ignored.txt'), 'utf8')).toContain('precious local state');
-    expect(ledger.getIssue(`${REF}:1`)?.worktreePath).toBe(ignoredPath);
+    expect(ledger.getIssue(`${REF}:1`)?.worktreePath).toBe(await fs.realpath(ignoredPath));
     expect(result['ignoredDetails']).toEqual(
       expect.arrayContaining([expect.stringContaining('ignored files kept'), expect.stringContaining('ignored.txt')]),
     );

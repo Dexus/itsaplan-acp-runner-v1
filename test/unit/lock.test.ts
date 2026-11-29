@@ -1,12 +1,13 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LockError, StateLock, readLock } from '../../src/workspace/lock.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 });
 
@@ -17,6 +18,29 @@ async function stateDir(): Promise<string> {
 }
 
 describe('StateLock', () => {
+  it.each(['', '{"pid":', 'null'])('does not reclaim an unreadable lock (%j), even when old', async (contents) => {
+    const dir = await stateDir();
+    const file = path.join(dir, 'runner.lock');
+    await fs.writeFile(file, contents);
+    await fs.utimes(file, new Date(0), new Date(0));
+    await expect(new StateLock(dir).acquire()).rejects.toBeInstanceOf(LockError);
+    expect(await fs.readFile(file, 'utf8')).toBe(contents);
+  });
+
+  it('publishes complete contents with an exclusive hard link and removes the temporary file', async () => {
+    const dir = await stateDir();
+    const link = fs.link.bind(fs);
+    const publish = vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
+      expect(JSON.parse(await fs.readFile(from, 'utf8')).pid).toBe(process.pid);
+      await link(from, to);
+    });
+    const lock = new StateLock(dir);
+    await lock.acquire();
+    expect(publish).toHaveBeenCalledOnce();
+    expect(await fs.readdir(dir)).toEqual(['runner.lock']);
+    await lock.release();
+  });
+
   it('acquires, reports, and releases a PID lock', async () => {
     const dir = await stateDir();
     const lock = new StateLock(dir);

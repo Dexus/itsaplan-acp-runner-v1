@@ -93,6 +93,7 @@ export class OrcaError extends AppError {
 // ---------------------------------------------------------------------------
 
 export interface OrcaCliOptions {
+  signal?: AbortSignal;
   /** Orca executable; defaults to `orca` resolved through `env.PATH`. */
   binary?: string;
   cwd?: string;
@@ -127,6 +128,7 @@ export class OrcaCli {
   private readonly env: NodeJS.ProcessEnv;
   private readonly timeoutMs: number;
   private readonly maxBuffer: number;
+  private readonly signal: AbortSignal | undefined;
 
   constructor(options: OrcaCliOptions = {}) {
     this.binary = options.binary ?? 'orca';
@@ -134,6 +136,7 @@ export class OrcaCli {
     this.env = options.env ?? process.env;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.maxBuffer = options.maxBuffer ?? 16 * 1024 * 1024;
+    this.signal = options.signal;
   }
 
   /** Human-readable label for one invocation, e.g. `orca worktree show`. */
@@ -236,6 +239,7 @@ export class OrcaCli {
   }
 
   private exec(args: string[], options: OrcaCallOptions): Promise<RawExecution> {
+    this.signal?.throwIfAborted();
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     return new Promise((resolve) => {
       const child = execFile(
@@ -250,6 +254,7 @@ export class OrcaCli {
           windowsHide: true,
         },
         (error, stdout, stderr) => {
+          this.signal?.removeEventListener('abort', abort);
           const out = typeof stdout === 'string' ? stdout : '';
           const err = typeof stderr === 'string' ? stderr : '';
           if (!error) {
@@ -268,6 +273,8 @@ export class OrcaCli {
           });
         },
       );
+      const abort = (): void => { child.kill('SIGKILL'); };
+      this.signal?.addEventListener('abort', abort, { once: true });
       if (child.stdin) {
         // Always close stdin: a child that reads stdin would otherwise block
         // forever. The child may exit before reading; ignore EPIPE.

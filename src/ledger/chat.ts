@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { ChatThreadRecord } from './types.js';
 
 interface ChatRow {
+  instance_name: string;
   thread_id: string;
   acp_session_id: string | null;
   agent: string | null;
@@ -10,6 +11,7 @@ interface ChatRow {
 
 function toRecord(row: ChatRow): ChatThreadRecord {
   return {
+    instanceName: row.instance_name,
     threadId: row.thread_id,
     acpSessionId: row.acp_session_id,
     agent: row.agent,
@@ -20,24 +22,24 @@ function toRecord(row: ChatRow): ChatThreadRecord {
 export class ChatThreadsRepository {
   constructor(private readonly db: DatabaseSync) {}
 
-  get(threadId: string): ChatThreadRecord | null {
-    const row = this.db.prepare('SELECT * FROM chat_threads WHERE thread_id = ?').get(threadId) as ChatRow | undefined;
+  get(instanceName: string, threadId: string): ChatThreadRecord | null {
+    const row = this.db.prepare('SELECT * FROM chat_threads WHERE instance_name = ? AND thread_id = ?').get(instanceName, threadId) as ChatRow | undefined;
     return row ? toRecord(row) : null;
   }
 
-  set(threadId: string, acpSessionId: string | null, agent: string | null): ChatThreadRecord {
+  set(instanceName: string, threadId: string, acpSessionId: string | null, agent: string | null): ChatThreadRecord {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO chat_threads (thread_id, acp_session_id, agent, updated_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(thread_id) DO UPDATE SET
+        `INSERT INTO chat_threads (instance_name, thread_id, acp_session_id, agent, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(instance_name, thread_id) DO UPDATE SET
            acp_session_id = excluded.acp_session_id,
            agent = excluded.agent,
            updated_at = excluded.updated_at`,
       )
-      .run(threadId, acpSessionId, agent, now);
-    return this.get(threadId)!;
+      .run(instanceName, threadId, acpSessionId, agent, now);
+    return this.get(instanceName, threadId)!;
   }
 
   list(): ChatThreadRecord[] {

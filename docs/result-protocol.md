@@ -3,13 +3,14 @@
 Every run, whatever the intake, produces the same local artifact: the agent
 writes `.itsaplan/runs/<runId>.json` inside the worktree and prints
 `ITSAPLAN_RESULT: .itsaplan/runs/<runId>.json` as the last line of its output.
-`<runId>` is the run's **local** id (`q-<instance>-<serverId>`-shaped; the
+`<runId>` is the run's **local** id (`q-<instance>-<serverId>~<attempt>` for queue; the
 handoff pack names it) — not the raw server run id, which stays on the server
 routes. The handoff pack instructs the agent to write the file atomically
 (create a sibling temp file, then rename). Before launching an attempt the
 runner deletes any result file left under that path by an earlier attempt, so
 a redelivered run that writes nothing can never report the stale file as its
-own result.
+own result. Each queue attempt has its own ledger row and result-file path;
+legacy ids without an attempt suffix remain readable by `cancel` and `logs`.
 
 ## File shape
 
@@ -53,6 +54,11 @@ own result.
 Every report includes branch, base, commit SHAs, and pushed yes/no.
 `reportToBoard` never embeds full logs; free-text fields are
 clamped.
+
+Queue and chat bound the optional final trace flush to one second, then give
+the result POST its own ten-second deadline. A stalled trace is aborted and
+dropped; it cannot consume the result's deadline. Shutdown also caps remaining
+report requests at its drain deadline. Worklog requests are canceled on shutdown.
 
 ## Ledger
 

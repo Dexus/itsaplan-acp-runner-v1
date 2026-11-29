@@ -273,9 +273,10 @@ describe('pickWorktree', () => {
 describe('OrcaWorkspaceProvider.ensure', () => {
   it('reuses an existing worktree without creating one', async () => {
     const fake = await setupFakeOrca();
+    const existingPath = await fs.realpath(fake.dir);
     const existing = {
       id: 'repo-fake::/existing/wt',
-      path: '/existing/wt',
+      path: existingPath,
       branch: 'refs/heads/itsaplan/APP-9',
       baseRef: 'main',
     };
@@ -294,7 +295,7 @@ describe('OrcaWorkspaceProvider.ensure', () => {
     });
 
     expect(workspace.created).toBe(false);
-    expect(workspace.path).toBe('/existing/wt');
+    expect(workspace.path).toBe(existingPath);
     expect(workspace.branch).toBe('itsaplan/APP-9');
     expect(workspace.pushed).toBe(false);
     expect(workspace.orcaWorktreeId).toBe('repo-fake::/existing/wt');
@@ -306,7 +307,7 @@ describe('OrcaWorkspaceProvider.ensure', () => {
 
     const row = ledger.getIssue(issueIdFor({ projectRef: 'test/APP', issueId: 9, identifier: 'APP-9' }));
     expect(row?.branch).toBe('itsaplan/APP-9');
-    expect(row?.worktreePath).toBe('/existing/wt');
+    expect(row?.worktreePath).toBe(existingPath);
     expect(row?.orcaWorktreeId).toBe('repo-fake::/existing/wt');
     ledger.close();
   });
@@ -330,8 +331,9 @@ describe('OrcaWorkspaceProvider.ensure', () => {
 
     expect(workspace.created).toBe(true);
     expect(workspace.branch).toBe('itsaplan/APP-2-2');
-    expect(workspace.path).toBe(path.join(path.join(fake.dir, 'worktrees'), 'APP-2'));
-    expect(workspace.orcaWorktreeId).toBe(`repo-fake::${workspace.path}`);
+    const createdPath = path.join(fake.dir, 'worktrees', 'APP-2');
+    expect(workspace.path).toBe(await fs.realpath(createdPath));
+    expect(workspace.orcaWorktreeId).toBe(`repo-fake::${createdPath}`);
     expect(warnings.join(' ')).toContain('different branch');
 
     const calls = await fake.calls();
@@ -356,7 +358,7 @@ describe('OrcaWorkspaceProvider.ensure', () => {
     const row = ledger.getIssue(issueIdFor({ projectRef: 'test/APP', issueId: 2, identifier: 'APP-2' }));
     expect(row?.branch).toBe('itsaplan/APP-2-2');
     expect(row?.worktreePath).toBe(workspace.path);
-    expect(row?.orcaWorktreeId).toBe(`repo-fake::${workspace.path}`);
+    expect(row?.orcaWorktreeId).toBe(`repo-fake::${createdPath}`);
     ledger.close();
 
     // A later ensure for the actual branch reuses the worktree.
@@ -388,7 +390,7 @@ describe('OrcaWorkspaceProvider.ensure', () => {
     );
     expect(workspace.created).toBe(true);
     expect(workspace.branch).toBe('itsaplan/APP-3');
-    expect(workspace.path).toBe(path.join(path.join(fake.dir, 'worktrees'), 'APP-3'));
+    expect(workspace.path).toBe(await fs.realpath(path.join(fake.dir, 'worktrees', 'APP-3')));
   });
 });
 

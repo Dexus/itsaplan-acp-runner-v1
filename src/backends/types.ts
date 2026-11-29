@@ -24,7 +24,7 @@ export interface RunChatContext {
 
 export interface RunTask {
   /**
-   * Local run id (`q-<instance>-<serverId>`-shaped): the ledger primary key,
+   * Local run id (`q-<instance>-<serverId>~<attempt>` for queue): the ledger primary key,
    * the active-run map key, the lease owner, and the result-file name.
    */
   runId: string;
@@ -41,7 +41,7 @@ export interface RunTask {
   prompt: string;
   systemPrompt?: string;
   trigger: string;
-  attempt?: number;
+  readonly attempt?: number;
   /**
    * Agent entry name that executes this task. The board intake sets it when
    * the claim maps an issue to a configured agent; queue and chat loops

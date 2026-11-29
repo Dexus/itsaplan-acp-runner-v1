@@ -5,6 +5,7 @@ import { Ledger } from '../../src/ledger/db.js';
 import { branchNameFor, worktreeDirectoryName } from '../../src/workspace/branch.js';
 import { buildHandoff } from '../../src/workspace/handoff.js';
 import { WorkspaceManager, WorkspaceError, readWorkspaceStatus } from '../../src/workspace/worktree.js';
+import { commitsBetween, gitTry } from '../../src/workspace/git.js';
 import type { RunTask, Workspace } from '../../src/backends/types.js';
 import { createTempRepo, makeTempDir, type TempRepo } from '../fixtures/tmp-repo.js';
 
@@ -64,13 +65,30 @@ describe('branch naming', () => {
 });
 
 describe('WorkspaceManager.ensure', () => {
+  it('stores the same real path when creating, reusing a legacy alias, and adopting', async () => {
+    const { repo, root, dir, ledger } = await fixture();
+    await fs.mkdir(root);
+    const alias = path.join(dir, 'alias');
+    await fs.symlink(root, alias, 'dir');
+    const manager = new WorkspaceManager({ ledger, repo: repo.path, root: alias,
+      base: 'main', branchTemplate: 'itsaplan/{identifier}', sync: 'none', push: 'never' });
+    const created = await manager.ensure(ensureInput('APP-10'));
+    expect(created.path).toBe(await fs.realpath(created.path));
+    const row = ledger.getIssueByIdentifier('test/APP', 'APP-10')!;
+    ledger.upsertIssue({ ...row, worktreePath: path.join(alias, 'test/APP/APP-10') });
+    expect((await manager.ensure(ensureInput('APP-10'))).path).toBe(created.path);
+    expect(ledger.getIssue(row.id)?.worktreePath).toBe(created.path);
+    ledger.upsertIssue({ ...row, worktreePath: null });
+    expect((await manager.ensure(ensureInput('APP-10'))).path).toBe(created.path);
+  });
+
   it('creates a new branch and worktree, then reuses it', async () => {
     const { repo, root, manager, ledger } = await fixture();
     const first = await manager.ensure(ensureInput('APP-1'));
     expect(first.created).toBe(true);
     expect(first.reused).toBe(false);
     expect(first.branch).toBe('itsaplan/APP-1');
-    expect(first.path).toBe(path.join(root, 'test', 'APP', 'APP-1'));
+    expect(first.path).toBe(await fs.realpath(path.join(root, 'test', 'APP', 'APP-1')));
     expect(await repo.git(['show-ref', '--verify', 'refs/heads/itsaplan/APP-1'])).toContain('refs/heads/itsaplan/APP-1');
     expect(await repo.git(['-C', first.path, 'rev-parse', '--abbrev-ref', 'HEAD'])).toBe('itsaplan/APP-1');
     expect(await fs.readFile(path.join(first.path, 'README.md'), 'utf8')).toContain('temp repo');
@@ -94,7 +112,7 @@ describe('WorkspaceManager.ensure', () => {
     const workspace = await manager.ensure(ensureInput('APP-2'));
     expect(workspace.created).toBe(true);
     expect(workspace.branch).toBe('feature/APP-2');
-    expect(workspace.path).toBe(path.join(root, 'test', 'APP', 'APP-2'));
+    expect(workspace.path).toBe(await fs.realpath(path.join(root, 'test', 'APP', 'APP-2')));
     expect(await repo.git(['-C', workspace.path, 'rev-parse', '--abbrev-ref', 'HEAD'])).toBe('feature/APP-2');
   });
 
@@ -180,6 +198,42 @@ describe('WorkspaceManager.ensure', () => {
 });
 
 describe('readWorkspaceStatus', () => {
+  it('rejects stalled Git reads promptly with the caller abort instead of the Git timeout', async () => {
+    const dir = await makeTempDir('itsaplan-abort-read-');
+    cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+    await fs.writeFile(path.join(dir, 'git'), '#!/bin/sh\nexec sleep 60\n', { mode: 0o700 });
+    const controller = new AbortController();
+    const reason = new DOMException('stop reading', 'AbortError');
+    const options = { signal: controller.signal, timeoutMs: 10_000, env: { PATH: `${dir}:${process.env.PATH}` } };
+    const status = readWorkspaceStatus({ path: dir, branch: 'main', base: 'main', created: false, pushed: false }, options);
+    const commits = commitsBetween('main', 'main', dir, options);
+    const checks = Promise.all([
+      expect(status).rejects.toBe(reason),
+      expect(commits).rejects.toBe(reason),
+    ]);
+    const started = Date.now();
+    const timer = setTimeout(() => controller.abort(reason), 100);
+    try {
+      await checks;
+      expect(Date.now() - started).toBeLessThan(2_000);
+    } finally {
+      clearTimeout(timer);
+      controller.abort(reason);
+    }
+  });
+
+  it('keeps Git failures, output limits and timeouts observable', async () => {
+    const missing = await gitTry(['--version'], { env: { PATH: '' } });
+    expect(missing.code).not.toBe(0);
+    expect(missing.stderr).toContain('ENOENT');
+    const limited = await gitTry(['--version'], { maxBuffer: 1 });
+    expect(limited.code).not.toBe(0);
+    expect(limited.stderr).toContain('maxBuffer');
+    const timed = await gitTry(['-c', 'alias.wait=!sleep 60', 'wait'], { timeoutMs: 50 });
+    expect(timed.code).not.toBe(0);
+    expect(timed.stderr).toContain('timed out');
+  });
+
   it('falls back to an empty snapshot on a missing base ref or non-git directory', async () => {
     const dir = await makeTempDir('itsaplan-no-git-');
     const status = await readWorkspaceStatus({ path: dir, branch: 'main', base: 'no-such-base', created: false, pushed: false });

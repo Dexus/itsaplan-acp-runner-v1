@@ -1,6 +1,6 @@
 import type { RunEvent, RunOutcome, RunSource, RunTask } from '../backends/types.js';
 import type { HeartbeatResult, Intake, IntakeFactoryContext } from '../intake/types.js';
-import { FINAL_REPORT_DEADLINE_MS } from '../intake/types.js';
+import { FINAL_REPORT_DEADLINE_MS, FINAL_TRACE_DEADLINE_MS } from '../intake/types.js';
 import { localRunId } from '../ledger/runs.js';
 import { outcomeToQueueResult, type QueueResultContext, type QueueResultUsage } from '../report/queue.js';
 import { AgUiStream, type AgUiBatch, type AgUiSendOutcome } from '../report/agui.js';
@@ -117,10 +117,11 @@ function queueRunToTask(run: QueueAgentRun, instanceName: string, projectRef: st
         ? undefined
         : String(issueId);
   const serverId = String(run.id);
+  const attempt = typeof run.attempts === 'number' && Number.isFinite(run.attempts) ? run.attempts : undefined;
   const task: RunTask = {
     // Local id: ledger rows, leases, and result files must never collide
     // with a chat message or another instance carrying the same server id.
-    runId: localRunId('queue', instanceName, serverId),
+    runId: localRunId('queue', instanceName, serverId, attempt ?? 1),
     serverId,
     source: 'queue',
     instanceName,
@@ -131,7 +132,7 @@ function queueRunToTask(run: QueueAgentRun, instanceName: string, projectRef: st
         : { id: issueId, identifier: identifier ?? String(issueId) },
     prompt: typeof run.prompt === 'string' ? run.prompt : String(run.prompt ?? ''),
     trigger: typeof run.trigger === 'string' ? run.trigger : 'queue',
-    attempt: typeof run.attempts === 'number' && Number.isFinite(run.attempts) ? run.attempts : undefined,
+    attempt,
   };
   if (typeof run.systemPrompt === 'string') task.systemPrompt = run.systemPrompt;
   if (run.traceEvents === true) task.traceEvents = true;
@@ -151,8 +152,8 @@ interface QueueRunState {
   closed: boolean;
   /** Events sent successfully so far; the fence for the next batch. */
   offset: number;
-  /** Bounded signal for the final report; replaces the aborted claim signal. */
-  reportSignal?: AbortSignal;
+  traceController: AbortController;
+  finalizing: boolean;
   /** Last captured `usage_update` totals, when the agent reports any. */
   lastUsage: QueueResultUsage | null;
   /** Redacted text of the last `error` event. */
@@ -255,6 +256,7 @@ export class QueueIntake implements Intake {
   private readonly secrets: string[];
   private readonly baseUrl: string;
   private readonly contextSignal: AbortSignal | undefined;
+  private readonly reportSignal: AbortSignal | undefined;
   private readonly client: TrackerClient;
   private readonly claimTimeoutMs: number;
   private readonly retry: Required<QueueRetryPolicy>;
@@ -265,8 +267,6 @@ export class QueueIntake implements Intake {
   private readonly onServerClose?: (task: RunTask) => void;
   /** `Retry-After` hints keyed by request URL (pruned by the fetch wrapper). */
   private readonly retryAfterMs = new Map<string, number>();
-  /** Claimed attempts keyed by run id; the fence for heartbeat and result. */
-  private readonly attempts = new Map<string, number>();
   /** Per-run trace state keyed by run id. */
   private readonly runs = new Map<string, QueueRunState>();
 
@@ -277,6 +277,7 @@ export class QueueIntake implements Intake {
     this.secrets = [...new Set([...(context.secrets ?? []), context.apiKey])];
     this.baseUrl = context.baseUrl;
     this.contextSignal = context.signal;
+    this.reportSignal = context.reportSignal;
     this.claimTimeoutMs = options.claimTimeoutMs ?? QUEUE_CLAIM_TIMEOUT_MS;
     this.retry = {
       maxRetries: options.retry?.maxRetries ?? 5,
@@ -306,12 +307,6 @@ export class QueueIntake implements Intake {
     const run = extractQueueRun(payload);
     if (run === null) return null;
     const task = queueRunToTask(run, this.instanceName, this.projectRef);
-    // A redelivery of the same run id starts fresh state (a new attempt);
-    // stop any stream the previous delivery left retrying.
-    const prior = this.runs.get(task.runId);
-    prior?.stream?.close();
-    this.runs.delete(task.runId);
-    if (task.attempt !== undefined) this.attempts.set(task.runId, task.attempt);
     this.logger.debug('claimed queue run', {
       runId: task.runId,
       issue: task.issue?.identifier,
@@ -356,14 +351,21 @@ export class QueueIntake implements Intake {
    */
   async report(task: RunTask, outcome: RunOutcome, context?: QueueResultContext): Promise<void> {
     const state = this.stateFor(task);
+    state.finalizing = true;
+    const traceTimer = setTimeout(() => state.traceController.abort(), FINAL_TRACE_DEADLINE_MS);
+    try {
+      await this.finishTrace(state, outcome);
+    } finally {
+      clearTimeout(traceTimer);
+      state.traceController.abort();
+      state.stream?.close();
+    }
     // The claim signal is aborted on shutdown exactly when this final report
     // must still go out; give the report its own bounded deadline instead.
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), FINAL_REPORT_DEADLINE_MS);
     timer.unref?.();
-    state.reportSignal = controller.signal;
     try {
-      await this.finishTrace(state, outcome);
       const attempt = this.attemptFor(task);
       const route = `/agent-runs/${encodeURIComponent(this.serverIdFor(task))}/result`;
       const result = outcomeToQueueResult(outcome, {
@@ -377,7 +379,7 @@ export class QueueIntake implements Intake {
       if (result.error !== undefined) body['error'] = this.redact(result.error);
       if (state.lastUsage !== null) body['usage'] = state.lastUsage;
       try {
-        await this.post<unknown>(route, body, { signal: controller.signal });
+        await this.post<unknown>(route, body, { signal: mergeSignals(controller.signal, this.reportSignal) });
         this.logger.info('reported queue result', {
           runId: task.runId,
           status: result.status,
@@ -394,12 +396,9 @@ export class QueueIntake implements Intake {
           return;
         }
         throw error;
-      } finally {
-        this.attempts.delete(task.runId);
       }
     } finally {
       clearTimeout(timer);
-      state.reportSignal = undefined;
     }
   }
 
@@ -409,9 +408,9 @@ export class QueueIntake implements Intake {
     if (state !== undefined) {
       // The result is out; stop any parked-batch retries and drop the state.
       state.stream?.close();
+      state.traceController.abort();
       this.runs.delete(task.runId);
     }
-    this.attempts.delete(task.runId);
   }
 
   /**
@@ -475,6 +474,8 @@ export class QueueIntake implements Intake {
         disabled: false,
         closed: false,
         offset: 0,
+        traceController: new AbortController(),
+        finalizing: false,
         lastUsage: null,
         errorText: undefined,
         answer: '',
@@ -523,8 +524,7 @@ export class QueueIntake implements Intake {
     const payload = await this.client.post<unknown>(
       `/agent-runs/${encodeURIComponent(this.serverIdFor(state.task))}/events`,
       body,
-      // The final flush runs under the report deadline, not the claim signal.
-      { signal: state.reportSignal ?? this.contextSignal },
+      { signal: mergeSignals(state.traceController.signal, state.finalizing ? this.reportSignal : this.contextSignal) },
     );
     state.offset += batch.events.length;
     return { canceled: isCanceledPayload(payload) ? true : undefined };
@@ -603,7 +603,7 @@ export class QueueIntake implements Intake {
     stream.finish(failed ? 'failed' : 'success', error, fallback);
     await stream.flush();
     if (!stream.closed && stream.pendingCount > 0) {
-      await this.sleep(this.flushIntervalMs, state.reportSignal ?? this.contextSignal).catch(() => {});
+      await this.sleep(this.flushIntervalMs, state.traceController.signal).catch(() => {});
       await stream.flush();
     }
   }
@@ -611,8 +611,6 @@ export class QueueIntake implements Intake {
   // --- internals -----------------------------------------------------------
 
   private attemptFor(task: RunTask): number | undefined {
-    const stored = this.attempts.get(task.runId);
-    if (stored !== undefined) return stored;
     return typeof task.attempt === 'number' && Number.isFinite(task.attempt) ? task.attempt : undefined;
   }
 

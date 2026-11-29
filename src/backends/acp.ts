@@ -124,7 +124,7 @@ export class AcpBackend implements Backend {
           head: workspace.head,
           reused: workspace.reused,
         }
-      : await readWorkspaceStatus(workspace);
+      : await readWorkspaceStatus(workspace, { signal: input.signal });
     const task = input.task;
     const priorRuns = this.options.handoff?.priorRuns?.(task) ?? [];
     const comments = (await this.options.handoff?.comments?.(task)) ?? [];
@@ -212,7 +212,7 @@ export class AcpBackend implements Backend {
     let commits = resultFile?.commits ?? [];
     if (commits.length === 0) {
       try {
-        commits = await commitsBetween(input.workspace.base, input.workspace.branch, input.workspace.path);
+        commits = await commitsBetween(input.workspace.base, input.workspace.branch, input.workspace.path, { signal: input.signal });
       } catch {
         commits = [];
       }

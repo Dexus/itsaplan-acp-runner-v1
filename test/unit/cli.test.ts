@@ -107,7 +107,7 @@ describe('CLI', () => {
     const firstCode = await main(['branch', 'APP-1', '--config', configPath, '--print-path'], first.io);
     expect(firstCode).toBe(0);
     const firstPath = first.stdout().trim();
-    expect(firstPath).toBe(path.join(dir, 'worktrees', 'test', 'APP', 'APP-1'));
+    expect(firstPath).toBe(await fs.realpath(path.join(dir, 'worktrees', 'test', 'APP', 'APP-1')));
     expect((await fs.stat(firstPath)).isDirectory()).toBe(true);
     expect(await repo.git(['show-ref', '--verify', 'refs/heads/itsaplan/APP-1'])).toContain('itsaplan/APP-1');
 

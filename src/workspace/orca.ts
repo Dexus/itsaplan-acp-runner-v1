@@ -1,3 +1,4 @@
+import { realpath } from 'node:fs/promises';
 import { OrcaCli, OrcaError, asRecord, normalizeBranchName, optionalString, probeOrca, type OrcaCliOptions, type OrcaProbe } from '../backends/orca.js';
 import type { Workspace } from '../backends/types.js';
 import { issueIdFor } from '../ledger/issues.js';
@@ -93,12 +94,13 @@ export class OrcaWorkspaceProvider {
       created = true;
     }
 
-    const worktreePath = optionalString(worktree, 'path');
+    let worktreePath = optionalString(worktree, 'path');
     if (!worktreePath) {
       throw new OrcaError('orca worktree response carried no path', {
         command: this.cli.commandLabel(['worktree', created ? 'create' : 'show']),
       });
     }
+    worktreePath = await realpath(worktreePath);
 
     const actualBranch = normalizeBranchName(optionalString(worktree, 'branch') ?? branch);
     if (actualBranch !== branch) {

@@ -61,8 +61,10 @@ const SOURCE_PREFIXES: Record<RunSource, string> = {
  * message 1), while ledger rows, leases, and result files share one space.
  * Server routes keep the raw server id (`serverRunIdFromLocal` inverts this).
  */
-export function localRunId(source: RunSource, instanceName: string, serverId: string): string {
-  return `${SOURCE_PREFIXES[source]}-${sanitizePathSegment(instanceName)}-${sanitizePathSegment(serverId)}`;
+export function localRunId(source: RunSource, instanceName: string, serverId: string, attempt?: number): string {
+  const id = `${SOURCE_PREFIXES[source]}-${sanitizePathSegment(instanceName)}-${sanitizePathSegment(serverId)}`;
+  // Sanitized components cannot contain '~'; legacy ids have no attempt suffix.
+  return attempt === undefined ? id : `${id}~${attempt}`;
 }
 
 /**
@@ -72,7 +74,7 @@ export function localRunId(source: RunSource, instanceName: string, serverId: st
  */
 export function serverRunIdFromLocal(runId: string, source: RunSource, instanceName: string): string {
   const head = `${SOURCE_PREFIXES[source]}-${sanitizePathSegment(instanceName)}-`;
-  return runId.startsWith(head) ? runId.slice(head.length) : runId;
+  return runId.startsWith(head) ? runId.slice(head.length).split('~')[0]! : runId;
 }
 
 export class RunsRepository {

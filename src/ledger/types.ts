@@ -115,6 +115,7 @@ export interface RunEventRecord {
 }
 
 export interface ChatThreadRecord {
+  instanceName: string;
   threadId: string;
   acpSessionId: string | null;
   agent: string | null;

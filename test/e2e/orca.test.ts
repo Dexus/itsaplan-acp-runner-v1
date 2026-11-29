@@ -90,7 +90,7 @@ describe('e2e orca providers', () => {
     const summary = await harness.runOnce();
     expect(summary.instances[0]!.counts.succeeded).toBe(1);
     expect(server.queueResults.get('run_801')!['status']).toBe('success');
-    const run = harness.ledger.getRun('q-work-run_801');
+    const run = harness.ledger.getRun('q-work-run_801~1');
     expect(run?.workspacePath).toContain(path.join('work', 'APP', 'APP-1'));
   });
 
@@ -111,8 +111,8 @@ describe('e2e orca providers', () => {
     const result = server.queueResults.get('run_802');
     expect(result!['status']).toBe('success');
 
-    const run = harness.ledger.getRun('q-work-run_802');
-    expect(run?.workspacePath).toBe(worktreePath);
+    const run = harness.ledger.getRun('q-work-run_802~1');
+    expect(run?.workspacePath).toBe(await fs.realpath(worktreePath));
     expect(run?.branch).toBe('itsaplan/APP-1');
 
     // The ACP agent committed inside the orca-provided worktree and the
@@ -125,7 +125,7 @@ describe('e2e orca providers', () => {
 
     // The issue row keeps the orca worktree id for reuse.
     const issue = harness.ledger.getIssue('work/APP:1');
-    expect(issue?.worktreePath).toBe(worktreePath);
+    expect(issue?.worktreePath).toBe(await fs.realpath(worktreePath));
     expect(issue?.orcaWorktreeId).toContain('repo-fake::');
   });
 
@@ -153,16 +153,16 @@ describe('e2e orca providers', () => {
     const dispatches = Object.values(state.dispatches ?? {});
     expect(dispatches.length).toBeGreaterThanOrEqual(1);
     expect(dispatches[0]!.agent).toBe('claude');
-    expect(dispatches[0]!.worktree).toBe(`path:${worktreePath}`);
+    expect(dispatches[0]!.worktree).toBe(`path:${await fs.realpath(worktreePath)}`);
 
     // The task spec embeds the handoff pack (gap: run wiring must fold the
     // handoff into task.prompt for the orca backend) plus workspace facts.
     const tasks = Object.values(state.tasks ?? {});
     const spec = tasks[0]?.spec ?? '';
     expect(spec).toContain('# Agent handoff — APP-1');
-    expect(spec).toContain('q-work-run_803');
-    expect(spec).toContain(`Path: \`${worktreePath}\``);
-    expect(spec).toContain('ITSAPLAN_RESULT: .itsaplan/runs/q-work-run_803.json');
+    expect(spec).toContain('q-work-run_803~1');
+    expect(spec).toContain(`Path: \`${await fs.realpath(worktreePath)}\``);
+    expect(spec).toContain('ITSAPLAN_RESULT: .itsaplan/runs/q-work-run_803~1.json');
 
     // The orca run registry pinned one orchestration run for the project.
     const registry = JSON.parse(
@@ -187,14 +187,14 @@ describe('e2e orca providers', () => {
 
     server.enqueueRun({ id: 'run_804', issueId: 1, issueIdentifier: 'APP-1' });
     await harness.runOnce({ env });
-    const first = harness.ledger.getRun('q-work-run_804');
+    const first = harness.ledger.getRun('q-work-run_804~1');
     expect(first?.status).toBe('success');
     // The fake orca suffixed the branch; the ledger keeps the actual name.
     expect(first?.branch).toBe('itsaplan/APP-1-2');
 
     server.enqueueRun({ id: 'run_805', issueId: 1, issueIdentifier: 'APP-1' });
     await harness.runOnce({ env });
-    const second = harness.ledger.getRun('q-work-run_805');
+    const second = harness.ledger.getRun('q-work-run_805~1');
     expect(second?.status).toBe('success');
     expect(second?.branch).toBe('itsaplan/APP-1-2');
 

@@ -43,7 +43,8 @@ export class LeasesRepository {
            run_id = excluded.run_id,
            acquired_at = excluded.acquired_at,
            expires_at = excluded.expires_at
-         WHERE leases.expires_at <= ? OR leases.run_id = excluded.run_id`,
+         WHERE leases.expires_at <= ? OR
+           (leases.run_id = excluded.run_id AND leases.owner_pid = excluded.owner_pid)`,
       )
       .run(resource, ownerPid, runId, now, now + ttlMs, now);
     return Number(result.changes) > 0;

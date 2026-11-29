@@ -114,7 +114,7 @@ function doWork(sessionId, promptText) {
 
   const identifier = /^# Agent handoff — (.+)$/m.exec(promptText)?.[1] ?? 'unknown-issue';
   // Local run ids are `<source-prefix>-<instance>-<serverId>` shaped.
-  const runId = /^- Run: `([0-9A-Za-z._-]+)`/m.exec(promptText)?.[1];
+  const runId = /^- Run: `([0-9A-Za-z._~-]+)`/m.exec(promptText)?.[1];
 
   // Edit a file in the worktree (best-effort).
   const filePath = path.join(cwd, 'fake-agent.txt');

@@ -1,6 +1,6 @@
 import type { RunEvent, RunOutcome, RunSource, RunTask } from '../backends/types.js';
 import type { HeartbeatResult, Intake, IntakeFactoryContext } from '../intake/types.js';
-import { FINAL_REPORT_DEADLINE_MS } from '../intake/types.js';
+import { FINAL_REPORT_DEADLINE_MS, FINAL_TRACE_DEADLINE_MS } from '../intake/types.js';
 import { localRunId } from '../ledger/runs.js';
 import {
   AgUiStream,
@@ -54,20 +54,20 @@ export interface ChatSessionRecord {
 }
 
 export interface ChatSessionStore {
-  get(threadId: string): ChatSessionRecord | null;
-  set(threadId: string, acpSessionId: string | null, agent: string | null): void;
+  get(instanceName: string, threadId: string): ChatSessionRecord | null;
+  set(instanceName: string, threadId: string, acpSessionId: string | null, agent: string | null): void;
 }
 
 /** Per-process fallback used when no ledger is provided. */
 export class MemoryChatSessionStore implements ChatSessionStore {
   private readonly entries = new Map<string, ChatSessionRecord>();
 
-  get(threadId: string): ChatSessionRecord | null {
-    return this.entries.get(threadId) ?? null;
+  get(instanceName: string, threadId: string): ChatSessionRecord | null {
+    return this.entries.get(JSON.stringify([instanceName, threadId])) ?? null;
   }
 
-  set(threadId: string, acpSessionId: string | null, agent: string | null): void {
-    this.entries.set(threadId, { acpSessionId, agent });
+  set(instanceName: string, threadId: string, acpSessionId: string | null, agent: string | null): void {
+    this.entries.set(JSON.stringify([instanceName, threadId]), { acpSessionId, agent });
   }
 }
 
@@ -116,8 +116,8 @@ interface ChatRunState {
   /** A permanent client error on events disabled the stream for this run. */
   disabled: boolean;
   closed: boolean;
-  /** Bounded signal for the final report; replaces the aborted claim signal. */
-  reportSignal?: AbortSignal;
+  traceController: AbortController;
+  finalizing: boolean;
   resultSent: boolean;
   lastUsage: Record<string, unknown> | undefined;
   errorText: string | undefined;
@@ -164,6 +164,7 @@ export class ChatIntake implements Intake {
   /** Full configured secret set; everything sent to the server is redacted with it. */
   private readonly secrets: string[];
   private readonly contextSignal: AbortSignal | undefined;
+  private readonly reportSignal: AbortSignal | undefined;
   private readonly client: TrackerClient;
   private readonly claimTimeoutMs: number;
   private readonly retry: Required<ChatRetryPolicy>;
@@ -182,6 +183,7 @@ export class ChatIntake implements Intake {
     this.apiKey = context.apiKey;
     this.secrets = [...new Set([...(context.secrets ?? []), context.apiKey])];
     this.contextSignal = context.signal;
+    this.reportSignal = context.reportSignal;
     this.claimTimeoutMs = options.claimTimeoutMs ?? CHAT_CLAIM_TIMEOUT_MS;
     this.retry = {
       maxRetries: options.retry?.maxRetries ?? 5,
@@ -261,18 +263,7 @@ export class ChatIntake implements Intake {
     const state = this.stateFor(task);
     if (state.closed || state.resultSent) return;
 
-    // The claim signal is aborted on shutdown exactly when this final report
-    // must still go out; give the report its own bounded deadline instead.
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), FINAL_REPORT_DEADLINE_MS);
-    timer.unref?.();
-    state.reportSignal = controller.signal;
-    try {
-      await this.deliverResult(task, state, outcome);
-    } finally {
-      clearTimeout(timer);
-      state.reportSignal = undefined;
-    }
+    await this.deliverResult(task, state, outcome);
   }
 
   private async deliverResult(task: RunTask, state: ChatRunState, outcome: RunOutcome): Promise<void> {
@@ -282,9 +273,9 @@ export class ChatIntake implements Intake {
       // Persist the session the run actually used; a load failure that fell
       // back to a fresh session rebinds the thread here.
       try {
-        const stored = this.sessions.get(threadId);
+        const stored = this.sessions.get(this.instanceName, threadId);
         if (stored?.acpSessionId !== outcomeSession) {
-          this.sessions.set(threadId, outcomeSession, this.agentName);
+          this.sessions.set(this.instanceName, threadId, outcomeSession, this.agentName);
         }
       } catch (error) {
         this.logger.warn('failed to persist chat session', {
@@ -309,17 +300,32 @@ export class ChatIntake implements Intake {
       error = clampText(this.redact(raw), CHAT_MAX_RESULT_ERROR_CHARS);
     }
     stream.finish(outcome.status, error);
-    await stream.flush();
+    state.finalizing = true;
+    const traceTimer = setTimeout(() => state.traceController.abort(), FINAL_TRACE_DEADLINE_MS);
+    try {
+      await stream.flush();
+    } finally {
+      clearTimeout(traceTimer);
+      state.traceController.abort();
+      stream.close();
+    }
+    if (state.closed) return;
 
     const result: ChatResultPayload = { status: failed ? 'failed' : 'success' };
     if (error !== undefined) result.error = error;
     if (state.lastUsage !== undefined) result.usage = state.lastUsage;
     // Usage metadata is agent-provided, so the whole payload is redacted before it is posted.
-    await reportToChat(
-      (route, body) => this.post<unknown>(route, body, { signal: state.reportSignal ?? this.contextSignal }),
-      this.serverIdFor(task),
-      redactValue(result, this.secrets) as ChatResultPayload,
-    );
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FINAL_REPORT_DEADLINE_MS);
+    try {
+      await reportToChat(
+        (route, body) => this.post<unknown>(route, body, { signal: mergeSignals(controller.signal, this.reportSignal) }),
+        this.serverIdFor(task),
+        redactValue(result, this.secrets) as ChatResultPayload,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
     state.resultSent = true;
     this.logger.info('reported chat result', { runId: task.runId, status: result.status });
   }
@@ -333,6 +339,7 @@ export class ChatIntake implements Intake {
     const state = this.runs.get(task.runId);
     if (state !== undefined) {
       state.stream?.close();
+      state.traceController.abort();
       this.runs.delete(task.runId);
     }
   }
@@ -381,7 +388,7 @@ export class ChatIntake implements Intake {
    */
   private resolveSessionId(message: ChatMessage, threadId: string): string | null {
     if (typeof message.sessionId === 'string' && message.sessionId !== '') return message.sessionId;
-    const record = this.sessions.get(threadId);
+    const record = this.sessions.get(this.instanceName, threadId);
     const agentMismatch =
       record?.agent != null && this.agentName != null && record.agent !== this.agentName;
     if (agentMismatch) return null;
@@ -398,6 +405,8 @@ export class ChatIntake implements Intake {
         disabled: false,
         closed: false,
         resultSent: false,
+        traceController: new AbortController(),
+        finalizing: false,
         lastUsage: undefined,
         errorText: undefined,
       };
@@ -429,9 +438,8 @@ export class ChatIntake implements Intake {
     const route = `/agent-chats/${encodeURIComponent(this.serverIdFor(state.task))}/events`;
     const body: Record<string, unknown> = { events: batch.events };
     if (batch.sessionId !== undefined) body['sessionId'] = batch.sessionId;
-    // The final flush runs under the report deadline, not the claim signal.
     const payload = await this.client.post<unknown>(route, body, {
-      signal: state.reportSignal ?? this.contextSignal,
+      signal: mergeSignals(state.traceController.signal, state.finalizing ? this.reportSignal : this.contextSignal),
     });
     return { canceled: isCanceledPayload(payload) ? true : undefined };
   }

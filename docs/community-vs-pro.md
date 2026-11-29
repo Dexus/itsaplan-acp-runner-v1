@@ -11,7 +11,7 @@ external agents. `doctor` tells you what works before you commit to a mode.
 | --- | --- | --- |
 | Queue | `POST /agent-runs/claim` (long poll), `POST /agent-runs/{id}/heartbeat`, `POST /agent-runs/{id}/result`, `POST /agent-runs/{id}/events` | Server-arbitrated: claims are handed to exactly one runner, so it is safe to fan out multiple machines with separate external-agent keys. |
 | Board | `GET /projects/{key}/issues/board`, `GET /projects/{key}`, `POST /issues/{id}/comments`, `PATCH /issues/{id}` | No server-side claim: run exactly one board scanner per project. |
-| Chat | `POST /agent-chats/claim` (long poll), `POST /agent-chats/{id}/events` (AG-UI), `POST /agent-chats/{id}/heartbeat`, `POST /agent-chats/{id}/result` | Thread → ACP session mapping is per machine. |
+| Chat | `POST /agent-chats/claim` (long poll), `POST /agent-chats/{id}/events` (AG-UI), `POST /agent-chats/{id}/heartbeat`, `POST /agent-chats/{id}/result` | Thread → ACP session mapping is per instance and machine. |
 | All | `GET /me` (doctor + key check), `GET /issues/{id}/comments` | Issue-scoped routes are preferred; project-scoped `/projects/{key}/issues/{id}/...` is used as a fallback for comment listing. |
 
 ## Edition-specific behavior

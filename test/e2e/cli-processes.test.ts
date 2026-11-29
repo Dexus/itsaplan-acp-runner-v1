@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { pathToFileURL } from 'node:url';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -65,6 +67,41 @@ describe('e2e CLI process lifecycle', () => {
     server.queueResults.clear();
   });
 
+  it('refuses a second process while a legacy writer is paused before completing lock contents', async () => {
+    const dir = await fs.mkdtemp(path.join(remote.root, 'lock-race-'));
+    const lockModule = pathToFileURL(path.resolve('dist/workspace/lock.js')).href;
+    const writer = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { open } from 'node:fs/promises';
+      import { once } from 'node:events';
+      import { StateLock } from ${JSON.stringify(lockModule)};
+      const file = await open(${JSON.stringify(path.join(dir, 'runner.lock'))}, 'wx');
+      process.send('created');
+      await once(process, 'message');
+      await file.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+      await file.close();
+      const lock = new StateLock(${JSON.stringify(dir)});
+      await lock.acquire();
+      await lock.release();
+      process.disconnect();
+    `], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const exited = once(writer, 'exit');
+    try {
+      await once(writer, 'message');
+      const contender = spawn(process.execPath, ['--input-type=module', '-e', `
+        import { StateLock } from ${JSON.stringify(lockModule)};
+        try { await new StateLock(${JSON.stringify(dir)}).acquire(); process.exitCode = 1; }
+        catch (error) { if (error.code !== 'locked') throw error; }
+      `]);
+      expect((await once(contender, 'exit'))[0]).toBe(0);
+      writer.send('finish');
+      expect((await exited)[0]).toBe(0);
+    } finally {
+      if (writer.exitCode === null) writer.kill('SIGKILL');
+      await exited;
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('recovers from a SIGKILL: the orphan is failed, the lease reaped, the worktree reused', async () => {
     const stateDir = await fs.mkdtemp(path.join(path.dirname(remote.root), 'itsaplan-crash-state-'));
     harness = await buildHarness({
@@ -81,7 +118,7 @@ describe('e2e CLI process lifecycle', () => {
     const ledger = new Ledger(path.join(stateDir, 'ledger.db'));
     try {
       const running = await waitFor(
-        () => ledger.listRuns({ status: 'running', limit: 10 }).find((run) => run.id === 'q-work-run_601'),
+        () => ledger.listRuns({ status: 'running', limit: 10 }).find((run) => run.id === 'q-work-run_601~1'),
         30_000,
         100,
       );
@@ -89,7 +126,7 @@ describe('e2e CLI process lifecycle', () => {
       const worktreePath = running!.workspacePath!;
       await waitFor(() => fs.stat(worktreePath).then(() => true, () => false), 30_000, 100);
       // The killed process holds a live issue lease.
-      expect(ledger.leases.get('issue:work/APP:1')?.runId).toBe('q-work-run_601');
+      expect(ledger.leases.get('issue:work/APP:1')?.runId).toBe('q-work-run_601~1');
 
       child.process.kill('SIGKILL');
       const code = await child.exited;
@@ -114,13 +151,13 @@ describe('e2e CLI process lifecycle', () => {
         expect(stdout).toContain('startup recovery: 1 running and 0 pending runs marked failed');
 
         // The orphan is failed with the restart reason; the lease was swept.
-        const orphan = ledger.getRun('q-work-run_601');
+        const orphan = ledger.getRun('q-work-run_601~1');
         expect(orphan?.status).toBe('failed');
         expect(orphan?.error).toBe('runner restarted');
         expect(ledger.leases.get('issue:work/APP:1')?.runId).toBeUndefined();
 
         // The follow-up run reused the same worktree and branch, not a copy.
-        const followUp = ledger.getRun('q-work-run_602');
+        const followUp = ledger.getRun('q-work-run_602~1');
         expect(followUp?.status).toBe('success');
         expect(followUp?.workspacePath).toBe(worktreePath);
         expect(followUp?.branch).toBe('itsaplan/APP-1');
@@ -161,14 +198,14 @@ describe('e2e CLI process lifecycle', () => {
     const ledger = new Ledger(path.join(stateDir, 'ledger.db'));
     try {
       await waitFor(
-        () => ledger.listRuns({ status: 'running', limit: 10 }).find((run) => run.id === 'q-work-run_701'),
+        () => ledger.listRuns({ status: 'running', limit: 10 }).find((run) => run.id === 'q-work-run_701~1'),
         30_000,
         100,
       );
 
-      const cancel = await spawnCli(['cancel', 'q-work-run_701', '--config', configPath]);
+      const cancel = await spawnCli(['cancel', 'q-work-run_701~1', '--config', configPath]);
       expect(cancel.code).toBe(0);
-      expect(cancel.stdout).toContain('cancel requested for q-work-run_701');
+      expect(cancel.stdout).toContain('cancel requested for q-work-run_701~1');
 
       const canceledAt = Date.now();
       await waitFor(() => server.queueResults.has('run_701'), 30_000, 50);
@@ -177,7 +214,7 @@ describe('e2e CLI process lifecycle', () => {
       const result = server.queueResults.get('run_701')!;
       expect(result['status']).toBe('failed');
       expect(result['error']).toBe('canceled');
-      expect(ledger.getRun('q-work-run_701')?.status).toBe('canceled');
+      expect(ledger.getRun('q-work-run_701~1')?.status).toBe('canceled');
 
       // Graceful shutdown: SIGTERM stops claims and exits cleanly.
       child.process.kill('SIGTERM');

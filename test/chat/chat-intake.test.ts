@@ -181,6 +181,51 @@ describe('ChatIntake', () => {
     ledger.close();
   });
 
+  it('keeps equal thread ids and agent names isolated between instances', async () => {
+    server.on('/agent-chats/claim', (_request, response) => respondJson(response, 200, chatMessage(81, 'shared-thread', 'hello', null)));
+    server.on('/agent-chats/81/events', (_request, response) => respondJson(response, 200, {}));
+    server.on('/agent-chats/81/result', (_request, response) => respondJson(response, 200, {}));
+    const work = makeIntake(server, ledger);
+    const personal = new ChatIntake({ instanceName: 'personal', projectRef: 'personal/APP',
+      baseUrl: server.baseUrl, apiKey: API_KEY, project: 'APP' },
+    { agent: 'claude', sessions: ledger.chatThreads, flushIntervalMs: NO_TIMER });
+    const workTask = (await work.next(new AbortController().signal))!;
+    const outcome: RunOutcome = { status: 'success', summary: 'done', checks: [], prs: [], commits: [], sessionId: 'work-session' };
+    await work.report(workTask, outcome);
+    await work.release(workTask);
+    const personalTask = (await personal.next(new AbortController().signal))!;
+    expect(personalTask.chat).toEqual({ threadId: 'shared-thread', sessionId: null });
+    await personal.report(personalTask, { ...outcome, sessionId: 'personal-session' });
+    await personal.release(personalTask);
+    const next = (await work.next(new AbortController().signal))!;
+    expect(next.chat?.sessionId).toBe('work-session');
+    expect(ledger.chatThreads.get('personal', 'shared-thread')?.acpSessionId).toBe('personal-session');
+    const events = server.requests.filter((request) => request.path.endsWith('/events')).flatMap((request) =>
+      (request.json() as { events: Array<{ threadId?: string }> }).events);
+    expect(events.filter((event) => event.threadId !== undefined).every((event) => event.threadId === 'shared-thread')).toBe(true);
+    await work.release(next);
+  });
+
+  it('abandons an already in-flight stalled trace and still posts the result', async () => {
+    server.on('/agent-chats/claim', (_request, response) => respondJson(response, 200, chatMessage(82, 'thread', 'hello', null)));
+    let traceClosed = false;
+    server.on('/agent-chats/82/events', (_request, response) => {
+      response.on('close', () => { traceClosed = true; });
+    });
+    server.on('/agent-chats/82/result', (_request, response) => respondJson(response, 200, {}));
+    const intake = makeIntake(server, ledger, { flushIntervalMs: 10 });
+    const task = (await intake.next(new AbortController().signal))!;
+    try {
+      await intake.progress(task, { type: 'message', text: 'finished', at: 1 });
+      await waitFor(() => server.count('/agent-chats/82/events') > 0);
+      await intake.report(task, { status: 'success', summary: 'finished', checks: [], prs: [], commits: [] });
+      expect(server.last('/agent-chats/82/result').json()).toMatchObject({ status: 'success' });
+      await waitFor(() => traceClosed);
+    } finally {
+      await intake.release(task);
+    }
+  }, 5_000);
+
   it('answers a first message end to end and reports the session id once', async () => {
     server.on('/agent-chats/claim', (_request, response) =>
       respondJson(response, 200, chatMessage(501, 'thread-1', 'Summarize the repo', null)),
@@ -242,7 +287,7 @@ describe('ChatIntake', () => {
     expect(eventsIndex).toBeLessThan(resultIndex);
 
     // The session is persisted for the thread under this agent.
-    expect(ledger.chatThreads.get('thread-1')).toMatchObject({ acpSessionId: 'acp-s1', agent: 'claude' });
+    expect(ledger.chatThreads.get('work', 'thread-1')).toMatchObject({ acpSessionId: 'acp-s1', agent: 'claude' });
 
     await intake.release(task!);
     expect(server.requests.filter((request) => request.path.startsWith('/agent-chats/501'))).toHaveLength(2);
@@ -254,7 +299,7 @@ describe('ChatIntake', () => {
     );
     server.on('/agent-chats/502/events', (_request, response) => respondJson(response, 200, { canceled: false }));
     server.on('/agent-chats/502/result', (_request, response) => respondJson(response, 200, { ok: true }));
-    ledger.chatThreads.set('thread-1', 'acp-s1', 'claude');
+    ledger.chatThreads.set('work', 'thread-1', 'acp-s1', 'claude');
 
     const controller = new AbortController();
     const intake = makeIntake(server, ledger, {
@@ -272,7 +317,7 @@ describe('ChatIntake', () => {
     for (const body of eventsBodies(server, 502)) {
       expect(body['sessionId']).toBeUndefined();
     }
-    expect(ledger.chatThreads.get('thread-1')!.acpSessionId).toBe('acp-s1');
+    expect(ledger.chatThreads.get('work', 'thread-1')!.acpSessionId).toBe('acp-s1');
   });
 
   it('persists and reports a fresh session when resuming failed', async () => {
@@ -281,7 +326,7 @@ describe('ChatIntake', () => {
     );
     server.on('/agent-chats/701/events', (_request, response) => respondJson(response, 200, { canceled: false }));
     server.on('/agent-chats/701/result', (_request, response) => respondJson(response, 200, { ok: true }));
-    ledger.chatThreads.set('thread-7', 'acp-old', 'claude');
+    ledger.chatThreads.set('work', 'thread-7', 'acp-old', 'claude');
 
     const controller = new AbortController();
     const intake = makeIntake(server, ledger, {
@@ -298,7 +343,7 @@ describe('ChatIntake', () => {
     const outcome = await drive(intake, backend, task!, controller);
     await intake.report(task!, outcome);
 
-    expect(ledger.chatThreads.get('thread-7')!.acpSessionId).toBe('acp-new');
+    expect(ledger.chatThreads.get('work', 'thread-7')!.acpSessionId).toBe('acp-new');
     const eventsBody = eventsBodyAt(server, 701);
     expect(eventsBody['sessionId']).toBe('acp-new');
     expect(server.last('/agent-chats/701/result').json()).toMatchObject({ status: 'success' });
@@ -308,7 +353,7 @@ describe('ChatIntake', () => {
     server.on('/agent-chats/claim', (_request, response) => {
       respondJson(response, 200, chatMessage(151, 'thread-15', 'hello', null));
     });
-    ledger.chatThreads.set('thread-15', 'acp-x', 'claude');
+    ledger.chatThreads.set('work', 'thread-15', 'acp-x', 'claude');
 
     const claudeIntake = makeIntake(server, ledger);
     const first = await claudeIntake.next(new AbortController().signal);
@@ -323,7 +368,7 @@ describe('ChatIntake', () => {
     server.on('/agent-chats/claim', (_request, response) =>
       respondJson(response, 200, chatMessage(161, 'thread-16', 'hello', 'acp-server')),
     );
-    ledger.chatThreads.set('thread-16', 'acp-stored', 'claude');
+    ledger.chatThreads.set('work', 'thread-16', 'acp-stored', 'claude');
 
     const intake = makeIntake(server, ledger);
     const task = await intake.next(new AbortController().signal);

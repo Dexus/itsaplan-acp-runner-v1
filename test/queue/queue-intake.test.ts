@@ -67,7 +67,7 @@ describe('QueueIntake', () => {
 
     expect(task).toEqual({
       // Local id: namespaced by source and instance, never the raw server id.
-      runId: 'q-work-123',
+      runId: 'q-work-123~2',
       serverId: '123',
       source: 'queue',
       instanceName: 'work',
@@ -97,6 +97,13 @@ describe('QueueIntake', () => {
 
     await intake.release(task!);
     expect(server.requests).toHaveLength(3);
+  });
+
+  it('does not put an unvalidated attempt into a local result-file id', async () => {
+    server.on('/agent-runs/claim', (_request, response) => respondJson(response, 200, { ...RUN, attempts: '../../outside' }));
+    const task = (await makeIntake(server).next(new AbortController().signal))!;
+    expect(task.runId).toBe('q-work-123~1');
+    expect(task.attempt).toBeUndefined();
   });
 
   it('returns null for empty and long-poll-empty claims', async () => {
@@ -151,7 +158,7 @@ describe('QueueIntake', () => {
 
     const intake = makeIntake(server);
     const task = await intake.next(new AbortController().signal);
-    expect(task!.runId).toBe('q-work-123');
+    expect(task!.runId).toBe('q-work-123~2');
     expect(task!.serverId).toBe('123');
     expect(server.count('/agent-runs/claim')).toBe(2);
   });
@@ -168,7 +175,7 @@ describe('QueueIntake', () => {
     const intake = makeIntake(server, { retry: { maxRetries: 5, baseDelayMs: 10_000, maxDelayMs: 30_000, jitter: false } });
     const started = Date.now();
     const task = await intake.next(new AbortController().signal);
-    expect(task!.runId).toBe('q-work-123');
+    expect(task!.runId).toBe('q-work-123~2');
     expect(task!.serverId).toBe('123');
     expect(Date.now() - started).toBeLessThan(9_000);
     expect(server.count('/agent-runs/claim')).toBe(2);

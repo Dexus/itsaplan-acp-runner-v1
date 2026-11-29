@@ -1,8 +1,10 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Ledger } from '../../src/ledger/db.js';
-import { migrate, schemaVersion } from '../../src/ledger/migrations.js';
+import { migrate, schemaVersion, MIGRATIONS } from '../../src/ledger/migrations.js';
+import { ChatThreadsRepository } from '../../src/ledger/chat.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -42,22 +44,43 @@ function seedRun(ledger: Ledger, id = 'run_1') {
 }
 
 describe('ledger migrations', () => {
+  it('retains unscoped legacy sessions without assigning them to any instance', () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(MIGRATIONS[0]!.sql);
+      db.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)");
+      db.exec("INSERT INTO schema_migrations VALUES (1, 'initial', 0)");
+      db.exec("INSERT INTO chat_threads VALUES ('thread-1', 'legacy-session', 'claude', 0)");
+      expect(migrate(db)).toBe(2);
+      const sessions = new ChatThreadsRepository(db);
+      expect(sessions.get('work', 'thread-1')).toBeNull();
+      expect(sessions.list()[0]).toMatchObject({ instanceName: '', acpSessionId: 'legacy-session' });
+      sessions.set('work', 'thread-1', 'work-session', 'claude');
+      sessions.set('personal', 'thread-1', 'personal-session', 'claude');
+      expect(sessions.get('work', 'thread-1')?.acpSessionId).toBe('work-session');
+      expect(sessions.get('personal', 'thread-1')?.acpSessionId).toBe('personal-session');
+      expect(migrate(db)).toBe(2);
+    } finally {
+      db.close();
+    }
+  });
+
   it('is idempotent across reopens and repeated migrate calls', async () => {
     const file = await ledgerPath();
     const first = open(file);
-    expect(first.schemaVersion).toBe(1);
-    expect(migrate(first.db)).toBe(1);
+    expect(first.schemaVersion).toBe(2);
+    expect(migrate(first.db)).toBe(2);
     first.close();
     ledgers.splice(ledgers.indexOf(first), 1);
 
     const second = open(file);
-    expect(second.schemaVersion).toBe(1);
-    expect(migrate(second.db)).toBe(1);
+    expect(second.schemaVersion).toBe(2);
+    expect(migrate(second.db)).toBe(2);
     const versions = second.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all() as Array<{
       version: number;
     }>;
-    expect(versions.map((row) => Number(row.version))).toEqual([1]);
-    expect(schemaVersion(second.db)).toBe(1);
+    expect(versions.map((row) => Number(row.version))).toEqual([1, 2]);
+    expect(schemaVersion(second.db)).toBe(2);
   });
 });
 
@@ -200,6 +223,14 @@ describe('ledger runs and events', () => {
 });
 
 describe('ledger leases', () => {
+  it('allows reentry only for the same run and process', async () => {
+    const ledger = open(await ledgerPath());
+    expect(ledger.acquireLease('issue:test/APP:1', 'run_a', { ownerPid: 100 })).toBe(true);
+    expect(ledger.acquireLease('issue:test/APP:1', 'run_a', { ownerPid: 100 })).toBe(true);
+    expect(ledger.acquireLease('issue:test/APP:1', 'run_a', { ownerPid: 101 })).toBe(false);
+    expect(ledger.acquireLease('issue:test/APP:1', 'run_b', { ownerPid: 100 })).toBe(false);
+  });
+
   it('expires and reaps leases, then allows a new owner', async () => {
     const ledger = open(await ledgerPath());
     // A 1ms TTL races with scheduler jitter under parallel test load; use a
@@ -240,9 +271,9 @@ describe('ledger leases', () => {
 describe('ledger chat sessions', () => {
   it('stores and retrieves ACP sessions per chat thread', async () => {
     const ledger = open(await ledgerPath());
-    ledger.chatThreads.set('thread-1', 'session-1', 'claude');
-    expect(ledger.chatThreads.get('thread-1')?.agent).toBe('claude');
-    ledger.chatThreads.set('thread-1', 'session-2', 'codex');
+    ledger.chatThreads.set('work', 'thread-1', 'session-1', 'claude');
+    expect(ledger.chatThreads.get('work', 'thread-1')?.agent).toBe('claude');
+    ledger.chatThreads.set('work', 'thread-1', 'session-2', 'codex');
     expect(ledger.chatThreads.list()).toHaveLength(1);
   });
 });

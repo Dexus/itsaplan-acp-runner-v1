@@ -117,16 +117,22 @@ async function sweepWorktreeRecords(
     for (const issue of issues) {
       if (!issue.worktreePath) continue;
       const scope = scopes.get(issue.projectRef);
+      const worktreePath = await fs.realpath(issue.worktreePath).catch(() => issue.worktreePath!);
 
       // A live run holds the issue or worktree lease: never touch the
       // worktree or its pointer, not even to clear a stale record.
       if (
         leaseAlive(ledger, `issue:${issue.id}`) ||
-        leaseAlive(ledger, `worktree:${issue.worktreePath}`)
+        leaseAlive(ledger, `worktree:${issue.worktreePath}`) ||
+        leaseAlive(ledger, `worktree:${worktreePath}`)
       ) {
         report.leasedWorktrees += 1;
         if (force) report.dirtyDetails.push(`worktree in use (lease held): ${issue.worktreePath}`);
         continue;
+      }
+      if (issue.worktreePath !== worktreePath) {
+        issue.worktreePath = worktreePath;
+        ledger.upsertIssue(issue);
       }
 
       let exists = true;
@@ -236,7 +242,7 @@ async function gcCommand(args: string[], context: CommandContext): Promise<Comma
     scopes.set(projectRef(instance.name, instance.project), {
       instance,
       repo: instance.repo,
-      root: instance.workspace.root,
+      root: await fs.realpath(instance.workspace.root).catch(() => instance.workspace.root),
       base: instance.workspace.base,
     });
   }

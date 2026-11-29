@@ -103,14 +103,6 @@ export interface PushResult extends Workspace {
   error?: string;
 }
 
-async function canonicalPath(input: string): Promise<string> {
-  try {
-    return await fs.realpath(input);
-  } catch {
-    return path.resolve(input);
-  }
-}
-
 function projectKeyFromRef(projectRef: string): string {
   const separator = projectRef.indexOf('/');
   return separator === -1 ? projectRef : projectRef.slice(separator + 1);
@@ -203,13 +195,14 @@ export class WorkspaceManager {
     const runId = leaseOwner ?? `ensure:${process.pid}:${randomUUID()}`;
     const deadline = Date.now() + this.leaseWaitMs;
     for (;;) {
+      this.gitOptions.signal?.throwIfAborted();
       if (this.ledger.acquireLease(resource, runId, { ttlMs: this.leaseTtlMs })) {
         return { resource, runId };
       }
       if (Date.now() >= deadline) {
         throw new WorkspaceError(`timed out waiting for the issue lease ${resource}`, { resource });
       }
-      await sleep(100);
+      await sleep(100, this.gitOptions.signal);
     }
   }
 
@@ -225,7 +218,7 @@ export class WorkspaceManager {
     if (!(await isInsideWorkTree(candidate, this.gitOptions))) return null;
     const actualBranch = await currentBranch(candidate, this.gitOptions);
     if (actualBranch !== branch) return null;
-    return candidate;
+    return fs.realpath(candidate);
   }
 
   async ensure(input: EnsureInput, options: EnsureOptions = {}): Promise<EnsureResult> {
@@ -250,8 +243,8 @@ export class WorkspaceManager {
         const worktrees = await worktreeList(this.repo, this.gitOptions);
         const matching = worktrees.find((entry) => entry.branch === branch);
         if (matching) {
-          const matchingPath = await canonicalPath(matching.path);
-          const rootPath = await canonicalPath(this.root);
+          const matchingPath = await fs.realpath(matching.path);
+          const rootPath = await fs.realpath(this.root);
           // The root itself is not a managed worktree: only paths strictly
           // inside the root may be adopted.
           if (matchingPath === rootPath || !pathContains(rootPath, matchingPath)) {
@@ -260,14 +253,14 @@ export class WorkspaceManager {
               { branch, path: matching.path, root: this.root },
             );
           }
-          workspacePath = matching.path;
+          workspacePath = matchingPath;
           reused = true;
           this.logger.info('adopting existing worktree', { branch, path: matching.path });
         } else if (await branchExists(branch, this.repo, this.gitOptions)) {
           await this.assertPathFree(canonical);
           await fs.mkdir(path.dirname(canonical), { recursive: true });
           await worktreeAdd(canonical, branch, this.repo, this.gitOptions);
-          workspacePath = canonical;
+          workspacePath = await fs.realpath(canonical);
           created = true;
           this.logger.info('created worktree for existing branch', { branch, path: canonical });
         } else {
@@ -289,7 +282,7 @@ export class WorkspaceManager {
             }
           }
           await worktreeAddNew(canonical, branch, startRef, this.repo, this.gitOptions);
-          workspacePath = canonical;
+          workspacePath = await fs.realpath(canonical);
           created = true;
           this.logger.info('created worktree and branch', { branch, path: canonical, base: startRef });
         }
@@ -452,6 +445,7 @@ export async function readWorkspaceStatus(workspace: Workspace, gitOptions: GitO
       ...details,
     };
   } catch {
+    gitOptions.signal?.throwIfAborted();
     return empty;
   }
 }

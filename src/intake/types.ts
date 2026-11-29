@@ -23,6 +23,8 @@ export interface IntakeFactoryContext {
   apiKey: string;
   project: string;
   signal?: AbortSignal;
+  /** Final reporting may outlive claims, but must stop at the shutdown drain deadline. */
+  reportSignal?: AbortSignal;
   /**
    * Full configured secret set (every agent key, the personal key, all
    * `agent.env` values). Intakes redact event payloads and results with it
@@ -39,3 +41,5 @@ export type IntakeFactory = (context: IntakeFactoryContext) => Intake;
  * server still receives the canceled/failed result while the runner exits.
  */
 export const FINAL_REPORT_DEADLINE_MS = 10_000;
+/** Optional activity must not consume the authoritative result's deadline. */
+export const FINAL_TRACE_DEADLINE_MS = 1_000;

@@ -246,6 +246,8 @@ export class Scheduler {
   private readonly active = new Map<string, ActiveRun>();
   private claimController = new AbortController();
   private runController = new AbortController();
+  private readonly drainController = new AbortController();
+  private drainTimer: NodeJS.Timeout | undefined;
   private stopped = false;
 
   constructor(options: SchedulerOptions) {
@@ -257,7 +259,11 @@ export class Scheduler {
     this.stateDir = options.stateDir;
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? sleep;
-    this.fetchImpl = options.fetch;
+    // Include requests already in flight when shutdown starts, including reports.
+    this.fetchImpl = (input, init) => (options.fetch ?? globalThis.fetch)(input, {
+      ...init,
+      signal: AbortSignal.any([this.drainController.signal, ...(init?.signal ? [init.signal] : [])]),
+    });
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.cancelPollMs = options.cancelPollMs ?? DEFAULT_CANCEL_POLL_MS;
     this.leaseRenewMs = options.leaseRenewMs ?? DEFAULT_LEASE_RENEW_MS;
@@ -272,6 +278,7 @@ export class Scheduler {
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.drainTimer = setTimeout(() => this.drainController.abort(), 15_000);
     this.claimController.abort();
     this.runController.abort();
     for (const run of this.active.values()) {
@@ -319,19 +326,16 @@ export class Scheduler {
       machine: runners[0]?.machine ?? os.hostname(),
     });
 
+    const loops = runners.map((runner) => this.once ? this.runOncePasses(runner) : this.runLoops(runner));
     try {
-      if (this.once) {
-        await Promise.all(runners.map((runner) => this.runOncePasses(runner)));
-      } else {
-        await Promise.all(runners.map((runner) => this.runLoops(runner)));
-      }
+      await Promise.all(loops);
     } finally {
       if (identityTimer !== undefined) clearInterval(identityTimer);
-      // Give in-flight runs a bounded moment to settle after stop().
-      const deadline = Date.now() + 15_000;
-      while (this.active.size > 0 && Date.now() < deadline) {
-        await sleep(100);
-      }
+      this.stop();
+      // Keep the lock and SQLite open until each task's finally block has run.
+      await Promise.allSettled(loops);
+      await Promise.allSettled(runners.flatMap((runner) => runner.agents.flatMap((agent) => [...agent.inFlight])));
+      if (this.drainTimer !== undefined) clearTimeout(this.drainTimer);
     }
 
     return {
@@ -367,7 +371,7 @@ export class Scheduler {
           });
           // Community wraps /me as {authenticated, user}; Pro returns the
           // flat user. `meUser` normalizes both.
-          const user = meUser(await client.me());
+          const user = meUser(await client.me({ signal: this.claimController.signal }));
           const id = user.id;
           runner.identities.set(agent.agentName, id === undefined ? null : String(id));
           this.logger.debug('resolved agent identity', {
@@ -469,6 +473,7 @@ export class Scheduler {
       apiKey: '',
       project: instance.project,
       signal: this.claimController.signal,
+      reportSignal: this.drainController.signal,
       secrets: this.secrets,
     };
 
@@ -576,6 +581,7 @@ export class Scheduler {
         logger,
         leaseTtlMs: this.leaseTtlMs,
         leaseWaitMs: this.leaseWaitMs,
+        git: { signal: this.runController.signal },
       }),
       sessions,
       client: new TrackerClient({
@@ -621,7 +627,7 @@ export class Scheduler {
   private orcaCliOptions(): OrcaCliOptions {
     const base = this.orcaCli ?? {};
     const binary = this.env['ITSAPLAN_ORCA_BINARY'];
-    return { ...base, env: this.env, ...(binary ? { binary } : {}) };
+    return { ...base, env: this.env, signal: this.drainController.signal, ...(binary ? { binary } : {}) };
   }
 
   // --- claim loops -----------------------------------------------------------
@@ -861,6 +867,12 @@ export class Scheduler {
     runner.counts.claimed += 1;
     log.info('task claimed', { trigger: task.trigger, attempt: task.attempt });
 
+    if (this.active.has(task.runId)) {
+      runner.counts.dropped += 1;
+      afterLease?.();
+      return;
+    }
+
     const controller = new AbortController();
     const handle: ActiveRun = { task, controller, source: task.source, started: false };
     this.active.set(task.runId, handle);
@@ -985,7 +997,7 @@ export class Scheduler {
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        log.error('backend run failed', { error });
+        if (!runSignal.aborted) log.error('backend run failed', { error });
         outcome = {
           status: runSignal.aborted ? 'canceled' : 'failed',
           summary: message,
@@ -1142,8 +1154,8 @@ export class Scheduler {
 
   private async decorateWorkspace(runner: InstanceRunner, workspace: Workspace): Promise<EnsureResult> {
     const [dirty, head] = await Promise.all([
-      statusPorcelain(workspace.path).catch(() => ''),
-      headSha(workspace.path).catch(() => null),
+      statusPorcelain(workspace.path, { signal: this.runController.signal }).catch(() => ''),
+      headSha(workspace.path, { signal: this.runController.signal }).catch(() => null),
     ]);
     return {
       ...workspace,
@@ -1186,7 +1198,7 @@ export class Scheduler {
     try {
       // Route-generation tolerant: issue-scoped comments route, the issue
       // feed, then the project-scoped shape.
-      const comments = await runner.client.commentsForIssue(issueId, runner.instance.project);
+      const comments = await runner.client.commentsForIssue(issueId, runner.instance.project, { signal: this.runController.signal });
       return comments.map((comment) => ({
         body: comment.body ?? comment.content,
         author:
@@ -1466,7 +1478,7 @@ export class Scheduler {
     apiKey: string,
   ): Promise<void> {
     const client = this.worklogClient(runner, apiKey);
-    await client.post(`/issues/${encodeURIComponent(String(issueId))}/worklogs`, entry);
+    await client.post(`/issues/${encodeURIComponent(String(issueId))}/worklogs`, entry, { signal: this.runController.signal });
   }
 
   private worklogClient(runner: AgentRunner, apiKey: string): TrackerClient {

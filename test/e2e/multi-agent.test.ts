@@ -74,8 +74,8 @@ describe('e2e multi-agent delegation', () => {
     expect(summary.instances[0]!.agents.every((agent) => agent.counts.claimed === 1)).toBe(true);
 
     // Each run executed with its agent's env and is attributed in the ledger.
-    const runA = harness.ledger.getRun('q-work-run_a');
-    const runB = harness.ledger.getRun('q-work-run_b');
+    const runA = harness.ledger.getRun('q-work-run_a~1');
+    const runB = harness.ledger.getRun('q-work-run_b~1');
     expect(runA?.agent).toBe('claude-primary');
     expect(runA?.acpSessionId).toBe('sess-agent-a');
     expect(runB?.agent).toBe('codex-reviewer');
@@ -105,7 +105,7 @@ describe('e2e multi-agent delegation', () => {
     // Agent A's queue pass must not take agent B's run; only B claims it.
     const summary = await harness.runOnce();
     expect(summary.instances[0]!.counts).toMatchObject({ claimed: 1, succeeded: 1 });
-    const run = harness.ledger.getRun('q-work-run_c');
+    const run = harness.ledger.getRun('q-work-run_c~1');
     expect(run?.agent).toBe('codex-reviewer');
     expect(server.queueResultKeys.get('run_c')).toBe('key-b');
   });
@@ -160,7 +160,7 @@ describe('e2e multi-agent delegation', () => {
     await harness.runOnce();
     const claudeRun = harness.ledger.listRuns({ source: 'chat', limit: 10 }).find((row) => row.id === 'c-work-511');
     expect(claudeRun?.acpSessionId).toBe('sess-agent-a');
-    expect(harness.ledger.chatThreads.get('thread-switch')).toMatchObject({ acpSessionId: 'sess-agent-a', agent: 'claude-primary' });
+    expect(harness.ledger.chatThreads.get('work', 'thread-switch')).toMatchObject({ acpSessionId: 'sess-agent-a', agent: 'claude-primary' });
 
     // Codex takes the next message on the same thread. Chat refuses the
     // stored session (wrong agent) and that refusal is final: the run must
@@ -173,7 +173,7 @@ describe('e2e multi-agent delegation', () => {
     expect(codexRun?.acpSessionId).not.toBe('sess-agent-a');
     expect(codexRun?.acpSessionId).toMatch(/^fake-sess-/);
     // The thread rebinds to codex's fresh session after the report.
-    expect(harness.ledger.chatThreads.get('thread-switch')!.acpSessionId).toBe(codexRun?.acpSessionId);
+    expect(harness.ledger.chatThreads.get('work', 'thread-switch')!.acpSessionId).toBe(codexRun?.acpSessionId);
   });
 
   describe('board delegation-first eligibility', () => {

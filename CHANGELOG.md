@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Runtime correctness wave from the second audits
+
+- Publish complete state locks atomically; unreadable locks are never reclaimed
+  automatically. Worktree paths use their real filesystem path for leases and cleanup.
+- Queue delivery ids include the claimed attempt, isolating active tasks, trace
+  state and result files; each report retains its own attempt fence. Legacy run ids
+  still work with `cancel` and `logs`.
+- Shutdown cancels outstanding network and Git work and drains launched tasks
+  before releasing the runner lock or closing the ledger.
+- Queue and chat final trace flushes get one second independently of the result
+  POST's ten-second deadline; stalled optional traces no longer prevent results.
+- Chat session bindings are scoped by instance and thread. Ledger migration 2
+  retains old unscoped bindings without resuming them; the next message starts a
+  fresh session unless the server supplies a binding.
+
 ### Security wave from the second audits
 
 - Permission policy reads commands the way a shell does: backslash escapes,
