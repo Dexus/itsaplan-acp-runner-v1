@@ -1,0 +1,194 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { Writable } from 'node:stream';
+import { afterEach, describe, expect, it } from 'vitest';
+import { main, type CliIo } from '../../src/cli.js';
+import { createTempRepo, makeTempDir, writeTestConfig, type TempRepo } from '../fixtures/tmp-repo.js';
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+});
+
+interface Capture {
+  io: CliIo;
+  stdout(): string;
+  stderr(): string;
+}
+
+function capture(cwd: string, env: NodeJS.ProcessEnv = {}): Capture {
+  let out = '';
+  let err = '';
+  const stdout = new Writable({
+    write(chunk, _encoding, callback) {
+      out += chunk.toString();
+      callback();
+    },
+  });
+  const stderr = new Writable({
+    write(chunk, _encoding, callback) {
+      err += chunk.toString();
+      callback();
+    },
+  });
+  return {
+    io: { stdout, stderr, cwd, env },
+    stdout: () => out,
+    stderr: () => err,
+  };
+}
+
+async function tempDir(): Promise<string> {
+  const dir = await makeTempDir('itsaplan-cli-');
+  cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+describe('CLI', () => {
+  it('--help lists commands and exits 0', async () => {
+    const dir = await tempDir();
+    const captureIo = capture(dir);
+    const code = await main(['--help'], captureIo.io);
+    expect(code).toBe(0);
+    expect(captureIo.stdout()).toContain('Commands:');
+    expect(captureIo.stdout()).toContain('branch');
+    expect(captureIo.stdout()).toContain('doctor');
+  });
+
+  it('emits the JSON error envelope for an unknown command', async () => {
+    const dir = await tempDir();
+    const captureIo = capture(dir);
+    const code = await main(['nope', '--json'], captureIo.io);
+    expect(code).toBe(2);
+    const envelope = JSON.parse(captureIo.stdout()) as { ok: boolean; error: { code: string } };
+    expect(envelope.ok).toBe(false);
+    expect(envelope.error.code).toBe('usage');
+  });
+
+  it('init writes a template and refuses to overwrite without --force', async () => {
+    const dir = await tempDir();
+    const first = capture(dir);
+    expect(await main(['init'], first.io)).toBe(0);
+    const file = path.join(dir, 'itsaplan-acp.json');
+    const text = await fs.readFile(file, 'utf8');
+    expect(text).toContain('"instances"');
+    expect(text).toContain('itsaplan/{identifier}');
+
+    const second = capture(dir);
+    expect(await main(['init'], second.io)).toBe(1);
+    expect(second.stderr()).toContain('refusing to overwrite');
+
+    const forced = capture(dir);
+    expect(await main(['init', '--force'], forced.io)).toBe(0);
+    expect(forced.stdout()).toContain('overwrote');
+  });
+
+  it('branch --print-path creates then reuses a worktree', async () => {
+    const repo = await createTempRepo();
+    cleanups.push(() => repo.cleanup());
+    const dir = await tempDir();
+    const configPath = await writeTestConfig(dir, {
+      stateDir: path.join(dir, 'state'),
+      worktreeRoot: path.join(dir, 'worktrees'),
+      repo: repo.path,
+      apiKey: 'test-key',
+    });
+
+    const first = capture(dir);
+    const firstCode = await main(['branch', 'APP-1', '--config', configPath, '--print-path'], first.io);
+    expect(firstCode).toBe(0);
+    const firstPath = first.stdout().trim();
+    expect(firstPath).toBe(path.join(dir, 'worktrees', 'test', 'APP', 'APP-1'));
+    expect((await fs.stat(firstPath)).isDirectory()).toBe(true);
+    expect(await repo.git(['show-ref', '--verify', 'refs/heads/itsaplan/APP-1'])).toContain('itsaplan/APP-1');
+
+    const second = capture(dir);
+    expect(await main(['branch', 'APP-1', '--config', configPath, '--print-path'], second.io)).toBe(0);
+    expect(second.stdout().trim()).toBe(firstPath);
+    const worktrees = await repo.git(['worktree', 'list', '--porcelain']);
+    expect(worktrees.match(/^worktree /gm)).toHaveLength(2);
+  });
+
+  it('branch --json returns the workspace details', async () => {
+    const repo = await createTempRepo();
+    cleanups.push(() => repo.cleanup());
+    const dir = await tempDir();
+    const configPath = await writeTestConfig(dir, {
+      stateDir: path.join(dir, 'state'),
+      worktreeRoot: path.join(dir, 'worktrees'),
+      repo: repo.path,
+      apiKey: 'test-key',
+    });
+
+    const captureIo = capture(dir);
+    const code = await main(['branch', 'APP-2', '--config', configPath, '--json'], captureIo.io);
+    expect(code).toBe(0);
+    const envelope = JSON.parse(captureIo.stdout()) as {
+      ok: boolean;
+      result: { path: string; branch: string; created: boolean; dirty: boolean };
+    };
+    expect(envelope.ok).toBe(true);
+    expect(envelope.result.branch).toBe('itsaplan/APP-2');
+    expect(envelope.result.created).toBe(true);
+    expect(envelope.result.dirty).toBe(false);
+  });
+
+  it('status --json reports ledger counts and a free lock', async () => {
+    const repo = await createTempRepo();
+    cleanups.push(() => repo.cleanup());
+    const dir = await tempDir();
+    const configPath = await writeTestConfig(dir, {
+      stateDir: path.join(dir, 'state'),
+      worktreeRoot: path.join(dir, 'worktrees'),
+      repo: repo.path,
+      apiKey: 'test-key',
+    });
+
+    const captureIo = capture(dir);
+    expect(await main(['status', '--config', configPath, '--json'], captureIo.io)).toBe(0);
+    const envelope = JSON.parse(captureIo.stdout()) as {
+      ok: boolean;
+      result: { runs: Record<string, number>; lock: unknown; instances: unknown[] };
+    };
+    expect(envelope.ok).toBe(true);
+    expect(envelope.result.runs).toMatchObject({ pending: 0, running: 0, success: 0 });
+    expect(envelope.result.lock).toBeNull();
+    expect(envelope.result.instances).toHaveLength(1);
+  });
+
+  it('run is an explicit not-implemented stub with the JSON envelope', async () => {
+    const dir = await tempDir();
+    const configPath = await writeTestConfig(dir, {
+      stateDir: path.join(dir, 'state'),
+      worktreeRoot: path.join(dir, 'worktrees'),
+      repo: dir,
+      apiKey: 'test-key',
+    });
+    const captureIo = capture(dir);
+    const code = await main(['run', '--config', configPath, '--json'], captureIo.io);
+    expect(code).toBe(1);
+    const envelope = JSON.parse(captureIo.stdout()) as { ok: boolean; error: { code: string; message: string } };
+    expect(envelope.ok).toBe(false);
+    expect(envelope.error.code).toBe('not_implemented');
+    expect(envelope.error.message).toContain('not implemented: run');
+  });
+
+  it('doctor --json without a config fails the config check but still emits checks', async () => {
+    const dir = await tempDir();
+    const captureIo = capture(dir, {});
+    const missing = path.join(dir, 'missing.json');
+    const code = await main(['doctor', '--config', missing, '--json'], captureIo.io);
+    expect(code).toBe(1);
+    const envelope = JSON.parse(captureIo.stdout()) as {
+      ok: boolean;
+      error: { code: string; details: { checks: Array<{ name: string; status: string }> } };
+    };
+    expect(envelope.ok).toBe(false);
+    expect(envelope.error.code).toBe('check_failed');
+    const configCheck = envelope.error.details.checks.find((check) => check.name === 'config');
+    expect(configCheck?.status).toBe('fail');
+    const runtimeCheck = envelope.error.details.checks.find((check) => check.name === 'runtime');
+    expect(runtimeCheck?.status).toBe('pass');
+  });
+});

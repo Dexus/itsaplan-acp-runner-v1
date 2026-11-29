@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+.itsaplan/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store

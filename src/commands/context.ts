@@ -1,0 +1,66 @@
+import type { Config } from '../config/schema.js';
+import type { Ledger } from '../ledger/db.js';
+import type { Logger } from '../util/log.js';
+import { UsageError } from '../util/errors.js';
+
+export interface CommandContext {
+  /** Null for commands that do not require a config (init) or when doctor could not load one. */
+  config: Config | null;
+  configPath: string | null;
+  logger: Logger;
+  /** Null when no config was loaded. Commands that need it call `requireLedger`. */
+  ledger: Ledger | null;
+  json: boolean;
+  cwd: string;
+  stdout: NodeJS.WritableStream;
+  stderr: NodeJS.WritableStream;
+  env: NodeJS.ProcessEnv;
+}
+
+export interface CommandResult {
+  result?: unknown;
+  /** Human-readable output written to stdout when `--json` is not set. */
+  output?: string;
+  exitCode?: number;
+  /** Set false when the command ran but its checks failed (doctor). */
+  success?: boolean;
+}
+
+export interface CommandDefinition {
+  name: string;
+  summary: string;
+  usage: string;
+  details?: string[];
+  requiresConfig?: boolean;
+  /** Doctor loads config when present but still runs without it. */
+  optionalConfig?: boolean;
+  run(args: string[], context: CommandContext): Promise<CommandResult>;
+}
+
+export function requireConfig(context: CommandContext): Config {
+  if (!context.config) {
+    throw new UsageError('a config file is required for this command');
+  }
+  return context.config;
+}
+
+export function requireLedger(context: CommandContext): Ledger {
+  if (!context.ledger) {
+    throw new UsageError('the ledger is unavailable because no config was loaded');
+  }
+  return context.ledger;
+}
+
+export function requireInstance(context: CommandContext, name?: string) {
+  const config = requireConfig(context);
+  if (name !== undefined) {
+    const found = config.instances.find((instance) => instance.name === name);
+    if (!found) {
+      throw new UsageError(`unknown instance "${name}" (configured: ${config.instances.map((i) => i.name).join(', ')})`);
+    }
+    return found;
+  }
+  const first = config.instances[0];
+  if (!first) throw new UsageError('config has no instances');
+  return first;
+}

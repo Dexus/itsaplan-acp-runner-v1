@@ -1,0 +1,83 @@
+/** Wire types for the It's a Plan HTTP API. Fields are intentionally lenient. */
+
+export interface TrackerUser {
+  id?: number | string;
+  name?: string;
+  email?: string;
+  [key: string]: unknown;
+}
+
+export interface TrackerProject {
+  id?: number | string;
+  key?: string;
+  name?: string;
+  identifier?: string;
+  [key: string]: unknown;
+}
+
+export interface TrackerIssue {
+  id: number;
+  identifier: string;
+  title?: string;
+  description?: string;
+  status?: string;
+  state?: string;
+  url?: string;
+  assignee?: TrackerUser | string | null;
+  labels?: Array<string | { name?: string; [key: string]: unknown }>;
+  updatedAt?: string;
+  createdAt?: string;
+  [key: string]: unknown;
+}
+
+export interface TrackerBoardColumn {
+  id?: number | string;
+  name?: string;
+  status?: string;
+  issues?: TrackerIssue[];
+  [key: string]: unknown;
+}
+
+export interface TrackerBoard {
+  columns?: TrackerBoardColumn[];
+  issues?: TrackerIssue[];
+  [key: string]: unknown;
+}
+
+export interface TrackerComment {
+  id?: number | string;
+  body?: string;
+  content?: string;
+  author?: TrackerUser | string;
+  createdAt?: string;
+  updatedAt?: string;
+  [key: string]: unknown;
+}
+
+export interface TrackerIssuePatch {
+  title?: string;
+  description?: string;
+  status?: string;
+  state?: string;
+  assignee?: string | number | null;
+  labels?: string[];
+  [key: string]: unknown;
+}
+
+export interface TrackerListOptions {
+  limit?: number;
+  offset?: number;
+}
+
+export interface TrackerClientOptions {
+  baseUrl: string;
+  apiKey: string;
+  timeoutMs?: number;
+  /** Injectable for tests; defaults to global fetch. */
+  fetch?: typeof fetch;
+}
+
+export interface TrackerRequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}

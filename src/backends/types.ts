@@ -1,0 +1,92 @@
+/**
+ * Stable contracts shared by intake sources, execution backends, reporting,
+ * and the ledger. Later workers code against these types; do not break them.
+ */
+
+export type RunSource = 'queue' | 'board' | 'chat' | 'manual';
+
+export const RUN_SOURCES: readonly RunSource[] = ['queue', 'board', 'chat', 'manual'];
+
+export interface RunIssue {
+  /** Numeric API issue id when known; null for identifier-only work. */
+  id: number | null;
+  identifier: string;
+  title?: string;
+  url?: string;
+}
+
+export interface RunChatContext {
+  messageId: number;
+  threadId: string;
+  sessionId: string | null;
+}
+
+export interface RunTask {
+  runId: string;
+  source: RunSource;
+  instanceName: string;
+  projectRef: string;
+  issue?: RunIssue;
+  prompt: string;
+  systemPrompt?: string;
+  trigger: string;
+  attempt?: number;
+  chat?: RunChatContext;
+}
+
+export interface Workspace {
+  path: string;
+  branch: string;
+  base: string;
+  created: boolean;
+  pushed: boolean;
+  orcaWorktreeId?: string;
+}
+
+export type RunEvent =
+  | { type: 'message' | 'thought'; text: string; at: number }
+  | {
+      type: 'tool_call' | 'tool_result';
+      toolCallId: string;
+      title?: string;
+      status?: string;
+      data?: unknown;
+      at: number;
+    }
+  | { type: 'plan' | 'usage' | 'status' | 'error'; data?: unknown; text?: string; at: number };
+
+export type RunStatus = 'success' | 'failed' | 'canceled';
+
+export interface RunCheck {
+  name: string;
+  status: 'pass' | 'fail' | 'skip';
+  detail?: string;
+}
+
+export interface PullRequestRef {
+  url: string;
+  title?: string;
+}
+
+export interface RunOutcome {
+  status: RunStatus;
+  summary: string;
+  checks: RunCheck[];
+  prs: PullRequestRef[];
+  commits: string[];
+  error?: string;
+  sessionId?: string;
+}
+
+export interface BackendRunInput {
+  task: RunTask;
+  workspace: Workspace;
+  priorSessionId?: string;
+  signal: AbortSignal;
+  onEvent: (event: RunEvent) => void;
+}
+
+export interface Backend {
+  readonly name: string;
+  run(input: BackendRunInput): Promise<RunOutcome>;
+}

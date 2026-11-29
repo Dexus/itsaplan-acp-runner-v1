@@ -1,0 +1,44 @@
+{
+  "name": "itsaplan-acp-runner",
+  "version": "0.1.0",
+  "description": "Run coding agents over ACP against It's a Plan issues, with reusable branches and worktrees.",
+  "type": "module",
+  "bin": {
+    "itsaplan-acp": "dist/cli.js"
+  },
+  "main": "dist/cli.js",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "license": "MIT",
+  "keywords": [
+    "itsaplan",
+    "acp",
+    "agent",
+    "cli",
+    "worktree"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build:bun": "bun build --compile --minify src/cli.ts --outfile dist/itsaplan-acp",
+    "build:bun:all": "node scripts/build-bun-all.mjs",
+    "smoke:bun": "node scripts/smoke-bun.mjs"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.12.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.0.0",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  },
+  "packageManager": "pnpm@10.18.0"
+}

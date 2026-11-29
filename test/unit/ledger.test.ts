@@ -1,0 +1,216 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { Ledger } from '../../src/ledger/db.js';
+import { migrate, schemaVersion } from '../../src/ledger/migrations.js';
+import { makeTempDir } from '../fixtures/tmp-repo.js';
+
+const cleanups: Array<() => Promise<void>> = [];
+const ledgers: Ledger[] = [];
+
+afterEach(async () => {
+  for (const ledger of ledgers.splice(0)) {
+    try {
+      ledger.close();
+    } catch {
+      // already closed
+    }
+  }
+  await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+});
+
+async function ledgerPath(): Promise<string> {
+  const dir = await makeTempDir('itsaplan-ledger-');
+  cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+  return path.join(dir, 'ledger.db');
+}
+
+function open(file: string): Ledger {
+  const ledger = new Ledger(file);
+  ledgers.push(ledger);
+  return ledger;
+}
+
+function seedRun(ledger: Ledger, id = 'run_1') {
+  return ledger.createRun({
+    id,
+    issueRef: 'test/APP:1',
+    source: 'board',
+    trigger: 'unit-test',
+    agent: 'claude',
+  });
+}
+
+describe('ledger migrations', () => {
+  it('is idempotent across reopens and repeated migrate calls', async () => {
+    const file = await ledgerPath();
+    const first = open(file);
+    expect(first.schemaVersion).toBe(1);
+    expect(migrate(first.db)).toBe(1);
+    first.close();
+    ledgers.splice(ledgers.indexOf(first), 1);
+
+    const second = open(file);
+    expect(second.schemaVersion).toBe(1);
+    expect(migrate(second.db)).toBe(1);
+    const versions = second.db.prepare('SELECT version FROM schema_migrations ORDER BY version').all() as Array<{
+      version: number;
+    }>;
+    expect(versions.map((row) => Number(row.version))).toEqual([1]);
+    expect(schemaVersion(second.db)).toBe(1);
+  });
+});
+
+describe('ledger issues', () => {
+  it('upserts API and identifier issues and lists them', async () => {
+    const ledger = open(await ledgerPath());
+    const apiIssue = ledger.upsertIssue({
+      projectRef: 'test/APP',
+      issueId: 42,
+      identifier: 'APP-42',
+      title: 'API issue',
+      url: 'https://example.test/APP-42',
+    });
+    expect(apiIssue.id).toBe('test/APP:42');
+    expect(apiIssue.issueId).toBe(42);
+
+    const identIssue = ledger.upsertIssue({
+      projectRef: 'test/APP',
+      issueId: null,
+      identifier: 'APP-99',
+      title: 'Manual issue',
+    });
+    expect(identIssue.id).toBe('test/APP:ident:APP-99');
+
+    const updated = ledger.upsertIssue({
+      projectRef: 'test/APP',
+      issueId: null,
+      identifier: 'APP-99',
+      branch: 'itsaplan/APP-99',
+      worktreePath: '/tmp/wt/APP-99',
+    });
+    expect(updated.branch).toBe('itsaplan/APP-99');
+    expect(updated.title).toBe('Manual issue');
+
+    const listed = ledger.listIssues({ projectRef: 'test/APP' });
+    expect(listed.map((issue) => issue.identifier).sort()).toEqual(['APP-42', 'APP-99']);
+    expect(ledger.getIssueByIdentifier('test/APP', 'APP-42')?.id).toBe('test/APP:42');
+  });
+
+  it('promotes an identifier-only issue to an API id', async () => {
+    const ledger = open(await ledgerPath());
+    ledger.upsertIssue({ projectRef: 'test/APP', issueId: null, identifier: 'APP-7', title: 'before' });
+    const promoted = ledger.upsertIssue({
+      projectRef: 'test/APP',
+      issueId: 7,
+      identifier: 'APP-7',
+      title: 'after',
+    });
+    expect(promoted.id).toBe('test/APP:7');
+    expect(promoted.title).toBe('after');
+    expect(ledger.getIssue('test/APP:ident:APP-7')).toBeNull();
+  });
+});
+
+describe('ledger runs and events', () => {
+  it('tracks the run lifecycle and filters lists', async () => {
+    const ledger = open(await ledgerPath());
+    const created = seedRun(ledger);
+    expect(created.status).toBe('pending');
+    expect(created.attempt).toBe(1);
+    expect(created.cancelRequested).toBe(false);
+
+    const running = ledger.updateRun(created.id, { status: 'running', startedAt: Date.now() })!;
+    expect(running.status).toBe('running');
+    expect(running.startedAt).not.toBeNull();
+
+    const finished = ledger.runs.finish(created.id, 'success', {
+      resultJson: JSON.stringify({ status: 'success', summary: 'done' }),
+      acpSessionId: 'session-1',
+    })!;
+    expect(finished.status).toBe('success');
+    expect(finished.endedAt).not.toBeNull();
+    expect(JSON.parse(finished.resultJson!).summary).toBe('done');
+    expect(finished.acpSessionId).toBe('session-1');
+
+    ledger.createRun({ issueRef: 'test/APP:2', source: 'queue', trigger: 'q', agent: 'codex' });
+    expect(ledger.listRuns({ status: 'success' })).toHaveLength(1);
+    expect(ledger.listRuns({ source: 'queue' })).toHaveLength(1);
+    expect(ledger.listRuns({ issueRef: 'test/APP:1' })).toHaveLength(1);
+    expect(ledger.listRuns({ limit: 1 })).toHaveLength(1);
+  });
+
+  it('marks cancellation requests', async () => {
+    const ledger = open(await ledgerPath());
+    const run = seedRun(ledger, 'run_cancel');
+    expect(ledger.markCancelRequested(run.id)).toBe(true);
+    expect(ledger.getRun(run.id)?.cancelRequested).toBe(true);
+    expect(ledger.runs.isCancelRequested(run.id)).toBe(true);
+    expect(ledger.markCancelRequested('missing')).toBe(false);
+  });
+
+  it('orders events by sequence and supports afterSeq pagination', async () => {
+    const ledger = open(await ledgerPath());
+    seedRun(ledger, 'run_events');
+    const first = ledger.appendEvent('run_events', 'message', { text: 'one' }, 1000);
+    const second = ledger.appendEvent('run_events', 'tool_call', { toolCallId: 't1' }, 1001);
+    const third = ledger.appendEvent('run_events', 'status', undefined, 1002);
+    expect(first).toBeLessThan(second);
+    expect(second).toBeLessThan(third);
+
+    const events = ledger.listEvents('run_events');
+    expect(events.map((event) => event.kind)).toEqual(['message', 'tool_call', 'status']);
+    expect(events[0]!.payload).toEqual({ text: 'one' });
+    expect(events[2]!.payload).toBeUndefined();
+    expect(ledger.listEvents('run_events', second).map((event) => event.seq)).toEqual([third]);
+    expect(ledger.events.latestSeq('run_events')).toBe(third);
+  });
+});
+
+describe('ledger leases', () => {
+  it('expires and reaps leases, then allows a new owner', async () => {
+    const ledger = open(await ledgerPath());
+    expect(ledger.acquireLease('issue:test/APP:1', 'run_a', { ttlMs: 1 })).toBe(true);
+    expect(ledger.acquireLease('issue:test/APP:1', 'run_b', { ttlMs: 60_000 })).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(ledger.reapExpiredLeases()).toBe(1);
+    expect(ledger.acquireLease('issue:test/APP:1', 'run_b', { ttlMs: 60_000 })).toBe(true);
+    expect(ledger.listLeases()).toHaveLength(1);
+  });
+
+  it('renews and releases only the owning run', async () => {
+    const ledger = open(await ledgerPath());
+    expect(ledger.acquireLease('worktree:/tmp/wt', 'run_a')).toBe(true);
+    expect(ledger.renewLease('worktree:/tmp/wt', 'run_b')).toBe(false);
+    expect(ledger.renewLease('worktree:/tmp/wt', 'run_a', { ttlMs: 5_000 })).toBe(true);
+    expect(ledger.releaseLease('worktree:/tmp/wt', 'run_b')).toBe(false);
+    expect(ledger.releaseLease('worktree:/tmp/wt', 'run_a')).toBe(true);
+    expect(ledger.listLeases()).toHaveLength(0);
+  });
+
+  it('has exactly one winner when two connections race', async () => {
+    const file = await ledgerPath();
+    const first = open(file);
+    const second = open(file);
+    expect(first.acquireLease('issue:test/APP:9', 'run_first')).toBe(true);
+    expect(second.acquireLease('issue:test/APP:9', 'run_second')).toBe(false);
+    expect(first.releaseLease('issue:test/APP:9', 'run_first')).toBe(true);
+    expect(second.acquireLease('issue:test/APP:9', 'run_second')).toBe(true);
+    expect(second.getRun('run_second')).toBeNull();
+  });
+});
+
+describe('ledger chat sessions', () => {
+  it('stores and retrieves ACP sessions per chat thread', async () => {
+    const ledger = open(await ledgerPath());
+    expect(ledger.getChatSession('thread-1')).toBeNull();
+    ledger.setChatSession('thread-1', 'session-1', 'claude');
+    expect(ledger.getChatSession('thread-1')).toBe('session-1');
+    expect(ledger.chatThreads.get('thread-1')?.agent).toBe('claude');
+    ledger.setChatSession('thread-1', 'session-2', 'codex');
+    expect(ledger.getChatSession('thread-1')).toBe('session-2');
+    expect(ledger.chatThreads.list()).toHaveLength(1);
+    expect(ledger.chatThreads.delete('thread-1')).toBe(true);
+    expect(ledger.getChatSession('thread-1')).toBeNull();
+  });
+});

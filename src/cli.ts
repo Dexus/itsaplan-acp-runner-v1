@@ -1,0 +1,269 @@
+#!/usr/bin/env node
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { loadConfigWithSource } from './config/load.js';
+import type { Config } from './config/schema.js';
+import { Ledger } from './ledger/db.js';
+import { commandHelp, findCommand, generalHelp, type CommandContext } from './commands/index.js';
+import { AppError, UsageError, toAppError, toErrorEnvelope } from './util/errors.js';
+import { createLogger } from './util/log.js';
+import { collectSecrets } from './util/redact.js';
+import { BIN_NAME, VERSION } from './version.js';
+
+export interface GlobalOptions {
+  json: boolean;
+  configPath?: string;
+  help: boolean;
+  version: boolean;
+  rest: string[];
+}
+
+export interface CliIo {
+  stdout: NodeJS.WritableStream;
+  stderr: NodeJS.WritableStream;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+}
+
+export function defaultIo(): CliIo {
+  return {
+    stdout: process.stdout,
+    stderr: process.stderr,
+    cwd: process.cwd(),
+    env: process.env,
+  };
+}
+
+function write(stream: NodeJS.WritableStream, text: string): void {
+  stream.write(text.endsWith('\n') ? text : `${text}\n`);
+}
+
+/** Pull global flags out of argv, leaving the command and its arguments. */
+export function parseGlobalArgs(argv: string[]): GlobalOptions {
+  const result: GlobalOptions = { json: false, help: false, version: false, rest: [] };
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]!;
+    if (token === '--') {
+      result.rest.push(...argv.slice(index + 1));
+      break;
+    }
+    if (token === '--json') {
+      result.json = true;
+      continue;
+    }
+    if (token === '--help' || token === '-h') {
+      result.help = true;
+      continue;
+    }
+    if (token === '--version' || token === '-V') {
+      result.version = true;
+      continue;
+    }
+    if (token === '--config') {
+      const value = argv[index + 1];
+      if (value === undefined) throw new UsageError('--config requires a path');
+      result.configPath = value;
+      index += 1;
+      continue;
+    }
+    if (token.startsWith('--config=')) {
+      const value = token.slice('--config='.length);
+      if (value.length === 0) throw new UsageError('--config requires a path');
+      result.configPath = value;
+      continue;
+    }
+    result.rest.push(token);
+  }
+  return result;
+}
+
+function configSecrets(config: Config): string[] {
+  const secrets: string[] = [];
+  for (const instance of config.instances) {
+    for (const value of Object.values(instance.apiKeys)) {
+      if (typeof value === 'string' && value.length > 0) secrets.push(value);
+    }
+    for (const value of Object.values(instance.agent.env)) {
+      if (typeof value === 'string' && value.length > 0) secrets.push(value);
+    }
+  }
+  return [...new Set(secrets)];
+}
+
+interface LoadedContext {
+  context: CommandContext;
+  close: () => void;
+}
+
+async function buildContext(
+  commandName: string,
+  globals: GlobalOptions,
+  io: CliIo,
+  requiresConfig: boolean,
+  optionalConfig: boolean,
+): Promise<LoadedContext> {
+  let config: Config | null = null;
+  let configPath: string | null = globals.configPath ? path.resolve(io.cwd, globals.configPath) : null;
+
+  if (requiresConfig) {
+    try {
+      const loaded = await loadConfigWithSource(globals.configPath, { cwd: io.cwd, env: io.env });
+      config = loaded.config;
+      configPath = loaded.path;
+    } catch (error) {
+      if (!optionalConfig) throw error;
+      config = null;
+    }
+  }
+
+  const secrets = config ? configSecrets(config) : [];
+  const logger = createLogger({
+    level: config?.logLevel ?? 'info',
+    secrets,
+    stream: io.stderr,
+  });
+
+  let ledger: Ledger | null = null;
+  if (config && commandName !== 'doctor' && commandName !== 'init') {
+    ledger = new Ledger(path.join(config.stateDir, 'ledger.db'));
+  }
+
+  return {
+    context: {
+      config,
+      configPath,
+      logger,
+      ledger,
+      json: globals.json,
+      cwd: io.cwd,
+      stdout: io.stdout,
+      stderr: io.stderr,
+      env: io.env,
+    },
+    close: () => ledger?.close(),
+  };
+}
+
+function fail(error: unknown, json: boolean, io: CliIo): number {
+  const appError = toAppError(error);
+  if (json) {
+    write(io.stdout, JSON.stringify(toErrorEnvelope(appError), null, 2));
+  } else {
+    write(io.stderr, `error: ${appError.message}`);
+    const details = appError.details;
+    if (details && typeof details === 'object' && 'path' in details) {
+      const detailPath = String((details as { path?: unknown }).path ?? '');
+      if (detailPath.length > 0 && !appError.message.includes(detailPath)) {
+        write(io.stderr, `  path: ${detailPath}`);
+      }
+    }
+  }
+  return appError.exitCode;
+}
+
+/**
+ * CLI entry point. Returns the exit code instead of calling process.exit so
+ * tests can invoke it with captured streams.
+ */
+export async function main(argv: string[] = process.argv.slice(2), io: CliIo = defaultIo()): Promise<number> {
+  let globals: GlobalOptions;
+  try {
+    globals = parseGlobalArgs(argv);
+  } catch (error) {
+    return fail(error, false, io);
+  }
+
+  if (globals.version) {
+    write(io.stdout, `${BIN_NAME} ${VERSION}`);
+    return 0;
+  }
+
+  const commandName = globals.rest[0];
+  if (!commandName) {
+    write(io.stdout, generalHelp());
+    return 0;
+  }
+
+  const command = findCommand(commandName);
+  if (!command) {
+    const error = new UsageError(`unknown command "${commandName}" (run "${BIN_NAME} --help")`, {
+      command: commandName,
+    });
+    return fail(error, globals.json, io);
+  }
+
+  if (globals.help) {
+    write(io.stdout, commandHelp(command));
+    return 0;
+  }
+
+  const args = globals.rest.slice(1);
+  let loaded: LoadedContext;
+  try {
+    loaded = await buildContext(
+      command.name,
+      globals,
+      io,
+      command.requiresConfig !== false,
+      command.optionalConfig === true,
+    );
+  } catch (error) {
+    return fail(error, globals.json, io);
+  }
+
+  try {
+    const result = await command.run(args, loaded.context);
+    if (globals.json) {
+      if (result.success === false) {
+        write(
+          io.stdout,
+          JSON.stringify(
+            {
+              ok: false,
+              error: {
+                code: 'check_failed',
+                message: `${command.name} found failing checks`,
+                details: result.result,
+              },
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        write(io.stdout, JSON.stringify({ ok: true, result: result.result ?? null }, null, 2));
+      }
+    } else if (result.output !== undefined) {
+      write(io.stdout, result.output);
+    }
+    return result.exitCode ?? 0;
+  } catch (error) {
+    return fail(error, globals.json, io);
+  } finally {
+    loaded.close();
+  }
+}
+
+function isEntryPoint(): boolean {
+  const meta = import.meta as ImportMeta & { main?: boolean };
+  if (meta.main === true) return true;
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return path.resolve(entry) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  main()
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((error: unknown) => {
+      const appError = error instanceof AppError ? error : toAppError(error);
+      process.stderr.write(`error: ${appError.message}\n`);
+      process.exitCode = appError.exitCode;
+    });
+}
