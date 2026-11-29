@@ -37,19 +37,12 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2.2.0
         with:
-          bun-version: latest
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
+          bun-version: 1.4.5
 
       # bun build resolves @agentclientprotocol/sdk from node_modules; without
       # an install the compile fails with "Could not resolve".
-      - name: Enable corepack / pnpm
-        run: corepack enable && pnpm --version
-
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: bun ci
 
       - name: Compile single-file binary
         run: |
@@ -72,7 +65,7 @@ jobs:
           code=$?
           set -e
           cat doctor.json
-          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "ok" in d and isinstance(d["ok"], bool)' doctor.json
+          bun -e 'const d = await Bun.file(process.argv[1]).json(); if (!("ok" in d) || typeof d.ok !== "boolean") process.exit(1)' doctor.json
           test $code -eq 1 || test $code -eq 0
 
       - name: Upload binary
@@ -94,24 +87,17 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2.2.0
         with:
-          bun-version: latest
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
+          bun-version: 1.4.5
 
       # The smoke script compiles with bun, which resolves
       # @agentclientprotocol/sdk from node_modules.
-      - name: Enable corepack / pnpm
-        run: corepack enable && pnpm --version
-
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: bun ci
 
       # Compiles the host binary and smokes --help, doctor --json with a temp
       # config, branch in a temp repo, and the no-config envelope.
       - name: Full host smoke
-        run: node scripts/smoke-bun.mjs
+        run: bun scripts/smoke-bun.ts
 
       - name: Upload host binary
         uses: actions/upload-artifact@v7

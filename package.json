@@ -19,7 +19,7 @@
     "CHANGELOG.md"
   ],
   "engines": {
-    "node": ">=24"
+    "bun": ">=1.4.0"
   },
   "license": "MIT",
   "repository": {
@@ -38,19 +38,17 @@
     "worktree"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "bun scripts/build.ts",
     "test": "bun test --parallel --timeout 60000",
     "typecheck": "bun check",
     "build:bun": "bun build --compile --minify src/cli.ts --outfile dist/itsaplan-acp",
-    "build:bun:all": "node scripts/build-bun-all.mjs",
-    "smoke:bun": "node scripts/smoke-bun.mjs"
+    "build:bun:all": "bun scripts/build-bun-all.ts",
+    "smoke:bun": "bun scripts/smoke-bun.ts"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.12.0"
   },
   "devDependencies": {
-    "@types/bun": "1.4.5",
-    "typescript": "^5.9.3"
-  },
-  "packageManager": "pnpm@10.18.0"
+    "@types/bun": "1.4.5"
+  }
 }

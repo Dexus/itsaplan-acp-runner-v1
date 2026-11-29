@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Cross-compile the single-file Bun binary for every supported target.
  * Output: dist/bin/<os>-<arch>/itsaplan-acp[.exe]
@@ -7,7 +7,6 @@
  * are not committed (dist/ is ignored).
  */
 import { mkdirSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 
 const targets = [
@@ -25,12 +24,11 @@ for (const target of targets) {
   mkdirSync(outDir, { recursive: true });
   const outfile = path.join(outDir, target.os === 'windows' ? 'itsaplan-acp.exe' : 'itsaplan-acp');
   process.stdout.write(`\n==> building ${label} -> ${outfile}\n`);
-  const result = spawnSync(
-    'bun',
-    ['build', '--compile', '--minify', 'src/cli.ts', `--target=bun-${label}`, '--outfile', outfile],
-    { stdio: 'inherit' },
+  const result = Bun.spawnSync(
+    ['bun', 'build', '--compile', '--minify', 'src/cli.ts', `--target=bun-${label}`, '--outfile', outfile],
+    { stdio: ['inherit', 'inherit', 'inherit'] },
   );
-  if (result.status !== 0) {
+  if (result.exitCode !== 0) {
     failed = true;
     process.stderr.write(`build failed for ${label}\n`);
   }

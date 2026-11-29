@@ -9,25 +9,18 @@ permissions:
   contents: read
 
 jobs:
-  node:
-    name: node 24 — typecheck, test, build
+  bun:
+    name: bun 1.4.5 — typecheck, test, build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
-      - name: Enable corepack / pnpm
-        run: corepack enable && pnpm --version
 
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
 
       - name: Install
-        run: pnpm install --frozen-lockfile
+        run: bun ci
 
       - name: Typecheck
         run: bun run typecheck
@@ -36,52 +29,41 @@ jobs:
         run: bun run test
 
       - name: Build
-        run: pnpm build
+        run: bun run build
 
-      - name: CLI smoke (node dist)
+      # dist/cli.js is the npm package's bin. Its shebang launches it through
+      # Bun, so run it directly once and through bun for the rest.
+      - name: Bundle smoke
         run: |
-          node dist/cli.js --version
-          node dist/cli.js --help >/dev/null
+          "$GITHUB_WORKSPACE/dist/cli.js" --version
+          bun dist/cli.js --version
+          bun dist/cli.js --help >/dev/null
           tmp=$(mktemp -d)
           cd "$tmp"
-          node "$GITHUB_WORKSPACE/dist/cli.js" init
+          bun "$GITHUB_WORKSPACE/dist/cli.js" init
           set +e
-          node "$GITHUB_WORKSPACE/dist/cli.js" doctor --json > doctor.json
+          bun "$GITHUB_WORKSPACE/dist/cli.js" doctor --json > doctor.json
           code=$?
           set -e
           cat doctor.json
           # Checks may fail (no repo, no server); the envelope must be valid JSON.
-          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert "ok" in d and isinstance(d["ok"], bool)' doctor.json
+          bun -e 'const d = await Bun.file(process.argv[1]).json(); if (!("ok" in d) || typeof d.ok !== "boolean") process.exit(1)' doctor.json
           test $code -eq 1 || test $code -eq 0
 
       - name: Package contents check
-        run: npm pack --dry-run
-
-  pack:
-    name: npm pack includes dist, schema, docs; no tests or state
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
-      - name: Enable corepack / pnpm
-        run: corepack enable
-
-      - name: Install and build
-        run: pnpm install --frozen-lockfile && pnpm build
-
-      - name: npm pack --dry-run
         run: |
-          npm pack --dry-run > pack.txt 2>&1
+          bun pm pack --dry-run > pack.txt 2>&1
           cat pack.txt
-          # -F: literal match. Unescaped, 'ledger.db' would regex-match the
-          # compiled 'dist/ledger/db.js' module path via the wildcard dot.
+          # -F: literal match (unescaped, the dot in 'ledger.db' would match any character).
           for expect in 'dist/cli.js' 'schema/itsaplan-acp.schema.json' 'docs/security.md' 'README.md' 'CHANGELOG.md' 'LICENSE'; do
             grep -qF "$expect" pack.txt || { echo "package is missing $expect"; exit 1; }
           done
           for reject in 'test/' 'node_modules' 'ledger.db' 'runner.log' 'dist/bin'; do
             if grep -qF "$reject" pack.txt; then echo "package must not include $reject"; exit 1; fi
           done
+
+      # The CLI needs Bun only: rerun the chain with Node off PATH.
+      - name: Node-free
+        run: |
+          BUN_BIN="$(dirname "$(command -v bun)")"
+          env PATH="$BUN_BIN:/usr/bin:/bin" bash -euo pipefail -c 'command -v node >/dev/null && { echo "node is still on PATH"; exit 1; }; bun ci && bun run typecheck && bun run test && bun run build && bun run smoke:bun'

@@ -1,0 +1,36 @@
+#!/usr/bin/env bun
+/**
+ * Bundle src/cli.ts into dist/cli.js: the npm package's bin, launched by Bun
+ * through its shebang. Nothing imports the package as a library, so the
+ * bundle ships without .d.ts files.
+ */
+import { chmodSync } from 'node:fs';
+import path from 'node:path';
+
+// Absolute paths keep the output in <repo>/dist whatever the cwd is.
+const root = path.resolve(import.meta.dir, '..');
+const outdir = path.join(root, 'dist');
+const outfile = path.join(outdir, 'cli.js');
+
+// throw: false hands a failed bundle back as { success: false, logs }.
+const bundle = await Bun.build({
+  entrypoints: [path.join(root, 'src/cli.ts')],
+  outdir,
+  target: 'bun',
+  sourcemap: 'linked',
+  throw: false,
+});
+
+if (!bundle.success) {
+  for (const log of bundle.logs) console.error(log);
+  process.exit(1);
+}
+
+// bun build writes `#!/usr/bin/env node` on line 1, before `// @bun`; the bin runs under Bun only.
+const code = await Bun.file(outfile).text();
+if (!code.startsWith('#!')) {
+  console.error(`${outfile}: line 1 is not a shebang, found "${code.split('\n', 1)[0] ?? ''}"`);
+  process.exit(1);
+}
+await Bun.write(outfile, code.replace(/^#!.*\n/, '#!/usr/bin/env bun\n'));
+chmodSync(outfile, 0o755);

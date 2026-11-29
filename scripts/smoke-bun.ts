@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Compile the host Bun binary and smoke it:
  *   1. `--help`
@@ -7,33 +7,39 @@
  *   3. `branch` in a temp repo (worktree creation through the compiled binary)
  * A fourth check runs `doctor --json` with NO config to verify the envelope.
  */
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-function run(command, args, options = {}) {
-  return spawnSync(command, args, {
-    encoding: 'utf8',
+const decoder = new TextDecoder();
+
+// Bun.spawnSync always returns Buffers; decode them so callers keep working with strings.
+function run(
+  command: string,
+  args: string[],
+  options: { cwd?: string; env?: Record<string, string | undefined> } = {},
+) {
+  const result = Bun.spawnSync([command, ...args], {
     env: { ...process.env, NO_COLOR: '1', ...options.env },
     cwd: options.cwd,
   });
+  return { ...result, stdout: decoder.decode(result.stdout), stderr: decoder.decode(result.stderr) };
 }
 
-function fail(step, detail) {
+function fail(step: string, detail: string): never {
   process.stderr.write(detail || `${step} failed\n`);
   process.exit(1);
 }
 
 const build = run('bun', ['build', '--compile', '--minify', 'src/cli.ts', '--outfile', 'dist/itsaplan-acp']);
-if (build.status !== 0) {
+if (build.exitCode !== 0) {
   fail('bun build', build.stderr || build.stdout);
 }
 const binary = path.resolve('dist', process.platform === 'win32' ? 'itsaplan-acp.exe' : 'itsaplan-acp');
 
 // 1. --help
 const help = run(binary, ['--help']);
-if (help.status !== 0 || !help.stdout.includes('itsaplan-acp')) {
+if (help.exitCode !== 0 || !help.stdout.includes('itsaplan-acp')) {
   fail('--help', help.stderr || help.stdout);
 }
 process.stdout.write('compiled --help ok\n');
@@ -43,14 +49,14 @@ const tmp = mkdtempSync(path.join(os.tmpdir(), 'itsaplan-bun-smoke-'));
 try {
   const repo = path.join(tmp, 'repo');
   mkdirSync(repo, { recursive: true });
-  writeFileSync(path.join(repo, 'README.md'), '# smoke\n');
+  await Bun.write(path.join(repo, 'README.md'), '# smoke\n');
   const seeded = run('git', ['-c', 'init.defaultBranch=main', 'init', repo]);
-  if (seeded.status !== 0) fail('git init', seeded.stderr);
+  if (seeded.exitCode !== 0) fail('git init', seeded.stderr);
   const add = run('git', ['add', '.'], { cwd: repo });
   const commit = run('git', ['-c', 'user.name=smoke', '-c', 'user.email=smoke@example.com', 'commit', '-m', 'init'], {
     cwd: repo,
   });
-  if (add.status !== 0 || commit.status !== 0) fail('git commit', commit.stderr);
+  if (add.exitCode !== 0 || commit.exitCode !== 0) fail('git commit', commit.stderr);
 
   const stateDir = path.join(tmp, 'state');
   const worktrees = path.join(tmp, 'worktrees');
@@ -85,7 +91,7 @@ try {
     ],
   };
   const configPath = path.join(tmp, 'itsaplan-acp.json');
-  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+  await Bun.write(configPath, `${JSON.stringify(config, null, 2)}\n`);
 
   const doctor = run(binary, ['doctor', '--json', '--config', configPath]);
   if (!doctor.stdout.trim().startsWith('{')) {
@@ -101,11 +107,11 @@ try {
   if (!Array.isArray(checks)) {
     fail('doctor --json (config)', 'checks array missing from the envelope');
   }
-  process.stdout.write(`compiled doctor --json (temp config) ok (exit ${doctor.status ?? 0})\n`);
+  process.stdout.write(`compiled doctor --json (temp config) ok (exit ${doctor.exitCode})\n`);
 
   // 3. branch in a temp repo.
   const branch = run(binary, ['branch', 'APP-1', '--config', configPath]);
-  if (branch.status !== 0 || !branch.stdout.includes('itsaplan/APP-1')) {
+  if (branch.exitCode !== 0 || !branch.stdout.includes('itsaplan/APP-1')) {
     fail('branch', branch.stderr || branch.stdout);
   }
   process.stdout.write('compiled branch (temp repo) ok\n');
@@ -127,4 +133,4 @@ const noConfigEnvelope = JSON.parse(doctorNoConfig.stdout);
 if (!noConfigEnvelope || typeof noConfigEnvelope !== 'object' || !('ok' in noConfigEnvelope)) {
   fail('doctor --json (no config)', 'unexpected envelope shape');
 }
-process.stdout.write(`compiled doctor --json (no config) ok (exit ${doctorNoConfig.status ?? 0})\n`);
+process.stdout.write(`compiled doctor --json (no config) ok (exit ${doctorNoConfig.exitCode})\n`);
