@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ItsaplanApiError, TrackerClient } from '../../src/tracker/client.js';
+import { ItsaplanApiError, TrackerClient, meUser } from '../../src/tracker/client.js';
 
 interface Call {
   url: string;
@@ -146,5 +146,15 @@ describe('TrackerClient', () => {
     const promise = client.me({ signal: controller.signal });
     controller.abort();
     await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+  });
+});
+
+describe('meUser', () => {
+  it('unwraps editions that answer /me as {authenticated, user}', () => {
+    const wrapped = { authenticated: true, user: { id: 'u-1', name: 'acp-smoke' } };
+    expect(meUser(wrapped)).toEqual({ id: 'u-1', name: 'acp-smoke' });
+    const flat = { id: 'u-2', name: 'ACME-SMOKE' };
+    expect(meUser(flat)).toBe(flat);
+    expect(meUser({ user: null })).toEqual({ user: null });
   });
 });

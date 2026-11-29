@@ -91,8 +91,13 @@ function configSecrets(config: Config): string[] {
     for (const value of Object.values(instance.apiKeys)) {
       if (typeof value === 'string' && value.length > 0) secrets.push(value);
     }
-    for (const value of Object.values(instance.agent.env)) {
-      if (typeof value === 'string' && value.length > 0) secrets.push(value);
+    for (const agent of instance.agents) {
+      for (const value of Object.values(agent.apiKeys)) {
+        if (typeof value === 'string' && value.length > 0) secrets.push(value);
+      }
+      for (const value of Object.values(agent.env)) {
+        if (typeof value === 'string' && value.length > 0) secrets.push(value);
+      }
     }
   }
   return [...new Set(secrets)];

@@ -6,6 +6,7 @@ import { main, type CliIo } from '../../src/cli.js';
 import { TrackerClient } from '../../src/tracker/client.js';
 import { buildTestConfig, makeTempDir, writeJsonFile, type TestConfigOptions } from '../fixtures/tmp-repo.js';
 import { startFakeServer, type FakeColumn, type FakeItsaplanServer } from '../board/server.js';
+import { FakeItsaplanServer as E2eFakeItsaplanServer } from '../e2e/server.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 const servers: FakeItsaplanServer[] = [];
@@ -179,5 +180,54 @@ describe('doctor hardening checks', () => {
     const cleanEnvelope = await runDoctor(cleanConfig);
     const cleanCheck = checksOf(cleanEnvelope).find((check) => check.name === 'board-machines:test');
     expect(cleanCheck?.status).toBe('pass');
+  });
+
+  it('runs one /me check per agent key and names the resolved user', async () => {
+    // The e2e fake server resolves /me per api key, like real external keys.
+    const server = new E2eFakeItsaplanServer();
+    await server.start();
+    server.meByKey.set('q-a', { id: 'user-a', name: 'Agent A' });
+    server.meByKey.set('q-b', { id: 'user-b', name: 'Agent B' });
+
+    const dir = await tempDir();
+    const raw = buildTestConfig({
+      stateDir: path.join(dir, 'state'),
+      repo: path.join(dir, 'repo'),
+      url: server.baseUrl,
+    });
+    const instance = (raw['instances'] as Array<Record<string, unknown>>)[0]!;
+    delete instance['agent'];
+    instance['apiKeys'] = { board: 'board-key' };
+    instance['agents'] = [
+      { name: 'claude-primary', preset: 'claude', apiKeys: { queue: 'q-a', chat: 'c-a' } },
+      { name: 'codex-reviewer', preset: 'codex', apiKeys: { queue: 'q-b' } },
+    ];
+    instance['intake'] = {
+      queue: { enabled: true, concurrency: 1 },
+      board: { enabled: false, columns: [], labels: [], intervalMs: 30_000 },
+      chat: { enabled: false },
+    };
+    const configPath = path.join(dir, 'itsaplan-acp.json');
+    await writeJsonFile(configPath, raw);
+
+    try {
+      const envelope = await runDoctor(configPath);
+      const checks = checksOf(envelope);
+      const queueA = checks.find((check) => check.name === 'api:test:claude-primary:queue');
+      expect(queueA?.status).toBe('pass');
+      expect(queueA?.detail).toContain('Agent A');
+      expect(queueA?.detail).toContain('user-a');
+      const chatA = checks.find((check) => check.name === 'api:test:claude-primary:chat');
+      expect(chatA?.status).toBe('pass');
+      const queueB = checks.find((check) => check.name === 'api:test:codex-reviewer:queue');
+      expect(queueB?.status).toBe('pass');
+      expect(queueB?.detail).toContain('user-b');
+      // The codex agent has no chat key: no check for it.
+      expect(checks.find((check) => check.name === 'api:test:codex-reviewer:chat')).toBeUndefined();
+      // The instance-level board key keeps its own check.
+      expect(checks.find((check) => check.name === 'api:test:board')?.status).toBe('pass');
+    } finally {
+      await server.stop();
+    }
   });
 });

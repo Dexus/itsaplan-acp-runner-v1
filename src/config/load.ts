@@ -19,6 +19,7 @@ import {
   expandHome,
   isHttpUrl,
   type AgentConfig,
+  type AgentEntryConfig,
   type AgentPreset,
   type ApiKeysConfig,
   type BoardIntakeConfig,
@@ -223,6 +224,22 @@ function parseApiKeys(value: unknown, jsonPath: string): ApiKeysConfig {
   return result;
 }
 
+/** Agent-scoped keys: absent `apiKeys` inherits everything, an empty object is an error. */
+function parseAgentApiKeys(value: unknown, jsonPath: string): ApiKeysConfig {
+  if (value === undefined) return {};
+  return parseApiKeys(value, jsonPath);
+}
+
+/** Entry keys resolved over the instance-level keys (the entry wins per channel). */
+function mergeApiKeys(instanceKeys: ApiKeysConfig, agentKeys: ApiKeysConfig): ApiKeysConfig {
+  const merged: ApiKeysConfig = { ...instanceKeys };
+  for (const key of ['queue', 'board', 'chat'] as const) {
+    const entry = agentKeys[key];
+    if (entry !== undefined) merged[key] = entry;
+  }
+  return merged;
+}
+
 function parseIntake(value: unknown, jsonPath: string): IntakeConfig {
   const defaults = defaultIntake();
   const object = optionalObject(value, jsonPath);
@@ -260,6 +277,12 @@ function parseIntake(value: unknown, jsonPath: string): IntakeConfig {
       fail(`${jsonPath}.board.assignee`, 'must not be empty');
     }
     board.assignee = assignee;
+  }
+  if (boardObject.anyAssignee !== undefined) {
+    if (typeof boardObject.anyAssignee !== 'boolean') {
+      fail(`${jsonPath}.board.anyAssignee`, 'must be a boolean');
+    }
+    board.anyAssignee = boardObject.anyAssignee;
   }
 
   const chatObject = optionalObject(object.chat, `${jsonPath}.chat`) ?? {};
@@ -372,6 +395,44 @@ function parseReporting(value: unknown, jsonPath: string): ReportingConfig {
   };
 }
 
+/** Agent-config portion of an entry (no name/keys); the derived `agent` view. */
+function agentConfigOf(entry: AgentEntryConfig): AgentConfig {
+  const config: AgentConfig = {
+    preset: entry.preset,
+    command: entry.command,
+    args: entry.args,
+    model: entry.model,
+    effort: entry.effort,
+    env: entry.env,
+  };
+  if (entry.orcaAgent !== undefined) config.orcaAgent = entry.orcaAgent;
+  return config;
+}
+
+/**
+ * Parse one `agents` entry: the shared agent fields plus a unique `name`,
+ * optional own `apiKeys`, and an optional `concurrency`. Keys are resolved
+ * over the instance-level keys (the entry wins per channel).
+ */
+function parseAgentEntry(
+  value: unknown,
+  jsonPath: string,
+  instanceKeys: ApiKeysConfig,
+): AgentEntryConfig {
+  const object = requiredObject(value, jsonPath);
+  const name = requiredString(object, 'name', `${jsonPath}.name`);
+  if (!INSTANCE_NAME.test(name)) {
+    fail(`${jsonPath}.name`, 'must match [A-Za-z0-9][A-Za-z0-9._-]*');
+  }
+  const config = parseAgent(object, jsonPath);
+  const apiKeys = mergeApiKeys(instanceKeys, parseAgentApiKeys(object.apiKeys, `${jsonPath}.apiKeys`));
+  const concurrency = optionalPositiveInteger(object, 'concurrency', `${jsonPath}.concurrency`, Number.NaN);
+  const entry: AgentEntryConfig = { name, ...config, apiKeys };
+  // `optionalPositiveInteger` falls back on `undefined` only; NaN marks "absent".
+  if (!Number.isNaN(concurrency)) entry.concurrency = concurrency;
+  return entry;
+}
+
 function parseInstance(value: unknown, index: number, home: string): InstanceConfig {
   const jsonPath = `instances[${index}]`;
   const object = requiredObject(value, jsonPath);
@@ -386,9 +447,58 @@ function parseInstance(value: unknown, index: number, home: string): InstanceCon
 
   const project = requiredString(object, 'project', `${jsonPath}.project`);
   const repo = expandHome(requiredString(object, 'repo', `${jsonPath}.repo`), home);
-
-  const apiKeys = parseApiKeys(object.apiKeys, `${jsonPath}.apiKeys`);
   const machine = optionalNullableString(object, 'machine', `${jsonPath}.machine`);
+
+  // Agents: an explicit `agents` array, or the single-agent shorthand
+  // (`agent` + required instance-level `apiKeys`) as a one-entry list.
+  const hasExplicitAgents = object.agents !== undefined;
+  if (hasExplicitAgents && object.agent !== undefined) {
+    fail(`${jsonPath}.agent`, 'conflicts with "agents"; configure one or the other');
+  }
+
+  let apiKeys: ApiKeysConfig;
+  let agents: AgentEntryConfig[];
+  if (hasExplicitAgents) {
+    if (!Array.isArray(object.agents)) fail(`${jsonPath}.agents`, 'must be an array');
+    if (object.agents.length === 0) fail(`${jsonPath}.agents`, 'must contain at least one agent');
+    // Instance-level keys are optional in multi-agent configs; each entry
+    // brings its own and inherits whatever channels are set here.
+    apiKeys = object.apiKeys === undefined ? {} : parseApiKeys(object.apiKeys, `${jsonPath}.apiKeys`);
+    agents = object.agents.map((entry, agentIndex) =>
+      parseAgentEntry(entry, `${jsonPath}.agents[${agentIndex}]`, apiKeys),
+    );
+  } else {
+    apiKeys = parseApiKeys(object.apiKeys, `${jsonPath}.apiKeys`);
+    const shorthand = parseAgent(object.agent, `${jsonPath}.agent`);
+    // The shorthand agent is named after its preset, matching the agent name
+    // recorded on runs by earlier versions.
+    agents = [{ name: shorthand.preset, ...shorthand, apiKeys: { ...apiKeys } }];
+  }
+
+  const seenAgents = new Set<string>();
+  agents.forEach((agent, agentIndex) => {
+    if (seenAgents.has(agent.name)) {
+      const path = hasExplicitAgents
+        ? `${jsonPath}.agents[${agentIndex}].name`
+        : `${jsonPath}.agent.preset`;
+      fail(path, `duplicate agent name "${agent.name}"`);
+    }
+    seenAgents.add(agent.name);
+  });
+
+  const intake = parseIntake(object.intake, `${jsonPath}.intake`);
+  if (hasExplicitAgents && intake.queue.enabled) {
+    // Shorthand configs keep the historical behavior: the per-channel key
+    // check happens when the scheduler builds the intake loops.
+    agents.forEach((agent, agentIndex) => {
+      if (agent.apiKeys.queue === undefined) {
+        fail(
+          `${jsonPath}.agents[${agentIndex}].apiKeys.queue`,
+          'is required when intake.queue.enabled is true (set it in the agent entry or the instance apiKeys)',
+        );
+      }
+    });
+  }
 
   return {
     name,
@@ -397,8 +507,9 @@ function parseInstance(value: unknown, index: number, home: string): InstanceCon
     repo,
     apiKeys,
     ...(machine === undefined ? {} : { machine }),
-    intake: parseIntake(object.intake, `${jsonPath}.intake`),
-    agent: parseAgent(object.agent, `${jsonPath}.agent`),
+    intake,
+    agents,
+    agent: agentConfigOf(agents[0]!),
     workspace: parseWorkspace(object.workspace, `${jsonPath}.workspace`, home),
     execution: parseExecution(object.execution, `${jsonPath}.execution`),
     permissions: parsePermissions(object.permissions, `${jsonPath}.permissions`),
@@ -494,23 +605,31 @@ export function configTemplate(): string {
         url: 'https://itsaplan.example.com',
         project: 'APP',
         repo: '~/src/app',
-        apiKeys: {
-          queue: '${ITSAPLAN_QUEUE_KEY}',
-          board: '${ITSAPLAN_API_KEY}',
-          chat: '${ITSAPLAN_API_KEY}',
-        },
+        agents: [
+          {
+            // The agent's name is recorded on every run, comment, and worklog.
+            name: 'claude',
+            preset: 'claude',
+            command: null,
+            args: [],
+            model: null,
+            effort: null,
+            env: {},
+            // Per-agent keys: each queue key claims only the runs delegated
+            // to that agent. Add more entries to run more agents.
+            apiKeys: {
+              queue: '${ITSAPLAN_QUEUE_KEY}',
+              chat: '${ITSAPLAN_API_KEY}',
+            },
+          },
+        ],
         intake: {
           queue: { enabled: true, concurrency: DEFAULT_CONCURRENCY },
-          board: { enabled: true, columns: ['To Do'], labels: ['agent'], intervalMs: DEFAULT_BOARD_INTERVAL_MS },
+          // Board intake is off by default: agents work only on what the
+          // server delegates to them. Set enabled: true to also scan the
+          // board (issues assigned or delegated to a configured agent).
+          board: { enabled: false, columns: [], labels: [], intervalMs: DEFAULT_BOARD_INTERVAL_MS },
           chat: { enabled: true },
-        },
-        agent: {
-          preset: 'claude',
-          command: null,
-          args: [],
-          model: null,
-          effort: null,
-          env: {},
         },
         workspace: {
           provider: 'git',

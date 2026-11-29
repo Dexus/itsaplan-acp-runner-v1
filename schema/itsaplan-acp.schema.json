@@ -28,7 +28,8 @@
     "instance": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "url", "project", "repo", "apiKeys"],
+      "required": ["name", "url", "project", "repo"],
+      "anyOf": [{ "required": ["apiKeys"] }, { "required": ["agents"] }],
       "properties": {
         "name": {
           "type": "string",
@@ -49,13 +50,71 @@
           "type": ["string", "null"],
           "description": "Machine label included in logs, comments, and queue output. Defaults to the hostname."
         },
-        "apiKeys": { "$ref": "#/definitions/apiKeys" },
+        "apiKeys": {
+          "$ref": "#/definitions/apiKeys",
+          "description": "Instance-level keys. With an explicit agents array these are the board key and the fallback channels; the single-agent shorthand requires them."
+        },
+        "agents": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/definitions/agentEntry" },
+          "description": "Delegable agents: one queue loop (and chat loop, when keyed) per entry, each claiming with its own key. Mutually exclusive with agent."
+        },
         "intake": { "$ref": "#/definitions/intake" },
-        "agent": { "$ref": "#/definitions/agent" },
+        "agent": {
+          "$ref": "#/definitions/agent",
+          "description": "Single-agent shorthand; exactly a one-entry agents list named after the preset. Mutually exclusive with agents."
+        },
         "workspace": { "$ref": "#/definitions/workspace" },
         "execution": { "$ref": "#/definitions/execution" },
         "permissions": { "$ref": "#/definitions/permissions" },
         "reporting": { "$ref": "#/definitions/reporting" }
+      }
+    },
+    "agentEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "description": "Unique per instance; recorded on every run, comment, and worklog this agent executes."
+        },
+        "preset": {
+          "type": "string",
+          "enum": ["claude", "codex", "opencode", "custom"],
+          "default": "claude"
+        },
+        "command": {
+          "type": ["string", "null"],
+          "description": "Required when preset is custom; overrides the preset lookup otherwise."
+        },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "model": { "type": ["string", "null"] },
+        "effort": { "type": ["string", "null"] },
+        "orcaAgent": { "type": ["string", "null"] },
+        "concurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Per-agent queue concurrency; default is intake.queue.concurrency (1)."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Extra environment for this agent's process. Values are treated as secrets."
+        },
+        "apiKeys": {
+          "type": "object",
+          "additionalProperties": false,
+          "anyOf": [{ "required": ["queue"] }, { "required": ["board"] }, { "required": ["chat"] }],
+          "description": "Agent-scoped keys: the queue key claims only the runs delegated to this agent; chat enables this agent's chat loop. Missing channels fall back to the instance apiKeys.",
+          "properties": {
+            "queue": { "type": "string" },
+            "board": { "type": "string" },
+            "chat": { "type": "string" }
+          }
+        }
       }
     },
     "apiKeys": {
@@ -89,11 +148,15 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "enabled": { "type": "boolean", "default": true },
+            "enabled": {
+              "type": "boolean",
+              "default": false,
+              "description": "Board scanning is off by default: agents work only on what the server delegates to them. Set true to also scan the board."
+            },
             "columns": {
               "type": "array",
               "items": { "type": "string" },
-              "description": "Column names whose issues are eligible. Unknown names are a config error."
+              "description": "Column names whose issues are eligible. Unknown names are a config error. With delegation-first (no anyAssignee), empty means every column."
             },
             "labels": {
               "type": "array",
@@ -104,6 +167,11 @@
             "assignee": {
               "type": ["string", "integer", "null"],
               "description": "Optional assignee/delegate filter (id or name)."
+            },
+            "anyAssignee": {
+              "type": "boolean",
+              "default": false,
+              "description": "Escape hatch from delegation-first: true drops the require-assigned-or-delegated-to-a-configured-agent filter and restores the pre-delegation board behavior."
             }
           }
         },

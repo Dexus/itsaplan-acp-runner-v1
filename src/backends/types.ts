@@ -32,6 +32,12 @@ export interface RunTask {
   trigger: string;
   attempt?: number;
   /**
+   * Agent entry name that executes this task. The board intake sets it when
+   * the claim maps an issue to a configured agent; queue and chat loops
+   * already know their agent from the loop they run in.
+   */
+  agent?: string;
+  /**
    * Queue runs only: the claimed run asked for AG-UI trace events
    * (`traceEvents` on the claim response). Progress events are streamed to
    * `POST /agent-runs/{id}/events` only when this is true.

@@ -243,6 +243,14 @@ export interface BoardScannerOptions {
   /** Fallback list page size; defaults to `BOARD_FALLBACK_LIMIT`. */
   fallbackLimit?: number;
   signal?: AbortSignal;
+  /**
+   * Live agent user ids (delegation-first). When provided and
+   * `board.anyAssignee` is not true, a row is eligible only when its
+   * assignee/delegate matches one of these ids, and empty configured columns
+   * mean "every column" instead of "nothing". When omitted, the scanner
+   * keeps the pre-delegation behavior.
+   */
+  agentUserIds?: () => ReadonlySet<string>;
 }
 
 export class BoardScanner {
@@ -252,6 +260,7 @@ export class BoardScanner {
   private readonly logger?: Logger;
   private readonly fallbackLimit: number;
   private readonly baseSignal?: AbortSignal;
+  private readonly agentUserIds?: () => ReadonlySet<string>;
 
   constructor(options: BoardScannerOptions) {
     this.client = options.client;
@@ -260,6 +269,7 @@ export class BoardScanner {
     this.logger = options.logger;
     this.fallbackLimit = options.fallbackLimit ?? BOARD_FALLBACK_LIMIT;
     this.baseSignal = options.signal;
+    this.agentUserIds = options.agentUserIds;
   }
 
   /**
@@ -275,15 +285,37 @@ export class BoardScanner {
     const columns = readMetaList(meta.columns, readColumnMeta);
     const labels = readMetaList(meta.labels, readLabelMeta);
 
-    const columnIds = new Set(resolveIdsByName(this.board.columns, columns, 'column').map(String));
+    // Delegation-first: when agent identities are known and `anyAssignee` has
+    // not opted out, unassigned/foreign issues are never eligible, and empty
+    // configured columns mean "every column" (done/canceled columns are still
+    // excluded below by their stateType).
+    const delegationMode = this.agentUserIds !== undefined && this.board.anyAssignee !== true;
+    const explicitColumns = this.board.columns.length > 0;
+    const columnIds = new Set(
+      (delegationMode && !explicitColumns
+        ? columns.map((column) => column.id)
+        : resolveIdsByName(this.board.columns, columns, 'column')
+      ).map(String),
+    );
     const labelIds = new Set(resolveIdsByName(this.board.labels, labels, 'label').map(String));
     const assignee = readBoardAssignee(this.board);
-    const eligibility: EligibilityContext = { columnIds, labelIds, assignee };
+    const eligibility: EligibilityContext = {
+      columnIds,
+      labelIds,
+      assignee,
+      ...(delegationMode ? { agentUserIds: this.agentUserIds!() } : {}),
+    };
 
-    if (this.board.columns.length === 0) {
+    if (this.board.columns.length === 0 && !delegationMode) {
       this.logger?.warn('board intake has no columns configured; no issue will be eligible', {
         project: this.project,
       });
+    }
+    if (delegationMode && (this.agentUserIds!().size === 0)) {
+      this.logger?.warn(
+        'no agent user ids resolved; delegation filter makes no issue eligible until /me resolves',
+        { project: this.project },
+      );
     }
 
     const stateById = new Map<string, string | undefined>();
@@ -405,8 +437,15 @@ export interface BoardIntakeOptions extends IntakeFactoryContext {
   reporting?: BoardReportingConfig;
   /** Ledger for dedupe, leases, and run rows. Required at runtime. */
   ledger?: Ledger;
-  /** Agent name recorded on claimed runs. */
+  /** Agent name recorded on claimed runs (single-agent callers). */
   agent?: string;
+  /**
+   * Configured agent names in order; the claim maps a delegated issue to
+   * the matching agent. Without identities, the first name runs it.
+   */
+  agentNames?: string[];
+  /** Live agent name -> user id map (refreshed by the scheduler). */
+  identities?: Map<string, string | null>;
   /** Machine label included in report comments. */
   machine?: string;
   logger?: Logger;
@@ -436,6 +475,8 @@ export class BoardIntake implements Intake {
   private readonly reporting: BoardReportingConfig;
   private readonly ledger: Ledger;
   private readonly agent: string;
+  private readonly agentNames: string[];
+  private readonly identities?: Map<string, string | null>;
   private readonly machine?: string;
   private readonly logger?: Logger;
   private readonly baseSignal?: AbortSignal;
@@ -460,6 +501,8 @@ export class BoardIntake implements Intake {
     this.project = options.project;
     this.projectRefValue = options.projectRef;
     this.agent = options.agent ?? 'unknown';
+    this.agentNames = options.agentNames ?? [];
+    this.identities = options.identities;
     this.machine = options.machine;
     this.reporting = options.reporting ?? { comment: true, moveTo: null };
     this.logger = options.logger;
@@ -470,6 +513,16 @@ export class BoardIntake implements Intake {
       board: this.board,
       logger: this.logger,
       signal: this.baseSignal,
+      ...(this.identities === undefined
+        ? {}
+        : {
+            agentUserIds: () =>
+              new Set(
+                [...this.identities!.entries()]
+                  .filter(([, id]) => id !== null && id !== undefined)
+                  .map(([, id]) => id as string),
+              ),
+          }),
     });
   }
 
@@ -580,13 +633,14 @@ export class BoardIntake implements Intake {
       return null;
     }
 
+    const agent = this.agentFor(issue);
     const attempt = this.ledger.listRuns({ issueRef, limit: 1000 }).length + 1;
     this.ledger.createRun({
       id: runId,
       issueRef,
       source: 'board',
       trigger: 'board',
-      agent: this.agent,
+      agent,
       attempt,
       status: 'pending',
     });
@@ -603,6 +657,7 @@ export class BoardIntake implements Intake {
       source: 'board',
       instanceName: this.instanceName,
       projectRef: this.projectRefValue,
+      agent,
       issue: {
         id: issue.id,
         identifier: issue.identifier,
@@ -612,5 +667,20 @@ export class BoardIntake implements Intake {
       trigger: 'board',
       attempt,
     };
+  }
+
+  /**
+   * The agent that runs a claimed board issue: the configured agent whose
+   * resolved user id matches the issue's assignee or delegate. Without a
+   * match (anyAssignee mode, unresolved identities) the first configured
+   * agent runs it, falling back to the single-agent `agent` name.
+   */
+  private agentFor(issue: BoardIssueRow): string {
+    if (this.agentNames.length === 0) return this.agent;
+    const match = this.agentNames.find((name) => {
+      const id = this.identities?.get(name);
+      return id !== null && id !== undefined && (id === issue.assigneeUserId || id === issue.delegateUserId);
+    });
+    return match ?? this.agentNames[0]!;
   }
 }

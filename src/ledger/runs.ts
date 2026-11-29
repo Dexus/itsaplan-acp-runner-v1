@@ -97,6 +97,10 @@ export class RunsRepository {
       conditions.push('source = ?');
       params.push(filter.source);
     }
+    if (filter.agent !== undefined) {
+      conditions.push('agent = ?');
+      params.push(filter.agent);
+    }
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const rows = this.db
       .prepare(`SELECT * FROM runs ${where} ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`)

@@ -46,6 +46,12 @@ export interface EligibilityContext {
   labelIds: ReadonlySet<string>;
   /** Optional assignee matched against `assigneeUserId`/`delegateUserId`. */
   assignee?: string | number;
+  /**
+   * Delegation-first filter (present unless `anyAssignee` opts out): a row
+   * is eligible only when its `assigneeUserId` or `delegateUserId` is one
+   * of the configured agents' user ids. An empty set makes nothing eligible.
+   */
+  agentUserIds?: ReadonlySet<string>;
 }
 
 function idValue(value: unknown): string | undefined {
@@ -82,6 +88,13 @@ export function boardExclusion(
       const delegate = idValue(issue.delegateUserId);
       if (own !== assignee && delegate !== assignee) return 'assignee';
     }
+  }
+  if (context.agentUserIds !== undefined) {
+    const own = idValue(issue.assigneeUserId);
+    const delegate = idValue(issue.delegateUserId);
+    const ownMatch = own !== undefined && context.agentUserIds.has(own);
+    const delegateMatch = delegate !== undefined && context.agentUserIds.has(delegate);
+    if (!ownMatch && !delegateMatch) return 'assignee';
   }
   return undefined;
 }

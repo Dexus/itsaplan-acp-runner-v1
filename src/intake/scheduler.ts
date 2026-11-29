@@ -7,6 +7,7 @@ import {
   identifierIssueRef,
   projectRef,
   sanitizePathSegment,
+  type AgentEntryConfig,
   type InstanceConfig,
 } from '../config/schema.js';
 import type { Ledger } from '../ledger/db.js';
@@ -15,7 +16,7 @@ import type { Backend, RunEvent, RunOutcome, RunTask, Workspace } from '../backe
 import { AcpBackend, ledgerHandoff } from '../backends/acp.js';
 import { OrcaBackend, type OrcaCliOptions } from '../backends/orca.js';
 import { AcpSessionStore } from '../acp/sessions.js';
-import { ItsaplanApiError, TrackerClient } from '../tracker/client.js';
+import { ItsaplanApiError, TrackerClient, meUser } from '../tracker/client.js';
 import { createQueueIntake, QUEUE_CLAIM_TIMEOUT_MS } from '../tracker/queue.js';
 import { createBoardIntake } from '../tracker/board.js';
 import { createChatIntake, CHAT_CLAIM_TIMEOUT_MS } from '../tracker/chat.js';
@@ -37,6 +38,8 @@ export const DEFAULT_CANCEL_POLL_MS = 2_000;
 export const DEFAULT_LEASE_RENEW_MS = 20_000;
 /** How long a claimed task waits for a busy issue lease before giving up. */
 export const DEFAULT_LEASE_WAIT_MS = 60_000;
+/** Agent identity (/me user id) refresh cadence; the plan says hourly. */
+export const DEFAULT_IDENTITY_REFRESH_MS = 60 * 60_000;
 /** Pause after a failed claim/scan cycle before retrying. */
 export const CLAIM_RETRY_DELAY_MS = 5_000;
 /**
@@ -66,6 +69,8 @@ export interface SchedulerOptions {
   leaseWaitMs?: number;
   /** Orca CLI overrides; `binary` also honors $ITSAPLAN_ORCA_BINARY. */
   orca?: OrcaCliOptions;
+  /** Agent identity (/me user id) refresh cadence; default 1 hour. */
+  identityRefreshMs?: number;
 }
 
 export interface SchedulerRunCounts {
@@ -83,6 +88,10 @@ export interface SchedulerSummary {
     sources: string[];
     concurrency: number;
     counts: SchedulerRunCounts;
+    agents: Array<{
+      name: string;
+      counts: SchedulerRunCounts;
+    }>;
   }>;
   recovered: { runningMarkedFailed: number; pendingMarkedFailed: number; reapedLeases: number; sweptLeases: number };
 }
@@ -94,24 +103,40 @@ interface ActiveRun {
   started: boolean;
 }
 
+/** One delegable agent: its own claim loops, gate, and run counter. */
+interface AgentRunner {
+  instance: InstanceConfig;
+  agent: AgentEntryConfig;
+  /** Agent entry name; recorded on every run, report, and worklog. */
+  agentName: string;
+  ledger: Ledger;
+  logger: Logger;
+  machine: string;
+  gate: Semaphore;
+  queueIntake?: Intake;
+  chatIntake?: Intake;
+  sessions: AcpSessionStore;
+  /** Per-API-key worklog clients (queue key, board key). */
+  worklogClients: Map<string, TrackerClient>;
+  counts: SchedulerRunCounts;
+}
+
+/** One instance: shared workspace services, the board scanner, its agents. */
 interface InstanceRunner {
   instance: InstanceConfig;
   ledger: Ledger;
   logger: Logger;
   machine: string;
-  gate: Semaphore;
-  intakes: Intake[];
-  queueIntake?: Intake;
+  /** Instance-level board/personal key used by the one board scanner. */
+  boardKey: string | undefined;
   boardIntake?: Intake;
-  chatIntake?: Intake;
+  /** Live agent name -> user id map, resolved via /me and refreshed hourly. */
+  identities: Map<string, string | null>;
+  agents: AgentRunner[];
   workspaceManager: WorkspaceManager;
   orcaWorkspace?: OrcaWorkspaceProvider;
   sessions: AcpSessionStore;
   client: TrackerClient;
-  agentName: string;
-  /** Per-API-key worklog clients (queue key, board key). */
-  worklogClients: Map<string, TrackerClient>;
-  counts: SchedulerRunCounts;
 }
 
 /** Counting semaphore: at most `limit` runs per instance, across all sources. */
@@ -176,11 +201,39 @@ function abortAwareSleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** Enabled intake sources of an instance across all its agents. */
+function instanceSources(runner: InstanceRunner): string[] {
+  const sources: string[] = [];
+  if (runner.instance.intake.queue.enabled && runner.agents.some((agent) => agent.queueIntake)) {
+    sources.push('queue');
+  }
+  if (runner.boardIntake) sources.push('board');
+  if (runner.instance.intake.chat.enabled && runner.agents.some((agent) => agent.chatIntake)) {
+    sources.push('chat');
+  }
+  return sources;
+}
+
+function sumCounts(agents: AgentRunner[]): SchedulerRunCounts {
+  return agents.reduce<SchedulerRunCounts>(
+    (total, agent) => ({
+      claimed: total.claimed + agent.counts.claimed,
+      started: total.started + agent.counts.started,
+      succeeded: total.succeeded + agent.counts.succeeded,
+      failed: total.failed + agent.counts.failed,
+      canceled: total.canceled + agent.counts.canceled,
+      dropped: total.dropped + agent.counts.dropped,
+    }),
+    { claimed: 0, started: 0, succeeded: 0, failed: 0, canceled: 0, dropped: 0 },
+  );
+}
+
 /**
- * Intake scheduler. Builds the enabled intakes per instance, claims work
- * (queue first, then board, then chat), enforces per-issue leases and a
- * per-instance concurrency limit, runs the selected backend, pushes on
- * success, reports, and releases everything it took.
+ * Intake scheduler. Builds the enabled intakes per instance — one queue loop
+ * and one chat loop per configured agent, each claiming with that agent's
+ * key, plus ONE board scanner per project — enforces per-issue leases and a
+ * per-agent concurrency limit, runs the selected backend, pushes on success,
+ * reports, and releases everything it took.
  */
 export class Scheduler {
   private readonly ledger: Ledger;
@@ -198,6 +251,7 @@ export class Scheduler {
   private readonly leaseTtlMs: number;
   private readonly leaseWaitMs: number;
   private readonly orcaCli: OrcaCliOptions | undefined;
+  private readonly identityRefreshMs: number;
 
   private readonly active = new Map<string, ActiveRun>();
   private claimController = new AbortController();
@@ -220,6 +274,7 @@ export class Scheduler {
     this.leaseTtlMs = options.leaseTtlMs ?? 60_000;
     this.leaseWaitMs = options.leaseWaitMs ?? DEFAULT_LEASE_WAIT_MS;
     this.orcaCli = options.orca;
+    this.identityRefreshMs = options.identityRefreshMs ?? DEFAULT_IDENTITY_REFRESH_MS;
   }
 
   /** Stop claiming, cancel active runs, and let `run` return. */
@@ -254,8 +309,21 @@ export class Scheduler {
     const recovered = this.recover();
     const runners = this.instances.map((instance) => this.buildRunner(instance));
 
+    // Delegation identities: each agent's user id via /me with its queue key.
+    // Board eligibility and per-issue agent matching read the live map.
+    await Promise.all(runners.map((runner) => this.resolveIdentities(runner)));
+    let identityTimer: NodeJS.Timeout | undefined;
+    if (!this.once) {
+      identityTimer = setInterval(() => {
+        void Promise.all(runners.map((runner) => this.resolveIdentities(runner))).catch(() => {});
+      }, this.identityRefreshMs);
+    }
+
     this.logger.info('scheduler starting', {
       instances: runners.map((runner) => runner.instance.name),
+      agents: runners.map(
+        (runner) => `${runner.instance.name}[${runner.agents.map((agent) => agent.agentName).join(', ')}]`,
+      ),
       once: this.once,
       machine: runners[0]?.machine ?? os.hostname(),
     });
@@ -267,6 +335,7 @@ export class Scheduler {
         await Promise.all(runners.map((runner) => this.runLoops(runner)));
       }
     } finally {
+      if (identityTimer !== undefined) clearInterval(identityTimer);
       // Give in-flight runs a bounded moment to settle after stop().
       const deadline = Date.now() + 15_000;
       while (this.active.size > 0 && Date.now() < deadline) {
@@ -277,12 +346,54 @@ export class Scheduler {
     return {
       instances: runners.map((runner) => ({
         name: runner.instance.name,
-        sources: runner.intakes.map((intake) => intake.source),
-        concurrency: runner.gate.inFlight,
-        counts: { ...runner.counts },
+        sources: instanceSources(runner),
+        concurrency: runner.agents.reduce((total, agent) => total + agent.gate.inFlight, 0),
+        counts: sumCounts(runner.agents),
+        agents: runner.agents.map((agent) => ({ name: agent.agentName, counts: { ...agent.counts } })),
       })),
       recovered,
     };
+  }
+
+  /**
+   * Resolve every agent's user id with `GET /me` on its queue key. A missing
+   * queue key or a failed lookup leaves the identity null: that agent never
+   * matches delegation (board claims fall to the first agent only in
+   * anyAssignee mode).
+   */
+  private async resolveIdentities(runner: InstanceRunner): Promise<void> {
+    await Promise.all(
+      runner.agents.map(async (agent) => {
+        const apiKey = agent.agent.apiKeys.queue;
+        if (apiKey === undefined) {
+          runner.identities.set(agent.agentName, null);
+          return;
+        }
+        try {
+          const client = new TrackerClient({
+            baseUrl: runner.instance.url,
+            apiKey,
+            ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
+          });
+          // Community wraps /me as {authenticated, user}; Pro returns the
+          // flat user. `meUser` normalizes both.
+          const user = meUser(await client.me());
+          const id = user.id;
+          runner.identities.set(agent.agentName, id === undefined ? null : String(id));
+          this.logger.debug('resolved agent identity', {
+            instance: runner.instance.name,
+            agent: agent.agentName,
+            hasId: id !== undefined,
+          });
+        } catch (error) {
+          runner.identities.set(agent.agentName, null);
+          runner.logger.warn('agent identity resolution failed; delegation will not match this agent', {
+            agent: agent.agentName,
+            error,
+          });
+        }
+      }),
+    );
   }
 
   // --- startup ------------------------------------------------------------
@@ -351,20 +462,6 @@ export class Scheduler {
     const logger = this.logger.child({ instance: instance.name });
     const machine = instance.machine ?? os.hostname();
 
-    const enabled: Array<[RunTask['source'], string | undefined]> = [];
-    if (instance.intake.queue.enabled) enabled.push(['queue', instance.apiKeys.queue]);
-    if (instance.intake.board.enabled) enabled.push(['board', instance.apiKeys.board]);
-    if (instance.intake.chat.enabled) enabled.push(['chat', instance.apiKeys.chat]);
-
-    const missing = enabled.filter(([, key]) => key === undefined).map(([source]) => source);
-    if (missing.length > 0) {
-      throw new AppError(
-        `instance "${instance.name}" enables ${missing.join(', ')} intake but has no matching api key` +
-          ` (apiKeys.${missing.join(', apiKeys.')}); fix itsaplan-acp.json or disable the intake`,
-        { code: 'config', details: { instance: instance.name, missing } },
-      );
-    }
-
     const baseContext: IntakeFactoryContext = {
       instanceName: instance.name,
       projectRef: projectRef(instance.name, instance.project),
@@ -374,13 +471,91 @@ export class Scheduler {
       signal: this.claimController.signal,
     };
 
-    const runner: InstanceRunner = {
+    // One board/personal key for the single scanner: instance-level first,
+    // then the first agent entry that carries one.
+    const boardKey =
+      instance.apiKeys.board ?? instance.agents.find((agent) => agent.apiKeys.board !== undefined)?.apiKeys.board;
+
+    if (instance.intake.board.enabled && boardKey === undefined) {
+      throw new AppError(
+        `instance "${instance.name}" enables board intake but has no board api key` +
+          ' (apiKeys.board); fix itsaplan-acp.json or disable the intake',
+        { code: 'config', details: { instance: instance.name } },
+      );
+    }
+    if (instance.intake.queue.enabled) {
+      const missing = instance.agents.filter((agent) => agent.apiKeys.queue === undefined);
+      if (missing.length > 0) {
+        throw new AppError(
+          `instance "${instance.name}" enables queue intake but agent(s) ` +
+            `${missing.map((agent) => agent.name).join(', ')} have no queue api key; ` +
+            'fix itsaplan-acp.json or disable the intake',
+          { code: 'config', details: { instance: instance.name, missing: missing.length } },
+        );
+      }
+    }
+    if (instance.intake.chat.enabled && !instance.agents.some((agent) => agent.apiKeys.chat !== undefined)) {
+      throw new AppError(
+        `instance "${instance.name}" enables chat intake but no agent has a chat api key` +
+          ' (apiKeys.chat); fix itsaplan-acp.json or disable the intake',
+        { code: 'config', details: { instance: instance.name } },
+      );
+    }
+
+    const sessions = new AcpSessionStore(this.ledger);
+    const worklogClients = new Map<string, TrackerClient>();
+    const identities = new Map<string, string | null>();
+
+    const agents: AgentRunner[] = instance.agents.map((agent) => {
+      const agentLogger = logger.child({ agent: agent.name });
+      const runner: AgentRunner = {
+        instance,
+        agent,
+        agentName: agent.name,
+        ledger: this.ledger,
+        logger: agentLogger,
+        machine,
+        gate: new Semaphore(Math.max(1, agent.concurrency ?? instance.intake.queue.concurrency)),
+        sessions,
+        worklogClients,
+        counts: { claimed: 0, started: 0, succeeded: 0, failed: 0, canceled: 0, dropped: 0 },
+      };
+      if (instance.intake.queue.enabled && agent.apiKeys.queue !== undefined) {
+        runner.queueIntake = createQueueIntake(
+          { ...baseContext, apiKey: agent.apiKeys.queue },
+          {
+            logger: agentLogger,
+            ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
+            claimTimeoutMs: this.once ? Math.min(QUEUE_CLAIM_TIMEOUT_MS, 5_000) : undefined,
+            onServerClose: (task) => this.abortTask(task.runId, 'server closed the run'),
+          },
+        );
+      }
+      if (instance.intake.chat.enabled && agent.apiKeys.chat !== undefined) {
+        runner.chatIntake = createChatIntake(
+          { ...baseContext, apiKey: agent.apiKeys.chat },
+          {
+            logger: agentLogger,
+            agent: agent.name,
+            sessions: this.ledger.chatThreads,
+            flushIntervalMs: 200,
+            claimTimeoutMs: this.once ? Math.min(CHAT_CLAIM_TIMEOUT_MS, 5_000) : undefined,
+            ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
+            onServerClose: (task) => this.abortTask(task.runId, 'server closed the chat'),
+          },
+        );
+      }
+      return runner;
+    });
+
+    const instanceRunner: InstanceRunner = {
       instance,
       ledger: this.ledger,
       logger,
       machine,
-      gate: new Semaphore(Math.max(1, instance.intake.queue.concurrency)),
-      intakes: [],
+      boardKey,
+      identities,
+      agents,
       workspaceManager: new WorkspaceManager({
         ledger: this.ledger,
         repo: path.resolve(expandHome(instance.repo)),
@@ -393,74 +568,45 @@ export class Scheduler {
         leaseTtlMs: this.leaseTtlMs,
         leaseWaitMs: this.leaseWaitMs,
       }),
-      sessions: new AcpSessionStore(this.ledger),
+      sessions,
       client: new TrackerClient({
         baseUrl: instance.url,
-        apiKey: instance.apiKeys.board ?? instance.apiKeys.queue ?? instance.apiKeys.chat ?? '',
+        apiKey: boardKey ?? instance.agents[0]?.apiKeys.queue ?? instance.agents[0]?.apiKeys.chat ?? '',
         ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
       }),
-      agentName: instance.agent.preset,
-      worklogClients: new Map<string, TrackerClient>(),
-      counts: { claimed: 0, started: 0, succeeded: 0, failed: 0, canceled: 0, dropped: 0 },
     };
 
-    if (instance.intake.queue.enabled) {
-      runner.queueIntake = createQueueIntake(
-        { ...baseContext, apiKey: instance.apiKeys.queue! },
-        {
-          logger,
-          ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
-          claimTimeoutMs: this.once ? Math.min(QUEUE_CLAIM_TIMEOUT_MS, 5_000) : undefined,
-          onServerClose: (task) => this.abortTask(task.runId, 'server closed the run'),
-        },
-      );
-      runner.intakes.push(runner.queueIntake);
-    }
     if (instance.intake.board.enabled) {
-      runner.boardIntake = createBoardIntake(
+      instanceRunner.boardIntake = createBoardIntake(
         {
           ...baseContext,
-          apiKey: instance.apiKeys.board!,
+          apiKey: boardKey!,
           board: instance.intake.board,
           reporting: instance.reporting.board,
           ledger: this.ledger,
-          agent: runner.agentName,
+          agent: instance.agents[0]?.name,
+          agentNames: instance.agents.map((agent) => agent.name),
+          identities,
           machine,
           logger,
           client: new TrackerClient({
             baseUrl: instance.url,
-            apiKey: instance.apiKeys.board!,
+            apiKey: boardKey!,
             ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
           }),
         },
       );
-      runner.intakes.push(runner.boardIntake);
-    }
-    if (instance.intake.chat.enabled) {
-      runner.chatIntake = createChatIntake(
-        { ...baseContext, apiKey: instance.apiKeys.chat! },
-        {
-          logger,
-          agent: runner.agentName,
-          sessions: this.ledger.chatThreads,
-          flushIntervalMs: 200,
-          claimTimeoutMs: this.once ? Math.min(CHAT_CLAIM_TIMEOUT_MS, 5_000) : undefined,
-          ...(this.fetchImpl ? { fetch: this.fetchImpl } : {}),
-          onServerClose: (task) => this.abortTask(task.runId, 'server closed the chat'),
-        },
-      );
-      runner.intakes.push(runner.chatIntake);
     }
 
     if (instance.workspace.provider === 'orca') {
-      runner.orcaWorkspace = new OrcaWorkspaceProvider({
+      instanceRunner.orcaWorkspace = new OrcaWorkspaceProvider({
         ledger: this.ledger,
         logger,
         cli: this.orcaCliOptions(),
       });
     }
 
-    return runner;
+    return instanceRunner;
   }
 
   private orcaCliOptions(): OrcaCliOptions {
@@ -472,40 +618,74 @@ export class Scheduler {
   // --- claim loops -----------------------------------------------------------
 
   private async runLoops(runner: InstanceRunner): Promise<void> {
-    // The queue wins over board for the same issue: the board and chat loops
-    // wait for the queue's first claim pass (which acquires the issue lease
-    // before returning) before their first scan.
-    let queueFirstPass: Promise<void> = Promise.resolve();
-    let queueLoop: Promise<void> = Promise.resolve();
-    if (runner.queueIntake) {
+    // Every agent's queue loop claims first: the queue wins over board for
+    // the same issue, and the board and chat loops wait for all first
+    // passes (which acquire the issue lease before returning) before
+    // their first scan.
+    const firstPassPromises: Array<Promise<void>> = [];
+    const queueLoops: Array<Promise<void>> = [];
+    for (const agent of runner.agents) {
+      if (!agent.queueIntake) continue;
       let releaseFirstPass!: () => void;
-      queueFirstPass = new Promise<void>((resolve) => {
-        releaseFirstPass = resolve;
-      });
-      queueLoop = this.loopSource(runner, runner.queueIntake, 0, releaseFirstPass);
+      firstPassPromises.push(
+        new Promise<void>((resolve) => {
+          releaseFirstPass = resolve;
+        }),
+      );
+      queueLoops.push(this.loopSource(runner, () => agent, agent.queueIntake, 0, releaseFirstPass));
     }
+    const firstPass = Promise.all(firstPassPromises);
 
     const rest = (async (): Promise<void> => {
-      await queueFirstPass;
+      await firstPass;
       const loops: Array<Promise<void>> = [];
+      // ONE board scanner per project, shared across the agents.
       if (runner.boardIntake) {
-        loops.push(this.loopSource(runner, runner.boardIntake, runner.instance.intake.board.intervalMs));
+        loops.push(this.loopSource(runner, (task) => this.agentForTask(runner, task), runner.boardIntake,
+          runner.instance.intake.board.intervalMs));
       }
-      if (runner.chatIntake) loops.push(this.loopSource(runner, runner.chatIntake, 0));
+      for (const agent of runner.agents) {
+        if (agent.chatIntake) {
+          loops.push(this.loopSource(runner, () => agent, agent.chatIntake, 0));
+        }
+      }
       await Promise.all(loops);
     })();
 
-    await Promise.all([queueLoop, rest]);
+    await Promise.all([...queueLoops, rest]);
   }
 
   private async runOncePasses(runner: InstanceRunner): Promise<void> {
-    // Queue first so the queue wins over board for the same issue.
-    if (runner.queueIntake) await this.claimOnce(runner, runner.queueIntake);
-    if (runner.boardIntake) await this.claimOnce(runner, runner.boardIntake);
-    if (runner.chatIntake) await this.claimOnce(runner, runner.chatIntake);
+    // Every agent's queue pass first so the queue wins over board.
+    for (const agent of runner.agents) {
+      if (agent.queueIntake) await this.claimOnce(runner, () => agent, agent.queueIntake);
+    }
+    if (runner.boardIntake) {
+      await this.claimOnce(runner, (task) => this.agentForTask(runner, task), runner.boardIntake);
+    }
+    for (const agent of runner.agents) {
+      if (agent.chatIntake) await this.claimOnce(runner, () => agent, agent.chatIntake);
+    }
   }
 
-  private async claimOnce(runner: InstanceRunner, intake: Intake): Promise<void> {
+  /** The agent that executes a claimed task; board claims carry their match. */
+  private agentForTask(runner: InstanceRunner, task: RunTask | null): AgentRunner {
+    if (task?.agent !== undefined) {
+      const match = runner.agents.find((agent) => agent.agentName === task.agent);
+      if (match !== undefined) return match;
+      runner.logger.warn('claimed task names an unknown agent; using the first', {
+        agent: task.agent,
+        configured: runner.agents.map((agent) => agent.agentName),
+      });
+    }
+    return runner.agents[0]!;
+  }
+
+  private async claimOnce(
+    runner: InstanceRunner,
+    pick: (task: RunTask | null) => AgentRunner,
+    intake: Intake,
+  ): Promise<void> {
     const signal = this.claimController.signal;
     let task: RunTask | null = null;
     try {
@@ -516,11 +696,12 @@ export class Scheduler {
       }
       return;
     }
-    if (task) await this.processTask(runner, intake, task);
+    if (task) await this.processTask(runner, pick(task), intake, task);
   }
 
   private async loopSource(
     runner: InstanceRunner,
+    pick: (task: RunTask | null) => AgentRunner,
     intake: Intake,
     intervalMs: number,
     firstPassDone?: () => void,
@@ -545,7 +726,7 @@ export class Scheduler {
       }
       if (task) {
         try {
-          await this.processTask(runner, intake, task, markFirstPass);
+          await this.processTask(runner, pick(task), intake, task, markFirstPass);
         } catch (error) {
           markFirstPass();
           runner.logger.error('task processing failed', {
@@ -570,7 +751,8 @@ export class Scheduler {
   // --- one task --------------------------------------------------------------
 
   private async processTask(
-    runner: InstanceRunner,
+    instanceRunner: InstanceRunner,
+    runner: AgentRunner,
     intake: Intake,
     task: RunTask,
     afterLease?: () => void,
@@ -630,7 +812,7 @@ export class Scheduler {
 
       let workspace: EnsureResult;
       try {
-        workspace = await this.ensureWorkspace(runner, task, issueRef, identifier);
+        workspace = await this.ensureWorkspace(instanceRunner, task, issueRef, identifier);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         log.error('workspace ensure failed', { issueRef, error });
@@ -642,7 +824,7 @@ export class Scheduler {
           commits: [],
           error: message,
         };
-        await this.finishTask(runner, intake, task, run, outcome, null, log);
+        await this.finishTask(instanceRunner, runner, intake, task, run, outcome, null, log);
         return;
       }
 
@@ -657,7 +839,7 @@ export class Scheduler {
           error: 'worktree lease busy',
         };
         log.warn('worktree lease busy', { path: workspace.path });
-        await this.finishTask(runner, intake, task, run, outcome, workspace, log);
+        await this.finishTask(instanceRunner, runner, intake, task, run, outcome, workspace, log);
         return;
       }
       worktreeLeaseHeld = true;
@@ -678,7 +860,7 @@ export class Scheduler {
       // builds its own from the handoff provider).
       const effectiveTask =
         runner.instance.execution.provider === 'orca'
-          ? { ...task, prompt: await this.buildOrcaPrompt(runner, task, issueRef, workspace) }
+          ? { ...task, prompt: await this.buildOrcaPrompt(instanceRunner, task, issueRef, workspace) }
           : task;
       const priorSessionId = this.priorSession(runner, task, issueRef);
       let outcome: RunOutcome;
@@ -709,12 +891,12 @@ export class Scheduler {
       }
 
       // Push per policy; a failed push never fails the run.
-      const pushed = await this.pushWorkspace(runner, workspace, outcome.status);
+      const pushed = await this.pushWorkspace(instanceRunner, workspace, outcome.status);
       if (pushed.error) log.warn('push failed', { branch: workspace.branch, error: pushed.error });
       else if (pushed.pushed) log.info('branch pushed', { branch: workspace.branch });
       workspace = { ...workspace, pushed: pushed.pushed };
 
-      await this.finishTask(runner, intake, task, run, outcome, workspace, log);
+      await this.finishTask(instanceRunner, runner, intake, task, run, outcome, workspace, log);
     } finally {
       heartbeat.stop();
       this.active.delete(task.runId);
@@ -741,7 +923,7 @@ export class Scheduler {
     return `run-${sanitizePathSegment(task.runId)}`;
   }
 
-  private ensureRunRow(runner: InstanceRunner, task: RunTask, issueRef: string): RunRecord {
+  private ensureRunRow(runner: AgentRunner, task: RunTask, issueRef: string): RunRecord {
     const existing = this.ledger.getRun(task.runId);
     if (existing) {
       // Redelivery of the same server run id (queue/chat) or the board
@@ -763,7 +945,7 @@ export class Scheduler {
   }
 
   private async acquireIssueLease(
-    runner: InstanceRunner,
+    runner: AgentRunner,
     issueRef: string,
     task: RunTask,
     signal: AbortSignal,
@@ -877,14 +1059,15 @@ export class Scheduler {
     }
   }
 
-  private async selectBackend(runner: InstanceRunner, issueRef: string): Promise<Backend> {
+  private async selectBackend(runner: AgentRunner, issueRef: string): Promise<Backend> {
     const instance = runner.instance;
+    const agent = runner.agent;
     if (instance.execution.provider === 'orca') {
       return new OrcaBackend({
-        agent: instance.agent.preset,
-        orcaAgent: instance.agent.orcaAgent ?? null,
-        model: instance.agent.model,
-        effort: instance.agent.effort,
+        agent: agent.preset,
+        orcaAgent: agent.orcaAgent ?? null,
+        model: agent.model,
+        effort: agent.effort,
         stateDir: this.stateDir,
         timeoutMs: instance.execution.timeoutMs,
         logger: runner.logger,
@@ -893,7 +1076,7 @@ export class Scheduler {
       });
     }
     return new AcpBackend({
-      agent: instance.agent,
+      agent,
       permissions: instance.permissions,
       timeoutMs: instance.execution.timeoutMs,
       logger: runner.logger,
@@ -901,7 +1084,7 @@ export class Scheduler {
     });
   }
 
-  private priorSession(runner: InstanceRunner, task: RunTask, issueRef: string): string | null {
+  private priorSession(runner: AgentRunner, task: RunTask, issueRef: string): string | null {
     if (task.chat?.sessionId) return task.chat.sessionId;
     if (task.chat) return runner.sessions.chatSession(task.chat.threadId);
     if (task.issue) return runner.sessions.issueSession(issueRef, runner.agentName);
@@ -909,7 +1092,7 @@ export class Scheduler {
   }
 
   private onEvent(
-    runner: InstanceRunner,
+    runner: AgentRunner,
     intake: Intake,
     task: RunTask,
     runId: string,
@@ -949,7 +1132,8 @@ export class Scheduler {
   }
 
   private async finishTask(
-    runner: InstanceRunner,
+    instanceRunner: InstanceRunner,
+    runner: AgentRunner,
     intake: Intake,
     task: RunTask,
     run: RunRecord,
@@ -1026,7 +1210,7 @@ export class Scheduler {
     // Worklog of invested time: queue and board runs bound to an issue, never
     // chat. Best-effort; a failure never fails the run.
     const finalRow = this.ledger.getRun(task.runId);
-    await this.postWorklog(runner, task, outcome.status, finalRow?.startedAt ?? null, endedAt, log);
+    await this.postWorklog(instanceRunner, runner, task, outcome.status, finalRow?.startedAt ?? null, endedAt, log);
 
     await intake.release?.(task).catch(() => {});
     const issueRef = this.issueRefFor(runner.instance, task);
@@ -1035,7 +1219,7 @@ export class Scheduler {
   }
 
   private async releaseClaim(
-    runner: InstanceRunner,
+    runner: AgentRunner,
     intake: Intake,
     task: RunTask,
     issueRef: string,
@@ -1069,12 +1253,14 @@ export class Scheduler {
 
   /**
    * Post one worklog entry for a finished issue-bound run (queue or board;
-   * chat never posts). The queue's agent key is used for queue runs and the
-   * board/personal key for board runs; a 401/403 tries the other configured
-   * key once. Any failure is logged and swallowed — it can never fail the run.
+   * chat never posts). The run's agent queue key is used for queue runs and
+   * the board/personal key for board runs; a 401/403 tries the other
+   * configured key once. Any failure is logged and swallowed — it can never
+   * fail the run.
    */
   private async postWorklog(
-    runner: InstanceRunner,
+    instanceRunner: InstanceRunner,
+    runner: AgentRunner,
     task: RunTask,
     status: RunOutcome['status'],
     startedAt: number | null,
@@ -1096,8 +1282,8 @@ export class Scheduler {
       startedAt,
       endedAt,
     });
-    const primary = task.source === 'queue' ? instance.apiKeys.queue : instance.apiKeys.board;
-    const fallback = task.source === 'queue' ? instance.apiKeys.board : instance.apiKeys.queue;
+    const primary = task.source === 'queue' ? runner.agent.apiKeys.queue : instanceRunner.boardKey;
+    const fallback = task.source === 'queue' ? instanceRunner.boardKey : runner.agent.apiKeys.queue;
     try {
       await this.sendWorklog(runner, issueId, entry, primary!);
       log.info('worklog posted', { issueId, minutes: entry.minutes, spentOn: entry.spentOn });
@@ -1124,7 +1310,7 @@ export class Scheduler {
   }
 
   private async sendWorklog(
-    runner: InstanceRunner,
+    runner: AgentRunner,
     issueId: number,
     entry: { minutes: number; spentOn: string; note: string },
     apiKey: string,
@@ -1133,7 +1319,7 @@ export class Scheduler {
     await client.post(`/issues/${encodeURIComponent(String(issueId))}/worklogs`, entry);
   }
 
-  private worklogClient(runner: InstanceRunner, apiKey: string): TrackerClient {
+  private worklogClient(runner: AgentRunner, apiKey: string): TrackerClient {
     let client = runner.worklogClients.get(apiKey);
     if (client === undefined) {
       client = new TrackerClient({
@@ -1155,7 +1341,7 @@ export class Scheduler {
   // --- heartbeat -------------------------------------------------------------
 
   private startHeartbeat(
-    runner: InstanceRunner,
+    runner: AgentRunner,
     intake: Intake,
     task: RunTask,
     controller: AbortController,

@@ -37,6 +37,14 @@ function formatSummary(summary: SchedulerSummary): string {
     lines.push(
       `${instance.name} [${instance.sources.join(', ') || 'no intakes'}]: ${parts.join(', ')}`,
     );
+    if (instance.agents.length > 1) {
+      for (const agent of instance.agents) {
+        lines.push(
+          `  ${agent.name}: claimed ${agent.counts.claimed}, succeeded ${agent.counts.succeeded}, ` +
+            `failed ${agent.counts.failed}, dropped ${agent.counts.dropped}`,
+        );
+      }
+    }
   }
   return lines.join('\n');
 }

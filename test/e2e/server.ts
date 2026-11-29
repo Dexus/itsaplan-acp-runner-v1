@@ -49,6 +49,8 @@ export interface QueueRunSpec {
   attempts?: number;
   /** Claimed runs ask for AG-UI trace events only when true. */
   traceEvents?: boolean;
+  /** When set, only a claim with this exact api key may take the run. */
+  apiKey?: string;
 }
 
 export interface BoardIssueSpec {
@@ -58,6 +60,8 @@ export interface BoardIssueSpec {
   description?: string;
   columnId?: string;
   labelIds?: string[];
+  assigneeUserId?: string;
+  delegateUserId?: string;
   priority?: string;
   updatedAt?: string;
   archivedAt?: string | null;
@@ -69,6 +73,8 @@ export interface ChatMessageSpec {
   prompt?: string;
   systemPrompt?: string | null;
   sessionId?: string | null;
+  /** When set, only a claim with this exact api key may take the message. */
+  apiKey?: string;
 }
 
 interface QueuedRun {
@@ -89,7 +95,12 @@ export class FakeItsaplanServer {
   private readonly queueAttempts = new Map<string, number>();
   private readonly canceledRuns = new Set<string>();
   readonly queueResults = new Map<string, Record<string, unknown>>();
+  /** The api key that reported each result, for per-agent attribution tests. */
+  readonly queueResultKeys = new Map<string, string>();
   readonly queueEvents = new Map<string, Array<Record<string, unknown>>>();
+
+  // per-key /me identities: the user id an api key acts as (delegation).
+  readonly meByKey = new Map<string, { id: number | string; name: string }>();
 
   // worklog state: recorded entries per issue, plus the api key that posted.
   readonly worklogs = new Map<number, Array<{ entry: Record<string, unknown>; apiKey: string }>>();
@@ -232,15 +243,21 @@ export class FakeItsaplanServer {
 
   private async route(path: string, request: RecordedRequest, response: ServerResponse): Promise<void> {
     const segments = path.split('/').filter((segment) => segment.length > 0);
+    const apiKey = String(request.headers['x-api-key'] ?? '');
 
     if (request.method === 'GET' && path === '/me') {
-      respondJson(response, 200, { id: 1, name: 'Fake User', email: 'fake@example.com' });
+      const identity = this.meByKey.get(apiKey);
+      respondJson(response, 200, identity ?? { id: 1, name: 'Fake User', email: 'fake@example.com' });
       return;
     }
 
     // --- queue ---
     if (request.method === 'POST' && path === '/agent-runs/claim') {
-      const next = this.queue.find((entry) => !entry.claimed);
+      // A run scoped to a key is claimable only by that key: this is what
+      // makes delegation fan-out to many agents observable in tests.
+      const next = this.queue.find(
+        (entry) => !entry.claimed && (entry.spec.apiKey === undefined || entry.spec.apiKey === apiKey),
+      );
       if (!next) {
         respondJson(response, 204, undefined);
         return;
@@ -277,6 +294,7 @@ export class FakeItsaplanServer {
           return;
         }
         this.queueResults.set(runId, body);
+        this.queueResultKeys.set(runId, apiKey);
         respondJson(response, 200, { ok: true });
         return;
       }
@@ -382,11 +400,14 @@ export class FakeItsaplanServer {
 
     // --- chat ---
     if (request.method === 'POST' && path === '/agent-chats/claim') {
-      if (this.chatQueue.length === 0) {
+      const index = this.chatQueue.findIndex(
+        (message) => message.apiKey === undefined || message.apiKey === apiKey,
+      );
+      if (index === -1) {
         respondJson(response, 204, undefined);
         return;
       }
-      const message = this.chatQueue.shift()!;
+      const message = this.chatQueue.splice(index, 1)[0]!;
       respondJson(response, 200, {
         message: {
           id: message.id,
@@ -433,6 +454,8 @@ function issueRecord(issue: BoardIssueSpec): Record<string, unknown> {
     description: issue.description,
     columnId: issue.columnId,
     labelIds: issue.labelIds ?? [],
+    assigneeUserId: issue.assigneeUserId,
+    delegateUserId: issue.delegateUserId,
     priority: issue.priority,
     updatedAt: issue.updatedAt,
     archivedAt: issue.archivedAt ?? null,

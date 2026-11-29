@@ -83,6 +83,50 @@ describe('isEligible', () => {
   });
 });
 
+describe('delegation-first eligibility (agentUserIds)', () => {
+  const base = { columnIds: new Set<string>(['1']), labelIds: new Set<string>() };
+
+  it('accepts an issue assigned or delegated to a configured agent', () => {
+    const context = { ...base, agentUserIds: new Set(['u-a', 'u-b']) };
+    expect(isEligible({ columnId: 1, assigneeUserId: 'u-a' }, context)).toBe(true);
+    expect(isEligible({ columnId: 1, delegateUserId: 'u-b' }, context)).toBe(true);
+  });
+
+  it('rejects unassigned issues and foreign users', () => {
+    const context = { ...base, agentUserIds: new Set(['u-a']) };
+    expect(isEligible({ columnId: 1 }, context)).toBe(false);
+    expect(isEligible({ columnId: 1, assigneeUserId: 'someone-else' }, context)).toBe(false);
+    expect(isEligible({ columnId: 1, delegateUserId: 'someone-else' }, context)).toBe(false);
+  });
+
+  it('an empty identity set makes nothing eligible (safe default)', () => {
+    const context = { ...base, agentUserIds: new Set<string>() };
+    expect(isEligible({ columnId: 1, assigneeUserId: 'u-a' }, context)).toBe(false);
+    expect(isEligible({ columnId: 1 }, context)).toBe(false);
+  });
+
+  it('stacks with an explicit assignee filter and column/label filters', () => {
+    const context = {
+      columnIds: new Set(['1']),
+      labelIds: new Set(['10']),
+      assignee: 7,
+      agentUserIds: new Set(['u-a']),
+    };
+    // Assigned to the explicit assignee AND delegated to a configured agent.
+    expect(isEligible({ columnId: 1, labelIds: [10], assigneeUserId: 7, delegateUserId: 'u-a' }, context)).toBe(true);
+    // Explicit assignee matches but the issue is not delegated to an agent.
+    expect(isEligible({ columnId: 1, labelIds: [10], assigneeUserId: 7 }, context)).toBe(false);
+    // Delegated to the agent but the explicit assignee filter rejects it.
+    expect(isEligible({ columnId: 1, labelIds: [10], assigneeUserId: 'u-a' }, context)).toBe(false);
+  });
+
+  it('no agentUserIds keeps the pre-delegation behavior', () => {
+    const context = { ...base };
+    expect(isEligible({ columnId: 1 }, context)).toBe(true);
+    expect(isEligible({ columnId: 1, assigneeUserId: 'anyone' }, context)).toBe(true);
+  });
+});
+
 describe('stateHash', () => {
   it('is `${columnId}:${updatedAt}`', () => {
     expect(stateHash({ columnId: 3, updatedAt: '2026-01-01T00:00:00Z' })).toBe('3:2026-01-01T00:00:00Z');

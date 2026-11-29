@@ -15,6 +15,20 @@ function countByStatus(context: CommandContext): Record<string, number> {
   return result;
 }
 
+/** Latest ledger run executed by one agent of one instance, or null. */
+function lastRunForAgent(
+  context: CommandContext,
+  instanceName: string,
+  agentName: string,
+): { status: string; endedAt: number | null } | null {
+  const ledger = requireLedger(context);
+  const prefix = `${instanceName}/`;
+  const runs = ledger.runs.list({ agent: agentName, limit: 1000 });
+  const own = runs.find((run) => run.issueRef.startsWith(prefix)) ?? runs[0];
+  if (own === undefined) return null;
+  return { status: own.status, endedAt: own.endedAt };
+}
+
 async function statusCommand(args: string[], context: CommandContext): Promise<CommandResult> {
   const parsed = parseFlags(args, {});
   if (parsed.positionals.length > 0) {
@@ -27,16 +41,26 @@ async function statusCommand(args: string[], context: CommandContext): Promise<C
   const lock = await readLock(config.stateDir);
   const issues = ledger.listIssues({ limit: 20 });
 
+  const agentStatus = config.instances.map((instance) =>
+    instance.agents.map((agent) => ({
+      name: agent.name,
+      preset: agent.preset,
+      queueKey: agent.apiKeys.queue !== undefined,
+      chatKey: agent.apiKeys.chat !== undefined,
+      lastRun: lastRunForAgent(context, instance.name, agent.name),
+    })),
+  );
+
   const result = {
     configPath: context.configPath,
     stateDir: config.stateDir,
-    instances: config.instances.map((instance) => ({
+    instances: config.instances.map((instance, index) => ({
       name: instance.name,
       url: instance.url,
       project: instance.project,
       repo: instance.repo,
       worktreeRoot: instance.workspace.root,
-      agent: instance.agent.preset,
+      agents: agentStatus[index],
       execution: instance.execution.provider,
       workspace: instance.workspace.provider,
     })),
@@ -56,10 +80,23 @@ async function statusCommand(args: string[], context: CommandContext): Promise<C
     `state: ${config.stateDir}`,
     `config: ${context.configPath ?? 'none'}`,
     `instances: ${config.instances.map((instance) => `${instance.name}/${instance.project}`).join(', ') || 'none'}`,
+  ];
+  config.instances.forEach((instance, index) => {
+    for (const agent of agentStatus[index]!) {
+      const keys = [agent.queueKey ? 'queue' : null, agent.chatKey ? 'chat' : null].filter(Boolean).join(',');
+      const lastRun = agent.lastRun
+        ? `${agent.lastRun.status}${agent.lastRun.endedAt !== null ? ` @ ${new Date(agent.lastRun.endedAt).toISOString()}` : ''}`
+        : 'none';
+      lines.push(
+        `agent ${instance.name}/${agent.name}: preset=${agent.preset} keys=${keys || 'none'} last-run=${lastRun}`,
+      );
+    }
+  });
+  lines.push(
     `runs: pending=${runs.pending} running=${runs.running} success=${runs.success} failed=${runs.failed} canceled=${runs.canceled}`,
     `leases: ${leases.length}`,
     `lock: ${lock ? `pid ${lock.pid} since ${lock.startedAt}` : 'free'}`,
-  ];
+  );
   return { result, output: lines.join('\n') };
 }
 

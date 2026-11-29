@@ -88,6 +88,18 @@ function asArray<T>(value: unknown, key: string): T[] {
 }
 
 /**
+ * Unwrap editions that answer `GET /me` as `{authenticated, user}` (the
+ * Community build) instead of the flat user (Pro). Falls back to the
+ * payload itself when no nested user object is present.
+ */
+export function meUser(me: TrackerUser): TrackerUser {
+  const nested = me?.['user'];
+  return nested !== null && nested !== undefined && typeof nested === 'object' && !Array.isArray(nested)
+    ? (nested as TrackerUser)
+    : me;
+}
+
+/**
  * Minimal It's a Plan HTTP client. Uses the `x-api-key` header (not Bearer),
  * JSON bodies, and a per-request timeout. Every error message is redacted.
  */

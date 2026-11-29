@@ -4,7 +4,7 @@ import path from 'node:path';
 import { probeAcp } from '../acp/connection.js';
 import { probeOrca } from '../backends/orca.js';
 import { machineFromMarkerComment } from '../report/board.js';
-import { TrackerClient } from '../tracker/client.js';
+import { TrackerClient, meUser } from '../tracker/client.js';
 import { ensureDir } from '../util/atomic.js';
 import { runCommand } from '../util/exec.js';
 import { NotImplementedError, UsageError } from '../util/errors.js';
@@ -228,22 +228,46 @@ async function doctorCommand(args: string[], context: CommandContext): Promise<C
         checks.push({ name: rootCheck, status: 'fail', detail: (error as Error).message });
       }
 
-      for (const channel of ['queue', 'board', 'chat'] as const) {
-        const apiKey = instance.apiKeys[channel];
-        if (!apiKey) continue;
-        const apiCheck = `api:${instance.name}:${channel}`;
+      // Instance-level board/personal key (the one board scanner's key).
+      if (instance.apiKeys.board) {
+        const apiCheck = `api:${instance.name}:board`;
         try {
-          const client = new TrackerClient({ baseUrl: instance.url, apiKey, timeoutMs: 10_000 });
-          const me = await client.me();
-          const label = typeof me.name === 'string' ? me.name : typeof me.email === 'string' ? me.email : 'ok';
+          const client = new TrackerClient({ baseUrl: instance.url, apiKey: instance.apiKeys.board, timeoutMs: 10_000 });
+          const user = meUser(await client.me());
+          const label = typeof user.name === 'string' ? user.name : typeof user.email === 'string' ? user.email : 'ok';
           checks.push({ name: apiCheck, status: 'pass', detail: label });
         } catch (error) {
           checks.push({ name: apiCheck, status: 'fail', detail: (error as Error).message });
         }
       }
 
-      if (instance.intake.board.enabled && instance.apiKeys.board !== undefined) {
-        await checkBoardMachines(instance, instance.apiKeys.board, localMachine, checks);
+      // Per-agent key checks: one /me per configured key, named for the
+      // agent that claims with it. The queue key check also proves the
+      // delegation identity resolves.
+      for (const agent of instance.agents) {
+        for (const channel of ['queue', 'chat'] as const) {
+          const apiKey = agent.apiKeys[channel];
+          if (!apiKey) continue;
+          const apiCheck = `api:${instance.name}:${agent.name}:${channel}`;
+          try {
+            const client = new TrackerClient({ baseUrl: instance.url, apiKey, timeoutMs: 10_000 });
+            const user = meUser(await client.me());
+            const label =
+              (typeof user.name === 'string' ? user.name : typeof user.email === 'string' ? user.email : 'ok') +
+              (user.id !== undefined ? ` (id ${String(user.id)})` : '');
+            checks.push({ name: apiCheck, status: 'pass', detail: label });
+          } catch (error) {
+            checks.push({ name: apiCheck, status: 'fail', detail: (error as Error).message });
+          }
+        }
+      }
+
+      if (instance.intake.board.enabled) {
+        const boardApiKey =
+          instance.apiKeys.board ?? instance.agents.find((agent) => agent.apiKeys.board !== undefined)?.apiKeys.board;
+        if (boardApiKey !== undefined) {
+          await checkBoardMachines(instance, boardApiKey, localMachine, checks);
+        }
       }
     }
   }

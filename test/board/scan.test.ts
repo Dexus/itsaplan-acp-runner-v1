@@ -301,4 +301,95 @@ describe('BoardScanner', () => {
     expect(result.counts.unknownColumn).toBe(1);
     expect(result.complete).toBe(true);
   });
+
+  it('delegation mode: only issues assigned or delegated to a configured agent, every column eligible', async () => {
+    const server = await startServer({
+      columns: COLUMNS,
+      labels: LABELS,
+      issues: [
+        issue({ id: 1, identifier: 'APP-1', assigneeUserId: 'user-a', labelIds: [], columnId: 2 }),
+        issue({ id: 2, identifier: 'APP-2', delegateUserId: 'user-b', labelIds: [], columnId: 1 }),
+        issue({ id: 3, identifier: 'APP-3' }), // unassigned: never picked
+        issue({ id: 4, identifier: 'APP-4', assigneeUserId: 'foreign', labelIds: [] }),
+        issue({ id: 5, identifier: 'APP-5', assigneeUserId: 'user-a', columnId: 3 }), // done column
+      ],
+    });
+
+    // No explicit columns/labels: delegation-first makes every open column
+    // eligible instead of nothing.
+    const scanner = new BoardScanner({
+      client: tracker(server),
+      project: 'APP',
+      board: boardConfig({ columns: [], labels: [] }),
+      agentUserIds: () => new Set(['user-a', 'user-b']),
+    });
+    const result = await scanner.scan();
+
+    expect(result.issues.map((row) => row.id)).toEqual([1, 2]);
+    expect(result.counts.assignee).toBe(2); // unassigned + foreign
+    expect(result.counts.done).toBe(1);
+  });
+
+  it('delegation mode with configured columns still applies the column filter', async () => {
+    const server = await startServer({
+      columns: COLUMNS,
+      labels: LABELS,
+      issues: [
+        issue({ id: 1, identifier: 'APP-1', assigneeUserId: 'user-a' }),
+        issue({ id: 2, identifier: 'APP-2', assigneeUserId: 'user-a', columnId: 2 }),
+      ],
+    });
+
+    const scanner = new BoardScanner({
+      client: tracker(server),
+      project: 'APP',
+      board: boardConfig(),
+      agentUserIds: () => new Set(['user-a']),
+    });
+    const result = await scanner.scan();
+
+    expect(result.issues.map((row) => row.id)).toEqual([1]);
+    expect(result.counts.column).toBe(1);
+  });
+
+  it('an empty identity set in delegation mode makes nothing eligible', async () => {
+    const server = await startServer({
+      columns: COLUMNS,
+      labels: LABELS,
+      issues: [issue({ id: 1, identifier: 'APP-1', assigneeUserId: 'user-a' })],
+    });
+
+    const scanner = new BoardScanner({
+      client: tracker(server),
+      project: 'APP',
+      board: boardConfig(),
+      agentUserIds: () => new Set<string>(),
+    });
+    const result = await scanner.scan();
+
+    expect(result.issues).toEqual([]);
+    expect(result.counts.assignee).toBe(1);
+  });
+
+  it('anyAssignee opts out of the delegation filter and restores the old behavior', async () => {
+    const server = await startServer({
+      columns: COLUMNS,
+      labels: LABELS,
+      issues: [
+        issue({ id: 1, identifier: 'APP-1' }), // unassigned: eligible again
+        issue({ id: 2, identifier: 'APP-2', assigneeUserId: 'foreign' }),
+      ],
+    });
+
+    const scanner = new BoardScanner({
+      client: tracker(server),
+      project: 'APP',
+      board: boardConfig({ anyAssignee: true }),
+      agentUserIds: () => new Set(['user-a']),
+    });
+    const result = await scanner.scan();
+
+    expect(result.issues.map((row) => row.id)).toEqual([1, 2]);
+    expect(result.counts.assignee).toBe(0);
+  });
 });

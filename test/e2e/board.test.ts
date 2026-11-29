@@ -47,6 +47,9 @@ describe('e2e board intake', () => {
       columns: ['To Do'],
       labels: ['agent'],
       moveTo: 'In Review',
+      // This suite exercises the column/dedupe/move mechanics; the
+      // delegation-first eligibility has its own tests.
+      anyAssignee: true,
     });
     server.setBoardIssues([eligibleIssue()]);
 
@@ -84,6 +87,7 @@ describe('e2e board intake', () => {
       columns: ['To Do'],
       labels: ['agent'],
       agentEnv: { FAKE_ACP_MODE: 'crash' },
+      anyAssignee: true,
     });
     server.setBoardIssues([eligibleIssue()]);
 

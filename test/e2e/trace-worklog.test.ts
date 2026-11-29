@@ -172,6 +172,7 @@ describe('e2e run trace and worklog parity', () => {
       enable: { board: true },
       apiKeys: { board: 'e2e-board-key' },
       columns: ['To Do'],
+      anyAssignee: true,
     });
     server.setBoardIssues([
       { id: 77, identifier: 'APP-77', columnId: 'col-1', updatedAt: '2026-01-01T00:00:00Z' },

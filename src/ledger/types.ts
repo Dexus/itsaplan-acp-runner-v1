@@ -86,6 +86,8 @@ export interface RunFilter {
   status?: RunDbStatus;
   issueRef?: string;
   source?: RunSource;
+  /** Agent entry name that executed the run. */
+  agent?: string;
   limit?: number;
   offset?: number;
 }

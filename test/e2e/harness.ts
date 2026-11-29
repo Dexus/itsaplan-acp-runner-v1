@@ -54,6 +54,16 @@ export async function makeRemoteRepo(prefix = 'itsaplan-e2e-remote-'): Promise<R
   };
 }
 
+export interface HarnessAgentOptions {
+  name: string;
+  preset?: 'claude' | 'codex';
+  /** Agent-scoped queue key; required per agent when queue intake is on. */
+  queueKey?: string;
+  chatKey?: string;
+  concurrency?: number;
+  env?: Record<string, string>;
+}
+
 export interface HarnessOptions {
   name?: string;
   remote: RemoteRepo;
@@ -66,6 +76,11 @@ export interface HarnessOptions {
   enable?: { queue?: boolean; board?: boolean; chat?: boolean };
   /** Per-channel API key overrides; distinct keys enable fallback tests. */
   apiKeys?: { queue?: string; board?: string; chat?: string };
+  /**
+   * Explicit agents array. When set, the instance uses per-agent entries
+   * (per-agent queue/chat keys) instead of the single-agent shorthand.
+   */
+  agents?: HarnessAgentOptions[];
   concurrency?: number;
   agentPreset?: 'claude' | 'codex';
   /** ACP agent script run via the Node binary (defaults to the fake agent). */
@@ -78,6 +93,8 @@ export interface HarnessOptions {
   timeoutMs?: number;
   columns?: string[];
   labels?: string[];
+  /** Board escape hatch: restore the pre-delegation any-assignee behavior. */
+  anyAssignee?: boolean;
   moveTo?: string | null;
   worklog?: boolean;
 }
@@ -115,14 +132,51 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
         project: 'APP',
         repo: options.repo ?? options.remote.clone,
         ...(options.machine ? { machine: options.machine } : {}),
-        apiKeys: {
-          ...(queueKey !== undefined ? { queue: queueKey } : {}),
-          ...(boardKey !== undefined ? { board: boardKey } : {}),
-          ...(chatKey !== undefined ? { chat: chatKey } : {}),
-          ...(queueKey === undefined && boardKey === undefined && chatKey === undefined
-            ? { board: apiKey }
-            : {}),
-        },
+        ...(options.agents
+          ? {
+              // Board scanner key stays instance-level in multi-agent mode.
+              ...(boardKey !== undefined ? { apiKeys: { board: boardKey } } : {}),
+              agents: options.agents.map((agent) => ({
+                name: agent.name,
+                preset: agent.preset ?? 'claude',
+                command: process.execPath,
+                args: [options.agentScript ?? fakeAgentPath],
+                model: null,
+                effort: null,
+                concurrency: agent.concurrency ?? 1,
+                env: agent.env ?? {},
+                // Omit `apiKeys` entirely when the entry has no key of its
+                // own (an empty object is a config error by design).
+                ...(agent.queueKey === undefined && agent.chatKey === undefined
+                  ? {}
+                  : {
+                      apiKeys: {
+                        ...(agent.queueKey !== undefined ? { queue: agent.queueKey } : {}),
+                        ...(agent.chatKey !== undefined ? { chat: agent.chatKey } : {}),
+                      },
+                    }),
+              })),
+            }
+          : {
+              apiKeys: {
+                ...(queueKey !== undefined ? { queue: queueKey } : {}),
+                ...(boardKey !== undefined ? { board: boardKey } : {}),
+                ...(chatKey !== undefined ? { chat: chatKey } : {}),
+                ...(queueKey === undefined && boardKey === undefined && chatKey === undefined
+                  ? { board: apiKey }
+                  : {}),
+              },
+              agent: {
+                preset: options.agentPreset ?? 'claude',
+                // The fake agent is a Node script: run it through process.execPath
+                // (the fixture is not committed with the executable bit).
+                command: process.execPath,
+                args: [options.agentScript ?? fakeAgentPath],
+                model: null,
+                effort: null,
+                env: options.agentEnv ?? {},
+              },
+            }),
         intake: {
           queue: { enabled: enable.queue ?? false, concurrency: options.concurrency ?? 1 },
           board: {
@@ -130,18 +184,9 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
             columns: options.columns ?? ['To Do'],
             labels: options.labels ?? [],
             intervalMs: options.boardIntervalMs ?? 30_000,
+            ...(options.anyAssignee ? { anyAssignee: true } : {}),
           },
           chat: { enabled: enable.chat ?? false },
-        },
-        agent: {
-          preset: options.agentPreset ?? 'claude',
-          // The fake agent is a Node script: run it through process.execPath
-          // (the fixture is not committed with the executable bit).
-          command: process.execPath,
-          args: [options.agentScript ?? fakeAgentPath],
-          model: null,
-          effort: null,
-          env: options.agentEnv ?? {},
         },
         workspace: {
           provider: options.workspaceProvider ?? 'git',

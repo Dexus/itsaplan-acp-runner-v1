@@ -40,8 +40,8 @@ itsaplan-acp init
 $EDITOR itsaplan-acp.json
 
 # 3. Export the keys the template references
-export ITSAPLAN_API_KEY=…        # board / chat
-export ITSAPLAN_QUEUE_KEY=…      # external-agent queue
+export ITSAPLAN_API_KEY=…        # chat
+export ITSAPLAN_QUEUE_KEY=…      # external-agent queue (delegation)
 
 # 4. Verify the whole stack
 itsaplan-acp doctor --json       # runtime, git, keys, permissions, collisions
@@ -81,13 +81,24 @@ writes the `$schema` reference, so editors validate the file.
       "project": "APP",
       "repo": "~/src/app",
       "machine": null,
-      "apiKeys": { "queue": "${ITSAPLAN_QUEUE_KEY}", "board": "${ITSAPLAN_API_KEY}", "chat": "${ITSAPLAN_API_KEY}" },
+      "agents": [
+        {
+          "name": "claude-primary",
+          "preset": "claude", "command": null, "args": [], "model": null, "effort": null, "env": {},
+          "apiKeys": { "queue": "${CLAUDE_AGENT_KEY}", "chat": "${ITSAPLAN_API_KEY}" }
+        },
+        {
+          "name": "codex-reviewer",
+          "preset": "codex", "model": null, "effort": null, "concurrency": 1,
+          "apiKeys": { "queue": "${CODEX_AGENT_KEY}" }
+        }
+      ],
+      "apiKeys": { "board": "${ITSAPLAN_BOARD_KEY}" },
       "intake": {
         "queue": { "enabled": true, "concurrency": 1 },
-        "board": { "enabled": true, "columns": ["To Do"], "labels": ["agent"], "intervalMs": 30000, "assignee": null },
+        "board": { "enabled": false, "columns": [], "labels": [], "intervalMs": 30000, "assignee": null, "anyAssignee": false },
         "chat": { "enabled": true }
       },
-      "agent": { "preset": "claude", "command": null, "args": [], "model": null, "effort": null, "orcaAgent": null, "env": {} },
       "workspace": {
         "provider": "git", "branchTemplate": "itsaplan/{identifier}", "base": "main",
         "root": "~/.itsaplan-acp/worktrees", "sync": "ff", "push": "on-success"
@@ -100,17 +111,26 @@ writes the `$schema` reference, so editors validate the file.
 }
 ```
 
+The single-agent shorthand still works and is exactly a one-entry `agents`
+list: `agent` + instance-level `apiKeys` parse to one agent named after the
+preset, and old configs keep working unchanged (except the board default
+below). `agent` and `agents` are mutually exclusive.
+
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `stateDir` | `~/.itsaplan-acp` | Ledger, logs, lock. Warned about unless `0700`. |
 | `logLevel` | `info` | `debug`, `info`, `warn`, `error`. |
 | `machine` | hostname | Included in logs, comments, and queue output. |
-| `apiKeys.*` | — | One key per channel; at least one required. Treated as secrets. |
-| `intake.queue.concurrency` | `1` | Max simultaneous runs per instance across all intakes. |
-| `intake.board.columns` | `[]` | Eligible column names; unknown names are a config error. |
+| `agents[]` | shorthand | Delegable agents: `name` (unique), `preset`/`command`/`args`, `model`, `effort`, `env`, optional `concurrency`, and own `apiKeys`. One queue loop — and one chat loop when a chat key exists — per agent, each claiming with its own key. Entries inherit the instance `workspace`/`execution`/`permissions`/`reporting`. |
+| `agents[].apiKeys.queue` | instance key | Required per agent when queue intake is on; this key claims only the runs delegated to that agent. |
+| `apiKeys.*` | — | Instance-level keys: the board/personal key for the one scanner, and the fallback channels for shorthand configs. |
+| `intake.queue.concurrency` | `1` | Default per-agent concurrency; an entry's `concurrency` overrides it. |
+| `intake.board.enabled` | `false` | Delegation-first default: agents work only on what the server hands them. Board users must set `enabled: true`. |
+| `intake.board.columns` | `[]` | Eligible column names; unknown names are a config error. With delegation-first, empty means every open column. |
 | `intake.board.labels` | `[]` | When non-empty, the issue needs one of these labels. |
 | `intake.board.assignee` | — | Optional assignee/delegate filter (id or name). |
-| `agent.preset` | `claude` | `claude`, `codex`, `opencode` (local binary, else `npx`), or `custom` (requires `command`). |
+| `intake.board.anyAssignee` | `false` | Escape hatch from delegation-first: `true` drops the assigned-or-delegated-to-a-configured-agent requirement and restores the old any-assignee board behavior. |
+| `agent.preset` | `claude` | Shorthand only: `claude`, `codex`, `opencode` (local binary, else `npx`), or `custom` (requires `command`). |
 | `agent.model` / `agent.effort` | — | Used by the Orca backend; ACP v1 has no standard switch for these. |
 | `workspace.branchTemplate` | `itsaplan/{identifier}` | Must contain `{identifier}`. |
 | `workspace.root` | `~/.itsaplan-acp/worktrees` | Where worktrees are created. |
@@ -121,6 +141,39 @@ writes the `$schema` reference, so editors validate the file.
 | `reporting.board.moveTo` | `In Review` | Success only; completed/canceled columns are always refused. |
 | `reporting.worklog` | `true` | Post invested time to `POST /issues/{id}/worklogs` after every issue-bound queue or board run (minutes rounded up, local date, `itsaplan-acp: <agent> run <id> (<status>)`). Chat never posts one; failures never fail the run. |
 
+## Multi-agent and delegation-first intake
+
+The default posture is the original runner's: **agents work only on what
+It's a Plan hands them through their queue** — a run enqueued per agent by
+delegation, @mention, assignment, or schedule. Each `agents[]` entry claims
+with its own queue key, so the server routes each delegated run to exactly
+the agent it belongs to. One deployment can run any number of agents:
+
+- one queue loop per agent (that agent's key, that agent's preset/env),
+- one chat loop per agent that has a chat key (threads stay bound to their
+  agent's sessions and are never shared),
+- ONE board scanner per project using the instance board/personal key,
+- per-agent `concurrency` (default 1) with the existing lease and gate
+  machinery; the ledger's `runs.agent`, reports, comments, trace events,
+  and worklogs all carry the agent name that actually ran,
+- `status` and `doctor` print one line (or check) per agent: name, preset,
+  key present, last run.
+
+**Board intake** (opt-in via `intake.board.enabled: true`) is
+delegation-first too: unless you set `intake.board.anyAssignee: true`, an
+issue is eligible only when its `assigneeUserId` or `delegateUserId` equals
+one of the configured agents' user ids — resolved at startup via `GET /me`
+with each agent's queue key and refreshed hourly. Explicit
+`columns`/`labels`/`assignee` filters keep their meaning and stack on top;
+empty `columns` means "every open column" instead of "nothing". The claim
+runs the issue under the matching agent. An issue assigned to nobody or to
+a foreign user is never picked up.
+
+> **Migration note (v0.2)** — `intake.board.enabled` now defaults to
+> `false`. Existing board users must set `"enabled": true` explicitly; to
+> keep the old vacuum behavior (any assignee), also set
+> `"anyAssignee": true`. Queue/chat configs are unaffected.
+
 ## Queue vs board vs chat
 
 All three may be enabled at once; a per-issue lease means an issue is only
@@ -130,11 +183,11 @@ surfaces twice.
 | | Queue | Board | Chat |
 | --- | --- | --- | --- |
 | Who decides | **The server** hands each claim to exactly one runner (long poll + heartbeat). | **Your scanner** polls `GET /projects/{key}/issues/board` every `intervalMs` and picks eligible issues. | **The server** hands a chat message to one runner. |
-| Eligibility | The server routes runs to the external agent. | Configured `columns` (plus `labels`, `assignee`); dedupe by state hash; never assumes a truncated scan is complete. | Any message addressed to the external agent. |
-| Fan-out | Safe on any number of machines (one key per machine). | **Exactly one scanner per project** — the server does not arbitrate. | Safe on any number of machines. |
+| Eligibility | The server routes runs to the external agent whose key claimed — delegation, @mention, assignment, schedule. | Assigned or delegated to a configured agent by default (`anyAssignee: true` restores the old columns/labels-only behavior); dedupe by state hash; never assumes a truncated scan is complete. | Any message addressed to the external agent. |
+| Fan-out | Safe on any number of machines (one key per machine/agent). | **Exactly one scanner per project** — the server does not arbitrate. | Safe on any number of machines. |
 | Result | `POST /agent-runs/{id}/result`, fenced by the claimed attempt. | Structured comment with a machine-tagged marker; optional column move on success. | AG-UI streamed events + result. |
 | Run activity | AG-UI trace events streamed to `POST /agent-runs/{id}/events` when the claim carries `traceEvents: true` (`{attempt, offset, events}` batches, replayed on transient failure, 200-event cap) — exactly what the issue's run view renders. | — | AG-UI streamed events. |
-| Worklog | Posted after the run (agent key, board key as fallback). | Posted after the run (board key). | Never. |
+| Worklog | Posted after the run (the run's agent queue key, board key as fallback). | Posted after the run (board key). | Never. |
 | Cancel | Heartbeat reports server cancels; `cancel <run>` works locally. | Dedupe prevents re-runs until the issue changes. | Server close and local cancel both work. |
 
 If a board claim and a queue claim race for the same issue, the queue loop's
@@ -209,7 +262,7 @@ every line, error, and JSON envelope.
 | `run [--once] [--instance <name>]` | Run the intake scheduler until SIGINT/SIGTERM, or one pass per intake with `--once`. |
 | `exec --issue <KEY> [--agent …] [--prompt …]` | One-off ACP run on the issue's branch/worktree. |
 | `branch <IDENTIFIER> [--print-path]` | Ensure (and report) the issue branch/worktree; nothing is reset or forced. |
-| `status` / `runs` / `logs <run>` | Ledger state, run history, and streamed events. |
+| `status` / `runs` / `logs <run>` | Ledger state, run history, and streamed events; `status` lists each configured agent (name, preset, keys, last run). |
 | `cancel <run>` | Set the cancel flag; the scheduler stops the run within ~2s and reports it. |
 | `gc [--force]` | Reap leases, clear stale records, prune old runs; `--force` removes clean worktrees and merged branches. |
 

@@ -3,7 +3,15 @@ import path from 'node:path';
 import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import { main, type CliIo } from '../../src/cli.js';
-import { createTempRepo, makeTempDir, writeTestConfig, buildTestConfig, type TempRepo } from '../fixtures/tmp-repo.js';
+import { Ledger } from '../../src/ledger/db.js';
+import {
+  createTempRepo,
+  makeTempDir,
+  writeTestConfig,
+  buildTestConfig,
+  writeJsonFile,
+  type TempRepo,
+} from '../fixtures/tmp-repo.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -157,6 +165,57 @@ describe('CLI', () => {
     expect(envelope.result.instances).toHaveLength(1);
   });
 
+  it('status reports one line per configured agent with keys and last run', async () => {
+    const repo = await createTempRepo();
+    cleanups.push(() => repo.cleanup());
+    const dir = await tempDir();
+    const stateDir = path.join(dir, 'state');
+    const raw = buildTestConfig({
+      stateDir,
+      worktreeRoot: path.join(dir, 'worktrees'),
+      repo: repo.path,
+    });
+    const instance = (raw.instances as Array<Record<string, unknown>>)[0]!;
+    delete instance['agent'];
+    instance['apiKeys'] = { board: 'board-key' };
+    instance['agents'] = [
+      { name: 'claude-primary', preset: 'claude', apiKeys: { queue: 'q-a', chat: 'c-a' } },
+      { name: 'codex-reviewer', preset: 'codex', apiKeys: { queue: 'q-b' } },
+    ];
+    // The queue intake defaults on and both agents carry queue keys, so the
+    // config is valid.
+    const configPath = path.join(dir, 'itsaplan-acp.json');
+    await writeJsonFile(configPath, raw);
+
+    const captureIo = capture(dir);
+    expect(await main(['status', '--config', configPath], captureIo.io)).toBe(0);
+    const out = captureIo.stdout();
+    expect(out).toContain('agent test/claude-primary: preset=claude keys=queue,chat last-run=none');
+    expect(out).toContain('agent test/codex-reviewer: preset=codex keys=queue last-run=none');
+
+    // After a ledger run by one agent, only its line gains a last run.
+    const ledger = new Ledger(path.join(stateDir, 'ledger.db'));
+    ledger.createRun({
+      id: 'run_x1',
+      issueRef: 'test/APP:1',
+      source: 'queue',
+      trigger: 'queue',
+      agent: 'codex-reviewer',
+      attempt: 1,
+      status: 'success',
+    });
+    ledger.close();
+    const second = capture(dir);
+    expect(await main(['status', '--config', configPath, '--json'], second.io)).toBe(0);
+    const envelope = JSON.parse(second.stdout()) as {
+      result: { instances: Array<{ agents: Array<{ name: string; lastRun: { status: string } | null }> }> };
+    };
+    const agents = envelope.result.instances[0]!.agents;
+    expect(agents.map((agent) => agent.name)).toEqual(['claude-primary', 'codex-reviewer']);
+    expect(agents[0]!.lastRun).toBeNull();
+    expect(agents[1]!.lastRun?.status).toBe('success');
+  });
+
   it('run fails at startup when an enabled intake has no api key', async () => {
     const dir = await tempDir();
     // writeTestConfig enables all three intakes by default but only provides
@@ -174,7 +233,8 @@ describe('CLI', () => {
     expect(envelope.ok).toBe(false);
     expect(envelope.error.code).toBe('config');
     expect(envelope.error.message).toContain('queue');
-    expect(envelope.error.message).toContain('apiKeys');
+    expect(envelope.error.message).toContain('api key');
+    expect(envelope.error.message).toContain('claude');
   });
 
   it('run --once with every intake disabled completes with no work', async () => {

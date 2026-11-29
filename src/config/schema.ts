@@ -32,6 +32,13 @@ export interface BoardIntakeConfig {
    * `assigneeUserId` or `delegateUserId` equals this value (id or name).
    */
   assignee?: string | number | null;
+  /**
+   * Escape hatch from the delegation-first default: when false (default),
+   * a board row is eligible only when its `assigneeUserId` or
+   * `delegateUserId` equals one of the configured agents' user ids.
+   * `true` restores the pre-delegation behavior (any assignee).
+   */
+  anyAssignee?: boolean;
 }
 
 export interface ChatIntakeConfig {
@@ -56,6 +63,20 @@ export interface AgentConfig {
    */
   orcaAgent?: string | null;
   env: Record<string, string>;
+}
+
+/**
+ * One delegable agent of an instance. Entries carry their own API keys
+ * (missing channels fall back to the instance-level `apiKeys`) and the
+ * unique `name` recorded on every ledger run, report, and comment.
+ */
+export interface AgentEntryConfig extends AgentConfig {
+  /** Unique per instance; used in ledger runs, reports, and logs. */
+  name: string;
+  /** Agent-scoped API keys, already resolved over the instance keys. */
+  apiKeys: ApiKeysConfig;
+  /** Per-agent queue concurrency; default is `intake.queue.concurrency`. */
+  concurrency?: number;
 }
 
 export interface WorkspaceConfig {
@@ -109,6 +130,15 @@ export interface InstanceConfig {
   machine?: string | null;
   apiKeys: ApiKeysConfig;
   intake: IntakeConfig;
+  /**
+   * Delegable agents. The single `agent` + top-level `apiKeys` shorthand
+   * parses to exactly one entry named after its preset.
+   */
+  agents: AgentEntryConfig[];
+  /**
+   * Derived view of `agents[0]` (preset/command/args/model/effort/env);
+   * kept for single-agent call sites such as `exec` and secret redaction.
+   */
   agent: AgentConfig;
   workspace: WorkspaceConfig;
   execution: ExecutionConfig;
@@ -134,7 +164,9 @@ export function defaultIntake(): IntakeConfig {
   return {
     queue: { enabled: true, concurrency: DEFAULT_CONCURRENCY },
     board: {
-      enabled: true,
+      // Delegation-first default: agents work only on what the server hands
+      // them. Board users must opt in with `intake.board.enabled: true`.
+      enabled: false,
       columns: [],
       labels: [],
       intervalMs: DEFAULT_BOARD_INTERVAL_MS,
