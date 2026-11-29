@@ -155,6 +155,18 @@ export class RunsRepository {
     return row?.n ?? 0;
   }
 
+  /** The ACP session of the newest successful run of this issue by this agent, or null. */
+  latestSessionFor(issueRef: string, agent: string): string | null {
+    const row = this.db
+      .prepare(
+        `SELECT acp_session_id FROM runs
+         WHERE issue_ref = ? AND agent = ? AND status = 'success' AND acp_session_id IS NOT NULL
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(issueRef, agent) as { acp_session_id: string } | undefined;
+    return row?.acp_session_id ?? null;
+  }
+
   update(id: string, patch: UpdateRunPatch): RunRecord | null {
     const assignments: string[] = [];
     const params: Array<string | number | null> = [];

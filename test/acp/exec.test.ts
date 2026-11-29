@@ -2,9 +2,10 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Writable } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { main, type CliIo } from '../../src/cli.js';
 import { Ledger } from '../../src/ledger/db.js';
+import { WorkspaceManager } from '../../src/workspace/worktree.js';
 import { createTempRepo, makeTempDir, type TempRepo } from '../fixtures/tmp-repo.js';
 import { FAKE_AGENT } from './helpers.js';
 
@@ -321,5 +322,42 @@ describe('exec command (E2E with the fake agent)', () => {
     expect(code).toBe(0);
     expect(io.stderr()).toContain('[REDACTED]');
     expect(io.stderr()).not.toContain('super-secret-token-42');
+  });
+});
+
+describe('exec issue identity and push', () => {
+  it("records the run under an issue's existing API-id reference", async () => {
+    const env = await setupConfig({});
+    const seed = new Ledger(path.join(env.stateDir, 'ledger.db'));
+    seed.upsertIssue({ projectRef: 'test/APP', issueId: 7, identifier: 'APP-1' });
+    seed.close();
+
+    const { code } = await execOnce(env);
+
+    expect(code).toBe(0);
+    const ledger = new Ledger(path.join(env.stateDir, 'ledger.db'));
+    try {
+      expect(ledger.listRuns({ limit: 5 })[0]?.issueRef).toBe('test/APP:7');
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('pushes the branch under workspace.push, as the scheduler does', async () => {
+    const env = await setupConfig({});
+    const config = JSON.parse(await fs.readFile(env.configPath, 'utf8')) as {
+      instances: Array<{ workspace: { push: string } }>;
+    };
+    config.instances[0]!.workspace.push = 'always';
+    await fs.writeFile(env.configPath, JSON.stringify(config, null, 2), 'utf8');
+    const push = vi
+      .spyOn(WorkspaceManager.prototype, 'push')
+      .mockImplementation(async (workspace) => ({ ...workspace, pushed: false }));
+
+    const { code } = await execOnce(env);
+
+    expect(code).toBe(0);
+    expect(push).toHaveBeenCalledTimes(1);
+    push.mockRestore();
   });
 });

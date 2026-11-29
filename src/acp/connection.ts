@@ -370,9 +370,9 @@ async function promptTurn(
 
     promptPromise.then(
       (response) => {
-        // A timeout escalation stands even when the agent manages to answer
-        // inside the grace period: the run overran its budget.
-        finish({ kind: pendingKind === 'timeout' ? 'timeout' : 'completed', response });
+        // A cancel or timeout escalation stands even when the agent answers
+        // `end_turn` inside the grace period: the run was stopped, not completed.
+        finish({ kind: pendingKind ?? 'completed', response });
       },
       (error) => {
         if (pendingKind !== null) {

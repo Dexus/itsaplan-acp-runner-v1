@@ -162,7 +162,8 @@ export class AcpBackend implements Backend {
       },
     );
 
-    if (acp.canceled) {
+    // An aborted run is canceled whatever stop reason the agent reported.
+    if (acp.canceled || input.signal.aborted) {
       return {
         status: 'canceled',
         summary: 'run canceled before the agent finished',

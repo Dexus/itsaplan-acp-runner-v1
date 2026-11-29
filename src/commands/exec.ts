@@ -89,13 +89,16 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
   });
 
   const ref = projectRef(instance.name, instance.project);
-  const issueRef = identifierIssueRef(instance.name, instance.project, identifier.trim());
+  // An issue the scheduler already knows keeps its canonical reference (API id),
+  // so exec shares its history and leases; an unknown one gets the identifier form.
+  const known = ledger.getIssueByIdentifier(ref, identifier.trim());
+  const issueRef = known?.id ?? identifierIssueRef(instance.name, instance.project, identifier.trim());
 
   // The run row is created before the workspace so its id can own the issue
   // lease for the whole run, exactly like a scheduler claim; the backend
   // below executes with both leases held. The id is namespaced by source
   // and instance like every other local run id.
-  const attempt = ledger.listRuns({ issueRef, limit: 1000 }).length + 1;
+  const attempt = ledger.countRunsFor(issueRef) + 1;
   const run = ledger.createRun({
     id: localRunId('manual', instance.name, newRunId()),
     issueRef,
@@ -116,7 +119,7 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
       {
         instanceName: instance.name,
         projectRef: ref,
-        issueId: null,
+        issueId: known?.issueId ?? null,
         identifier: identifier.trim(),
       },
       { leaseOwner: run.id },
@@ -258,6 +261,13 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
   ledger.releaseLease(`issue:${issueRef}`, run.id);
 
   if (printEvents) context.stderr.write('\n');
+
+  // Push per policy, as the scheduler does; a failed push never fails the run.
+  if (!(instance.workspace.push === 'on-success' && outcome.status !== 'success')) {
+    const pushed = await manager.push(workspace);
+    if (pushed.error) logger.warn('push failed', { runId: run.id, branch: workspace.branch, error: pushed.error });
+    else if (pushed.pushed) logger.info('branch pushed', { runId: run.id, branch: workspace.branch });
+  }
 
   ledger.updateRun(run.id, {
     status: outcome.status,

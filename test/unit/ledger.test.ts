@@ -110,6 +110,23 @@ describe('ledger issues', () => {
     expect(promoted.title).toBe('after');
     expect(ledger.getIssue('test/APP:ident:APP-7')).toBeNull();
   });
+
+  it('keeps an API-id issue id on an identifier-only write', async () => {
+    const ledger = open(await ledgerPath());
+    ledger.upsertIssue({ projectRef: 'test/APP', issueId: 7, identifier: 'APP-7' });
+    const same = ledger.upsertIssue({ projectRef: 'test/APP', issueId: null, identifier: 'APP-7', branch: 'b' });
+    expect(same.id).toBe('test/APP:7');
+    expect(ledger.getIssue('test/APP:ident:APP-7')).toBeNull();
+  });
+
+  it('moves a live issue lease with the issue when its identifier row gains an API id', async () => {
+    const ledger = open(await ledgerPath());
+    ledger.upsertIssue({ projectRef: 'test/APP', issueId: null, identifier: 'APP-7' });
+    ledger.acquireLease('issue:test/APP:ident:APP-7', 'run_live');
+    ledger.upsertIssue({ projectRef: 'test/APP', issueId: 7, identifier: 'APP-7' });
+    expect(ledger.leases.get('issue:test/APP:ident:APP-7')).toBeNull();
+    expect(ledger.leases.get('issue:test/APP:7')).not.toBeNull();
+  });
 });
 
 describe('ledger runs and events', () => {

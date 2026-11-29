@@ -45,6 +45,29 @@
   stale "id or name" / "not declared in `BoardIntakeConfig`" comments and a
   needless cast are gone. Schema and README updated.
 
+### Scheduler and ledger correctness wave from the second audits
+
+- A board claim dropped before it starts (shutdown, busy slot, or a crash
+  before start) is claimed again by the next scan. Queue and chat claims
+  dropped the same way leave no `pending` row behind, and a crash before a
+  run starts releases its claim.
+- An issue with no recorded state hash is no longer read as unchanged: a
+  queue run that succeeded does not make the board run the same issue again,
+  and a later change to it is still picked up.
+- Startup recovery reconciles more than 1000 orphaned runs. Attempt numbers
+  and the ACP session lookup no longer stop at 1000 and 500 runs.
+- Config rejects two instance names that map to the same local run id
+  (for example `work--1` and `work-1`), naming both.
+- `status` no longer shows another instance's last run for an agent with the
+  same name.
+- An identifier-only write never downgrades an issue's API id, and a live
+  issue lease moves with the issue when its identifier row gains an API id.
+- `exec` records its run under an issue's existing API-id reference and
+  pushes the branch per `workspace.push`, as the scheduler does.
+- Standard ACP tool results (nested content blocks) appear in the activity trace.
+- A canceled run is reported as canceled even when the agent answers
+  `end_turn`, and an aborted run is never pushed.
+
 ### Quality and lean wave from the three audits
 
 - `permissions.mode: "ask"` now runs the workspace-confined analysis

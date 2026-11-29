@@ -24,7 +24,8 @@ function lastRunForAgent(
   const ledger = requireLedger(context);
   const prefix = `${instanceName}/`;
   const runs = ledger.runs.list({ agent: agentName, limit: 1000 });
-  const own = runs.find((run) => run.issueRef.startsWith(prefix)) ?? runs[0];
+  // Agent names are unique per instance only: another instance's run is never this one's.
+  const own = runs.find((run) => run.issueRef.startsWith(prefix));
   if (own === undefined) return null;
   return { status: own.status, endedAt: own.endedAt };
 }

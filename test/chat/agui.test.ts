@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { mapSessionUpdate } from '../../src/acp/updates.js';
 import { AgUiStream, type AgUiBatch, type AgUiEvent, type AgUiSendOutcome } from '../../src/report/agui.js';
 
 /** Disables the time-based flush; tests trigger flushes explicitly. */
@@ -358,5 +359,33 @@ describe('AgUiStream', () => {
     stream.finish('success');
     await stream.flush();
     expect(eventTypes(script.batches[0]!.events)).toEqual(['RUN_STARTED', 'RUN_FINISHED']);
+  });
+});
+
+describe('standard ACP tool results in the activity trace', () => {
+  it('keeps the text of a nested content block through the ACP mapper and the trace', async () => {
+    const { stream, script } = makeStream();
+    stream.push(
+      mapSessionUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: 't1',
+        title: 'Read file',
+        rawInput: { path: 'a.ts' },
+      }),
+    );
+    stream.push(
+      mapSessionUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 't1',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'file text' } }],
+      }),
+    );
+    stream.finish('success');
+    await stream.flush();
+
+    expect(resultsOf(allEvents(script))).toEqual([
+      expect.objectContaining({ toolCallId: 't1', content: 'file text' }),
+    ]);
   });
 });

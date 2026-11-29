@@ -8,6 +8,7 @@
  *   permission         asks session/request_permission before the write
  *   crash              exits non-zero right after session/prompt starts
  *   slow               keeps the prompt pending until session/cancel
+ *   slow-end-turn      like slow, but answers the cancel with end_turn (non-compliant agent)
  *   no-load            advertises agentCapabilities.loadSession: false
  *   auth-required      fails session/new with -32000
  *   tool-calls         emits tool_call + tool_call_update + usage_update
@@ -36,7 +37,7 @@ import { randomUUID } from 'node:crypto';
 
 const MODE = process.env.FAKE_ACP_MODE ?? 'ok';
 
-/** @type {Map<string, {id: string, cwd: string, pendingCancel: {id: unknown} | null}>} */
+/** @type {Map<string, {id: string, cwd: string, pendingCancel: {id: unknown, stopReason?: string} | null}>} */
 const sessions = new Map();
 const clientRequests = new Map(); // id -> resolve(result)
 let sessionCounter = 0;
@@ -179,6 +180,11 @@ async function handlePrompt(id, params) {
     case 'slow': {
       messageChunk(sessionId, 'working slowly; send session/cancel to stop\n');
       if (session) session.pendingCancel = { id };
+      return;
+    }
+    case 'slow-end-turn': {
+      messageChunk(sessionId, 'working slowly; send session/cancel to stop\n');
+      if (session) session.pendingCancel = { id, stopReason: 'end_turn' };
       return;
     }
     case 'silent': {
@@ -354,7 +360,7 @@ rl.on('line', (line) => {
       if (session?.pendingCancel) {
         const pending = session.pendingCancel;
         session.pendingCancel = null;
-        respond(pending.id, { stopReason: 'cancelled' });
+        respond(pending.id, { stopReason: pending.stopReason ?? 'cancelled' });
       }
       return;
     }

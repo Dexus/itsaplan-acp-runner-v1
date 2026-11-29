@@ -89,10 +89,12 @@ export class IssuesRepository {
 
   upsert(input: IssueUpsert): IssueRecord {
     const now = Date.now();
-    const desiredId = input.id ?? issueIdFor(input);
-    const existingById = this.selectById(desiredId);
+    const existingById = this.selectById(input.id ?? issueIdFor(input));
     const existingByIdentifier = this.selectByIdentifier(input.projectRef, input.identifier);
     const target = existingById ?? existingByIdentifier;
+    // An identifier-only write keeps an existing API-id row's id: never downgrade it.
+    const keepsApiId = target !== null && (input.issueId === undefined || input.issueId === null) && target.issueId !== null;
+    const desiredId = keepsApiId ? target.id : (input.id ?? issueIdFor(input));
 
     if (!target) {
       this.db
@@ -144,6 +146,8 @@ export class IssuesRepository {
             now,
           );
         this.db.prepare('UPDATE runs SET issue_ref = ? WHERE issue_ref = ?').run(desiredId, target.id);
+        // Issue leases are keyed by issue ref: a live holder keeps its lease under the new ref.
+        this.db.prepare('UPDATE leases SET resource = ? WHERE resource = ?').run(`issue:${desiredId}`, `issue:${target.id}`);
         this.db.exec('COMMIT');
       } catch (error) {
         try {

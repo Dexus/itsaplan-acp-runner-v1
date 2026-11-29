@@ -13,8 +13,6 @@ export class AcpSessionStore {
 
   /** Latest successful ACP session for an issue by the same agent, or null. */
   issueSession(issueRef: string, agent: string): string | null {
-    const runs = this.ledger.listRuns({ issueRef, status: 'success', limit: 500 });
-    const run = runs.find((candidate) => candidate.agent === agent && candidate.acpSessionId !== null);
-    return run?.acpSessionId ?? null;
+    return this.ledger.runs.latestSessionFor(issueRef, agent);
   }
 }

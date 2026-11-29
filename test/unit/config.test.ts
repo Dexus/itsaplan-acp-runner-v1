@@ -157,6 +157,18 @@ describe('loadConfig', () => {
     }
   });
 
+  it('rejects instance names that sanitize to the same local run id', async () => {
+    const dir = await tempDir();
+    const raw = baseConfig();
+    const first = (raw.instances as Array<Record<string, unknown>>)[0]!;
+    // Both names pass the instance-name pattern; sanitizing collapses the repeated hyphens.
+    raw.instances = [{ ...first, name: 'work--1' }, { ...first, name: 'work-1' }];
+    const file = await writeConfig(dir, raw);
+    await expect(loadConfig(file, { env: {} })).rejects.toThrow(
+      /instances\[1\]\.name: "work-1" collides with "work--1" in local run ids/,
+    );
+  });
+
   it('rejects duplicate instance names', async () => {
     const dir = await tempDir();
     const raw = baseConfig();

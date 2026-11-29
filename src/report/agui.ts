@@ -1,4 +1,5 @@
 import type { RunEvent } from '../backends/types.js';
+import { contentText } from '../acp/updates.js';
 
 /**
  * AG-UI event reporting for chat (phase 5) and queue run traces.
@@ -129,6 +130,8 @@ function contentItemText(item: unknown): string {
   if (typeof item === 'string') return item;
   const record = asRecord(item);
   if (record === null) return '';
+  // Standard ACP tool results wrap the block: {type: 'content', content: {type: 'text', text}}.
+  if (record['type'] === 'content') return contentText(record['content']);
   const text = record['text'];
   return typeof text === 'string' ? text : '';
 }

@@ -12,7 +12,7 @@ import {
   type InstanceConfig,
 } from '../config/schema.js';
 import type { Ledger } from '../ledger/db.js';
-import type { RunRecord } from '../ledger/types.js';
+import type { RunDbStatus, RunRecord } from '../ledger/types.js';
 import type { Backend, RunEvent, RunOutcome, RunTask, Workspace } from '../backends/types.js';
 import { AcpBackend, ledgerHandoff } from '../backends/acp.js';
 import { OrcaBackend, type OrcaCliOptions } from '../backends/orca.js';
@@ -50,6 +50,8 @@ export const CLAIM_RETRY_DELAY_MS = 5_000;
  * claim open, so this only paces the loop between long polls.
  */
 export const CLAIM_IDLE_MS = 200;
+/** Startup recovery reads runs in pages of this size. */
+const RUN_PAGE_SIZE = 500;
 
 export interface SchedulerOptions {
   ledger: Ledger;
@@ -403,7 +405,7 @@ export class Scheduler {
     }
 
     let runningMarkedFailed = 0;
-    for (const run of this.ledger.listRuns({ status: 'running', limit: 1000 })) {
+    for (const run of this.runsWithStatus('running')) {
       if (this.issueLeaseAlive(run)) continue;
       this.ledger.updateRun(run.id, {
         status: 'failed',
@@ -420,7 +422,7 @@ export class Scheduler {
     }
 
     let pendingMarkedFailed = 0;
-    for (const run of this.ledger.listRuns({ status: 'pending', limit: 1000 })) {
+    for (const run of this.runsWithStatus('pending')) {
       if (this.issueLeaseAlive(run)) continue;
       this.ledger.updateRun(run.id, {
         status: 'failed',
@@ -437,6 +439,16 @@ export class Scheduler {
     }
 
     return { runningMarkedFailed, pendingMarkedFailed, reapedLeases: reaped, sweptLeases: swept };
+  }
+
+  /** Every run in `status`, read in pages so no startup pass is capped. */
+  private runsWithStatus(status: RunDbStatus): RunRecord[] {
+    const runs: RunRecord[] = [];
+    for (let offset = 0; ; offset += RUN_PAGE_SIZE) {
+      const page = this.ledger.listRuns({ status, limit: RUN_PAGE_SIZE, offset });
+      runs.push(...page);
+      if (page.length < RUN_PAGE_SIZE) return runs;
+    }
   }
 
   private issueLeaseAlive(run: RunRecord): boolean {
@@ -863,8 +875,8 @@ export class Scheduler {
     let instanceSlotAcquired = false;
     let finished = false;
 
+    const issueRef = this.issueRefFor(runner.instance, task);
     try {
-      const issueRef = this.issueRefFor(runner.instance, task);
       const identifier = this.taskIdentifier(task);
       const run = this.ensureRunRow(runner, task, issueRef);
 
@@ -984,12 +996,16 @@ export class Scheduler {
         };
       }
 
-      if (outcome.status === 'canceled' && runSignal.aborted) {
+      // An aborted run is canceled whatever the backend reported, and is never pushed.
+      if (runSignal.aborted) {
+        outcome = { ...outcome, status: 'canceled' };
         log.info('run canceled', {});
       }
 
       // Push per policy; a failed push never fails the run.
-      const pushed = await this.pushWorkspace(instanceRunner, workspace, outcome.status);
+      const pushed: { pushed: boolean; error?: string } = runSignal.aborted
+        ? { pushed: false }
+        : await this.pushWorkspace(instanceRunner, workspace, outcome.status);
       if (pushed.error) log.warn('push failed', { branch: workspace.branch, error: pushed.error });
       else if (pushed.pushed) log.info('branch pushed', { branch: workspace.branch });
       workspace = { ...workspace, pushed: pushed.pushed };
@@ -1019,6 +1035,10 @@ export class Scheduler {
         // Before the run started there is nothing to reconcile; keep the
         // failure visible instead of silently swallowing it.
         log.error('task processing failed before the run started', { error });
+        // Drop the claim so the next scan or redelivery can take the issue again.
+        await this.releaseClaim(runner, intake, task, issueRef, 'runner error').catch((releaseError: unknown) => {
+          log.error('claim release failed', { error: releaseError });
+        });
       }
     } finally {
       heartbeat.stop();
@@ -1049,23 +1069,22 @@ export class Scheduler {
 
   private ensureRunRow(runner: AgentRunner, task: RunTask, issueRef: string): RunRecord {
     const existing = this.ledger.getRun(task.runId);
-    if (existing) {
-      // Redelivery of the same server run id (queue/chat) or the board
-      // intake's pre-created claim row: reuse it. A fresh attempt clears the
-      // stale error and any cancel left over from the previous delivery.
-      this.ledger.updateRun(task.runId, { error: null, cancelRequested: false });
-      return this.ledger.getRun(task.runId)!;
+    if (existing === null) {
+      return this.ledger.createRun({
+        id: task.runId,
+        issueRef,
+        source: task.source,
+        trigger: task.trigger,
+        agent: runner.agentName,
+        attempt: task.attempt ?? this.ledger.countRunsFor(issueRef) + 1,
+        status: 'pending',
+      });
     }
-    const attempt = task.attempt ?? this.ledger.listRuns({ issueRef, limit: 1000 }).length + 1;
-    return this.ledger.createRun({
-      id: task.runId,
-      issueRef,
-      source: task.source,
-      trigger: task.trigger,
-      agent: runner.agentName,
-      attempt,
-      status: 'pending',
-    });
+    // The board's pre-created claim row, or a live attempt of this id: reuse it
+    // untouched, so its cancel request and recorded error survive.
+    if (existing.status === 'pending' || existing.status === 'running') return existing;
+    // A settled row redelivered is a fresh attempt; a cancel on the old one does not carry over.
+    return this.ledger.updateRun(task.runId, { status: 'pending', cancelRequested: false })!;
   }
 
   private async acquireIssueLease(
@@ -1347,6 +1366,8 @@ export class Scheduler {
     issueRef: string,
     reason: string,
   ): Promise<void> {
+    // Only this claim's own pending row is touched; a live attempt under the same id keeps its row.
+    const pending = this.ledger.getRun(task.runId)?.status === 'pending';
     if (task.source === 'chat') {
       const outcome: RunOutcome = {
         status: 'failed',
@@ -1361,12 +1382,16 @@ export class Scheduler {
       } catch (error) {
         runner.logger.warn('chat failure report failed', { runId: task.runId, error });
       }
+      if (pending) {
+        this.ledger.updateRun(task.runId, { status: 'failed', endedAt: this.now(), error: reason });
+      }
     } else if (task.source === 'board') {
       // Never mark a dropped board claim canceled: dedupe would skip the
-      // issue forever. Delete the pending row so the next scan re-runs it.
-      this.ledger.deleteRun(task.runId);
+      // issue forever. Delete the pending row; `intake.release` restores the state hash.
+      if (pending) this.ledger.deleteRun(task.runId);
     } else {
-      // Queue: drop the claim; the server redelivers after its timeout.
+      // Queue: the server redelivers after its timeout, so the pending row must not count as an attempt.
+      if (pending) this.ledger.deleteRun(task.runId);
       runner.logger.debug('dropping queue claim', { runId: task.runId, reason });
     }
     await intake.release?.(task).catch(() => {});

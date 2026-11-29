@@ -575,6 +575,20 @@ export class BoardIntake implements Intake {
       project: this.project,
     };
     const { eligible, skipped } = dedupeBoardIssues(scan.issues, dedupeContext);
+    for (const entry of skipped) {
+      // A queue or chat run leaves no hash baseline: record the current one
+      // now, so a later change to the issue is seen as `changed`.
+      const row = this.ledger.getIssue(entry.issueRef);
+      if (entry.reason === 'unchanged' && row !== null && row.stateHash === null) {
+        this.ledger.upsertIssue({
+          id: entry.issueRef,
+          projectRef: row.projectRef,
+          issueId: row.issueId,
+          identifier: row.identifier,
+          stateHash: stateHash(entry.issue),
+        });
+      }
+    }
     if (skipped.length > 0) {
       this.logger?.debug('skipped board issues by dedupe', {
         skipped: skipped.map((entry) => ({ identifier: entry.issue.identifier, reason: entry.reason })),
@@ -639,6 +653,17 @@ export class BoardIntake implements Intake {
   async release(task: RunTask): Promise<void> {
     const issueRef = this.issueRefFor(task);
     if (issueRef === null) return;
+    const row = this.ledger.getIssue(issueRef);
+    if (row !== null && task.priorStateHash !== undefined) {
+      // Dropped before it started: restore the pre-claim hash so the next scan sees the change.
+      this.ledger.upsertIssue({
+        id: issueRef,
+        projectRef: row.projectRef,
+        issueId: row.issueId,
+        identifier: row.identifier,
+        stateHash: task.priorStateHash,
+      });
+    }
     this.ledger.releaseLease(`issue:${issueRef}`, task.runId);
   }
 
@@ -664,6 +689,7 @@ export class BoardIntake implements Intake {
 
     const agent = this.agentFor(issue);
     const attempt = this.ledger.countRunsFor(issueRef) + 1;
+    const priorStateHash = this.ledger.getIssue(issueRef)?.stateHash ?? null;
     this.ledger.createRun({
       id: runId,
       issueRef,
@@ -695,6 +721,7 @@ export class BoardIntake implements Intake {
       prompt: buildPrompt(issue),
       trigger: 'board',
       attempt,
+      priorStateHash,
     };
   }
 

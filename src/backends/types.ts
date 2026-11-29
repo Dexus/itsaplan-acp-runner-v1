@@ -55,6 +55,11 @@ export interface RunTask {
    */
   traceEvents?: boolean;
   chat?: RunChatContext;
+  /**
+   * Board claims only: the issue's recorded state hash before the claim. A
+   * claim dropped before it starts restores it so the next scan sees the change.
+   */
+  priorStateHash?: string | null;
 }
 
 export interface Workspace {

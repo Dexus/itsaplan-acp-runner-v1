@@ -213,6 +213,22 @@ describe('connectAcp against the fake agent', () => {
     await fs.rm(cwd, { recursive: true, force: true });
   }, 15_000);
 
+  it('keeps a cancel canceled when the agent answers end_turn inside the grace period', async () => {
+    const cwd = await tempWorkspace();
+    const controller = new AbortController();
+    const { outcome, error } = await runFakeAgent({
+      cwd,
+      mode: 'slow-end-turn',
+      signal: controller.signal,
+      onEvent: (event) => {
+        if (event.type === 'message') controller.abort();
+      },
+    });
+    expect(error).toBeUndefined();
+    expect(outcome?.canceled).toBe(true);
+    await fs.rm(cwd, { recursive: true, force: true });
+  }, 15_000);
+
   it('reports a crash as a clear error', async () => {
     const cwd = await tempWorkspace();
     const { error } = await runFakeAgent({ cwd, mode: 'crash' });

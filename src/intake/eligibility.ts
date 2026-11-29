@@ -147,8 +147,10 @@ export interface DedupeContext {
 /**
  * Decide whether a scanned board issue should run now.
  *
- * Eligible when the ledger has no issue row, or the state hash changed, or the
- * last run failed and is older than `FAILED_RETRY_DELAY_MS`. An issue with an
+ * Eligible when the ledger has no issue row, or a recorded state hash differs
+ * from the current one, or the last run failed and is older than
+ * `FAILED_RETRY_DELAY_MS`. A null recorded hash (no baseline) is never
+ * "unchanged": it is eligible only when nothing ran. An issue with an
  * unchanged hash whose last run is pending/running/success is skipped. An
  * active issue lease makes the issue not-eligible (never an error), so a run
  * in progress or another machine's claim is respected.
@@ -169,10 +171,18 @@ export function dedupeIssue(issue: DedupeIssueInput, context: DedupeContext): De
   if (existing === null) return { eligible: true, reason: 'new', issueRef };
 
   const hash = stateHash(issue);
-  if (existing.stateHash !== hash) return { eligible: true, reason: 'changed', issueRef };
+  // A null hash is no baseline (queue or chat runs, or a dropped claim), not
+  // "unchanged": only a recorded hash that differs counts as a change.
+  if (existing.stateHash !== null && existing.stateHash !== hash) {
+    return { eligible: true, reason: 'changed', issueRef };
+  }
 
   const lastRun = context.ledger.latestRunFor(issueRef);
-  if (lastRun === null) return { eligible: false, reason: 'no-runs', issueRef };
+  if (lastRun === null) {
+    // Nothing ran and nothing was recorded: run it. A recorded hash with no run is skipped.
+    if (existing.stateHash === null) return { eligible: true, reason: 'changed', issueRef };
+    return { eligible: false, reason: 'no-runs', issueRef };
+  }
 
   if (lastRun.status === 'failed') {
     const failedAt = lastRun.endedAt ?? lastRun.createdAt;

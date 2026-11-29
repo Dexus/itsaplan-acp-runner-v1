@@ -34,6 +34,7 @@ import {
   type PushPolicy,
   type QueueIntakeConfig,
   type ReportingConfig,
+  sanitizePathSegment,
   type SyncMode,
   type WorkspaceConfig,
   type WorkspaceProvider,
@@ -503,12 +504,18 @@ export function parseConfig(raw: unknown, options: { home?: string } = {}): Conf
   if (object.instances.length === 0) fail('instances', 'must contain at least one instance');
 
   const instances = object.instances.map((instance, index) => parseInstance(instance, index, home));
-  const seen = new Set<string>();
+  // Local run ids use the sanitized name, so names that sanitize alike would share ids.
+  const seen = new Map<string, string>();
   instances.forEach((instance, index) => {
-    if (seen.has(instance.name)) {
+    const key = sanitizePathSegment(instance.name);
+    const earlier = seen.get(key);
+    if (earlier === undefined) {
+      seen.set(key, instance.name);
+    } else if (earlier === instance.name) {
       fail(`instances[${index}].name`, `duplicate instance name "${instance.name}"`);
+    } else {
+      fail(`instances[${index}].name`, `"${instance.name}" collides with "${earlier}" in local run ids`);
     }
-    seen.add(instance.name);
   });
 
   return {

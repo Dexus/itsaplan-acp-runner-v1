@@ -186,6 +186,28 @@ describe('dedupeIssue', () => {
     expect(dedupeIssue(scanned, dedupeContext(ledger)).reason).toBe('no-runs');
   });
 
+  it('is eligible when no hash was recorded and nothing ran (a dropped claim restored to no baseline)', () => {
+    const ledger = makeLedger();
+    ledger.upsertIssue({ projectRef: 'work/APP', issueId: 1, identifier: 'APP-1' });
+
+    expect(dedupeIssue(scanned, dedupeContext(ledger))).toMatchObject({ eligible: true, reason: 'changed' });
+  });
+
+  it('does not re-claim a queue-run issue with no recorded hash after its success', () => {
+    const ledger = makeLedger();
+    ledger.upsertIssue({ projectRef: 'work/APP', issueId: 1, identifier: 'APP-1' });
+    ledger.createRun({
+      id: 'q-work-run_1',
+      issueRef: 'work/APP:1',
+      source: 'queue',
+      trigger: 'queue',
+      agent: 'claude',
+      status: 'success',
+    });
+
+    expect(dedupeIssue(scanned, dedupeContext(ledger)).reason).toBe('unchanged');
+  });
+
   it('is eligible when the hash changed', () => {
     const ledger = makeLedger();
     ledger.upsertIssue({

@@ -204,6 +204,16 @@ describe('CLI', () => {
       attempt: 1,
       status: 'success',
     });
+    // Same agent name in another instance: it must not show as this instance's last run.
+    ledger.createRun({
+      id: 'run_x2',
+      issueRef: 'other/APP:9',
+      source: 'queue',
+      trigger: 'queue',
+      agent: 'claude-primary',
+      attempt: 1,
+      status: 'success',
+    });
     ledger.close();
     const second = capture(dir);
     expect(await main(['status', '--config', configPath, '--json'], second.io)).toBe(0);
