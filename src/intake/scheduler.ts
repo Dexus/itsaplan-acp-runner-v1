@@ -1012,9 +1012,6 @@ export class Scheduler {
         };
       }
 
-      // Ahead of everything that stores, cuts or hands it on.
-      outcome = redactOutcome(outcome, this.secrets);
-
       // An aborted run is canceled whatever the backend reported, and is never pushed.
       if (runSignal.aborted) {
         outcome = { ...outcome, status: 'canceled' };
@@ -1298,10 +1295,12 @@ export class Scheduler {
     intake: Intake,
     task: RunTask,
     run: RunRecord,
-    outcome: RunOutcome,
+    rawOutcome: RunOutcome,
     workspace: EnsureResult | null,
     log: Logger,
   ): Promise<void> {
+    // Ahead of everything that stores, cuts or hands it on.
+    const outcome = redactOutcome(rawOutcome, this.secrets);
     const endedAt = this.now();
     this.ledger.updateRun(task.runId, {
       status: outcome.status,

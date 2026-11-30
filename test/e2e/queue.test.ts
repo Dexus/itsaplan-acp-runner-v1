@@ -122,6 +122,16 @@ describe('e2e queue intake', () => {
     expect(types.at(-1)).toBe('RUN_FINISHED');
   });
 
+  it('stores a workspace failure redacted', async () => {
+    const secret = 'sekret-0123456789-abcdefghij';
+    harness = await buildHarness({ remote, repo: path.join(remote.root, secret), serverUrl: server.baseUrl, enable: { queue: true }, agentEnv: { TOKEN: secret } });
+    server.enqueueRun({ id: 'run_107', issueId: 9, issueIdentifier: 'APP-9' });
+    await harness.runOnce();
+    const row = JSON.stringify(harness.ledger.getRun('q-work-run_107~1'));
+    expect(row).toContain('[REDACTED]');
+    expect(row).not.toContain(secret);
+  });
+
   it('reports a failed run when the workspace cannot be prepared', async () => {
     harness = await buildHarness({
       remote,

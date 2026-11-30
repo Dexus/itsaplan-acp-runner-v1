@@ -125,7 +125,8 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
       { leaseOwner: run.id },
     );
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const text = error instanceof Error ? error.message : String(error);
+    const message = redactSecrets(text, configSecrets(requireConfig(context)));
     logger.error('workspace ensure failed', { runId: run.id, issueRef, error: message });
     ledger.updateRun(run.id, { status: 'failed', endedAt: Date.now(), error: message });
     ledger.releaseLease(`issue:${issueRef}`, run.id);
