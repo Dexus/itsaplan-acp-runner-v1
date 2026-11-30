@@ -1,6 +1,5 @@
-import { promises as fs } from 'node:fs';
-import path from 'node:path';
 import type { AgentConfig, AgentPreset } from '../config/schema.js';
+import { hasPathSeparator } from '../util/exec.js';
 
 /** How the agent command was resolved. */
 export type AcpPresetSource = 'local' | 'npx' | 'command' | 'custom';
@@ -41,57 +40,21 @@ const PRESET_LOGIN_COMMANDS: Partial<Record<AgentPreset, string>> = {
   opencode: 'opencode auth login',
 };
 
-function isExecutableFile(candidate: string): Promise<boolean> {
-  return fs
-    .access(candidate, fs.constants.X_OK)
-    .then(() => true)
-    .catch(() => false);
-}
-
-async function isFile(candidate: string): Promise<boolean> {
-  try {
-    const stat = await fs.stat(candidate);
-    return stat.isFile();
-  } catch {
-    return false;
-  }
-}
-
 /**
- * Resolve a bare command name against PATH without a shell. Returns the
- * absolute path of the first executable match, or null. Paths that already
- * contain a separator are verified in place.
+ * Resolve a command against PATH without a shell. Returns the absolute path of
+ * the first executable match, or null. A command that already contains a path
+ * separator is verified in place.
  */
-export async function resolveOnPath(command: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
+export async function resolveOnPath(
+  command: string,
+  env: Record<string, string | undefined> = Bun.env,
+): Promise<string | null> {
   if (command.length === 0) return null;
-
-  if (command.includes('/') || command.includes('\\')) {
-    if (await isFile(command)) {
-      if (process.platform !== 'win32' || (await isExecutableFile(command))) return command;
-    }
-    return null;
+  if (hasPathSeparator(command)) {
+    // Already a path: Bun.which verifies it in place, whatever PATH says.
+    return Bun.which(command, { PATH: '' }) === null ? null : command;
   }
-
-  const pathValue = env.PATH ?? env.Path ?? '';
-  const directories = pathValue.split(path.delimiter).filter((entry) => entry.length > 0);
-  const extensions =
-    process.platform === 'win32'
-      ? (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD')
-          .split(';')
-          .filter((entry) => entry.length > 0)
-      : [''];
-
-  for (const directory of directories) {
-    for (const extension of extensions) {
-      const candidate = path.join(directory, `${command}${extension}`);
-      if (process.platform === 'win32') {
-        if (await isExecutableFile(candidate)) return candidate;
-        continue;
-      }
-      if ((await isFile(candidate)) && (await isExecutableFile(candidate))) return candidate;
-    }
-  }
-  return null;
+  return Bun.which(command, { PATH: env.PATH ?? env.Path });
 }
 
 function loginCommandFor(preset: AgentPreset): string | null {
@@ -99,7 +62,7 @@ function loginCommandFor(preset: AgentPreset): string | null {
 }
 
 export interface ResolvePresetOptions {
-  env?: NodeJS.ProcessEnv;
+  env?: Record<string, string | undefined>;
 }
 
 /**
@@ -112,7 +75,7 @@ export interface ResolvePresetOptions {
  * - `custom` requires a configured command (validated at config load).
  */
 export async function resolvePreset(agent: AgentConfig, options: ResolvePresetOptions = {}): Promise<AcpPreset> {
-  const env = options.env ?? process.env;
+  const env = options.env ?? Bun.env;
 
   if (agent.command) {
     const resolved = await resolveOnPath(agent.command, env);

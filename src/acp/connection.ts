@@ -1,4 +1,3 @@
-import { Readable, Writable } from 'node:stream';
 import {
   client,
   ndJsonStream,
@@ -28,7 +27,7 @@ export interface ConnectAcpOptions {
   args: string[];
   /** Working directory for the agent process and the ACP session. */
   cwd: string;
-  env?: NodeJS.ProcessEnv;
+  env?: Record<string, string | undefined>;
   clientName?: string;
   clientVersion?: string;
   /** Login command named in auth errors, e.g. `claude login`. */
@@ -109,7 +108,7 @@ function mapTerminalError(error: unknown, options: ConnectAcpOptions, spawned: S
   return (async (): Promise<Error> => {
     // Every Acp* error already carries its own code and message.
     if (error instanceof AcpError) return error;
-    // The stream usually closes slightly before the process 'exit' event.
+    // The stream usually closes slightly before the process exit is observed.
     let exit = spawned.exitInfo();
     if (exit === null) {
       exit = await Promise.race([spawned.exit, sleep(250).then((): AgentExit | null => null)]);
@@ -165,7 +164,7 @@ async function setupSession(
   const logger = options.logger ?? silentLogger;
   return new Promise<SetupOutcome>((resolve, reject) => {
     let settled = false;
-    let deadlineTimer: NodeJS.Timeout | undefined;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 
     const cleanup = (): void => {
       if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
@@ -329,8 +328,8 @@ async function promptTurn(
   return new Promise<TurnResult>((resolve) => {
     let settled = false;
     let pendingKind: 'cancelled' | 'timeout' | null = null;
-    let graceTimer: NodeJS.Timeout | undefined;
-    let timeoutTimer: NodeJS.Timeout | undefined;
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
 
     const clearTimers = (): void => {
       if (graceTimer !== undefined) clearTimeout(graceTimer);
@@ -396,6 +395,22 @@ async function shutdownAgent(spawned: SpawnedAgent): Promise<void> {
 }
 
 /**
+ * Writable side of the transport: every message is written to the agent's
+ * stdin and flushed at once. A `FileSink` buffers, and this is a
+ * request/response protocol. Closing the stream ends stdin like `endInput`.
+ */
+function agentStdin(child: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, endInput: () => void): WritableStream<Uint8Array> {
+  return new WritableStream<Uint8Array>({
+    async write(chunk) {
+      await child.stdin.write(chunk);
+      await child.stdin.flush();
+    },
+    close: endInput,
+    abort: endInput,
+  });
+}
+
+/**
  * Spawn an ACP agent, connect over ndjson stdio, initialize, resume or create
  * a session, run one prompt to completion, and shut the agent down cleanly.
  *
@@ -417,22 +432,18 @@ export async function connectAcp(options: ConnectAcpOptions, spec: AcpPromptSpec
     logger,
   });
 
-  // A failed spawn reports asynchronously; give it one tick so the caller gets
+  // A failed spawn is settled before spawnAcpAgent returns; the caller gets
   // the clear "command not found" error instead of a broken stream.
-  await new Promise<void>((resolve) => {
-    setImmediate(resolve);
-  });
   const earlyExit = spawned.exitInfo();
-  if (earlyExit?.spawnError) {
-    throw new AcpSpawnError(earlyExit.spawnError.message, {
+  const child = spawned.child;
+  if (earlyExit?.spawnError || child === undefined) {
+    throw new AcpSpawnError(earlyExit?.spawnError?.message ?? `failed to start agent command ${options.command}`, {
       details: { command: options.command, cwd: options.cwd },
     });
   }
 
-  const stream = ndJsonStream(
-    Writable.toWeb(spawned.child.stdin as NodeJS.WritableStream),
-    Readable.toWeb(spawned.child.stdout as NodeJS.ReadableStream),
-  );
+  // ndJsonStream takes plain web streams: the child's stdout is already one.
+  const stream = ndJsonStream(agentStdin(child, spawned.endInput), child.stdout);
 
   const app = client({ name: options.clientName ?? PACKAGE_NAME });
   const queue = new SessionUpdateQueue();
@@ -485,31 +496,28 @@ export interface AcpProbeResult {
 }
 
 /**
- * Doctor probe: verifies the transport primitives this runner needs (web
- * stream adaptation plus ndjson framing) without spawning an agent.
+ * Doctor probe: verifies the transport primitives this runner needs (ndjson
+ * framing over plain web streams) without spawning an agent.
  */
 export async function probeAcp(): Promise<AcpProbeResult> {
-  const sink = new Writable({
-    write(_chunk, _encoding, callback): void {
-      callback();
+  // A bare sink accepts and discards writes, like the child's stdin would.
+  const sink = new WritableStream<Uint8Array>();
+  // Real child stdout yields byte chunks; mirror that so the ndjson line
+  // buffer sees actual bytes.
+  const source = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"jsonrpc":"2.0","method":"probe/ping","params":{}}\n'));
+      controller.close();
     },
   });
-  // The fake agent's real child stdout yields Buffer chunks; mirror that so
-  // the ndjson line buffer sees actual bytes.
-  const source = new Readable({
-    read(): void {},
-  });
-  source.push(Buffer.from('{"jsonrpc":"2.0","method":"probe/ping","params":{}}\n', 'utf8'));
-  source.push(null);
 
-  const webOut = Writable.toWeb(sink);
-  const stream = ndJsonStream(webOut, Readable.toWeb(source));
+  const stream = ndJsonStream(sink, source);
 
   const reader = stream.readable.getReader();
   const first = await reader.read();
   await reader.cancel().catch(() => {});
   try {
-    await webOut.close();
+    await sink.close();
   } catch {
     // The readable cancel can close the writable first.
   }
@@ -519,7 +527,7 @@ export async function probeAcp(): Promise<AcpProbeResult> {
   }
   return {
     ok: true,
-    runtime: `node ${process.versions.node}`,
+    runtime: `bun ${Bun.version}`,
     note: 'ACP stdio transport available',
   };
 }

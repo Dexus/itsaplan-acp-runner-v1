@@ -1,9 +1,8 @@
-import { execFile } from 'node:child_process';
-import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomic } from '../util/atomic.js';
 import { DEFAULT_STATE_DIR, DEFAULT_TIMEOUT_MS, expandHome } from '../config/schema.js';
 import { AppError } from '../util/errors.js';
+import { commandFailure, runRaw, spawnFailure, type RawCommandResult } from '../util/exec.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import { sleep } from '../util/sleep.js';
 import { readResultFile } from '../report/result.js';
@@ -97,7 +96,7 @@ export interface OrcaCliOptions {
   /** Orca executable; defaults to `orca` resolved through `env.PATH`. */
   binary?: string;
   cwd?: string;
-  env?: NodeJS.ProcessEnv;
+  env?: Record<string, string | undefined>;
   /** Default per-call timeout (default 30s). */
   timeoutMs?: number;
   maxBuffer?: number;
@@ -119,13 +118,13 @@ interface RawExecution {
 
 /**
  * Thin wrapper around the `orca` CLI. Every `call` appends `--json` and parses
- * the `{ ok, result, error }` envelope. Uses `execFile` only — never a shell —
- * and never logs the child environment.
+ * the `{ ok, result, error }` envelope. Spawns the binary directly — never a
+ * shell — and never logs the child environment.
  */
 export class OrcaCli {
   readonly binary: string;
   private readonly cwd: string | undefined;
-  private readonly env: NodeJS.ProcessEnv;
+  private readonly env: Record<string, string | undefined>;
   private readonly timeoutMs: number;
   private readonly maxBuffer: number;
   private readonly signal: AbortSignal | undefined;
@@ -133,7 +132,7 @@ export class OrcaCli {
   constructor(options: OrcaCliOptions = {}) {
     this.binary = options.binary ?? 'orca';
     this.cwd = options.cwd;
-    this.env = options.env ?? process.env;
+    this.env = options.env ?? Bun.env;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.maxBuffer = options.maxBuffer ?? 16 * 1024 * 1024;
     this.signal = options.signal;
@@ -238,50 +237,39 @@ export class OrcaCli {
     return { stdout: raw.stdout, stderr: raw.stderr };
   }
 
-  private exec(args: string[], options: OrcaCallOptions): Promise<RawExecution> {
+  private async exec(args: string[], options: OrcaCallOptions): Promise<RawExecution> {
     this.signal?.throwIfAborted();
-    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
-    return new Promise((resolve) => {
-      const child = execFile(
-        this.binary,
-        args,
-        {
-          cwd: this.cwd,
-          timeout: timeoutMs,
-          maxBuffer: this.maxBuffer,
-          encoding: 'utf8',
-          env: this.env,
-          windowsHide: true,
-        },
-        (error, stdout, stderr) => {
-          this.signal?.removeEventListener('abort', abort);
-          const out = typeof stdout === 'string' ? stdout : '';
-          const err = typeof stderr === 'string' ? stderr : '';
-          if (!error) {
-            resolve({ stdout: out, stderr: err, exitCode: 0 });
-            return;
-          }
-          const exitCode = typeof error.code === 'number' ? error.code : null;
-          let failure: 'spawn' | 'timeout' | undefined;
-          if ((error as { killed?: boolean }).killed === true) failure = 'timeout';
-          else if (exitCode === null) failure = 'spawn';
-          resolve({
-            stdout: out,
-            stderr: err,
-            exitCode,
-            ...(failure ? { failure, failureMessage: error.message } : {}),
-          });
-        },
-      );
-      const abort = (): void => { child.kill('SIGKILL'); };
-      this.signal?.addEventListener('abort', abort, { once: true });
-      if (child.stdin) {
+    let raw: RawCommandResult;
+    try {
+      raw = await runRaw(this.binary, args, {
+        cwd: this.cwd,
+        env: this.env,
         // Always close stdin: a child that reads stdin would otherwise block
-        // forever. The child may exit before reading; ignore EPIPE.
-        child.stdin.on('error', () => {});
-        child.stdin.end(options.input ?? '');
-      }
-    });
+        // forever. The child may exit before reading.
+        stdin: new Blob([options.input ?? '']),
+        timeoutMs: options.timeoutMs ?? this.timeoutMs,
+        maxBuffer: this.maxBuffer,
+        signal: this.signal,
+      });
+    } catch (error) {
+      // Bun.spawn reports a binary it cannot start by throwing.
+      return { stdout: '', stderr: '', exitCode: null, failure: 'spawn', failureMessage: spawnFailure(this.binary, error) };
+    }
+    const stdout = raw.stdout;
+    const stderr = raw.stderr;
+    const exitCode = raw.exitCode;
+    if (exitCode !== null) return { stdout, stderr, exitCode };
+    // A signal ended the process. The timer and maxBuffer kill with
+    // `killSignal` (SIGTERM); an aborted run is SIGKILLed, which leaves no
+    // exit code either and is reported as a spawn failure, as before.
+    const timedOut = raw.signal === 'SIGTERM';
+    return {
+      stdout,
+      stderr,
+      exitCode,
+      failure: timedOut ? 'timeout' : 'spawn',
+      failureMessage: commandFailure(this.binary, args, stderr),
+    };
   }
 }
 
@@ -370,7 +358,7 @@ export function orcaRunRegistryPath(stateDir: string): string {
 
 async function readRunRegistry(filePath: string): Promise<OrcaRunRegistry> {
   try {
-    const parsed = asRecord(JSON.parse(await fs.readFile(filePath, 'utf8')));
+    const parsed = asRecord(JSON.parse(await Bun.file(filePath).text()));
     const runs = asRecord(parsed?.runs);
     if (!runs) return { version: 1, runs: {} };
     const result: OrcaRunRegistry = { version: 1, runs: {} };

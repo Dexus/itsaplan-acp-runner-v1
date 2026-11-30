@@ -300,6 +300,6 @@ describe('probeAcp', () => {
   it('verifies the stdio transport', async () => {
     const result = await probeAcp();
     expect(result.ok).toBe(true);
-    expect(result.runtime).toContain('node');
+    expect(result.runtime).toContain('bun');
   });
 });

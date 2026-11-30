@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { hasPathSeparator, spawnError, spawnFailure, type ProcessSignal } from '../util/exec.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import { sleep } from '../util/sleep.js';
 
@@ -29,9 +29,12 @@ const CHILD_ENV_KEYS_WIN = new Set([
  * `LC_*` locale variants), then `extra` (agent `env` config and any
  * task variables) applied in full.
  */
-export function childEnvironment(parent: NodeJS.ProcessEnv, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+export function childEnvironment(
+  parent: Record<string, string | undefined>,
+  extra: Record<string, string | undefined> = {},
+): Record<string, string | undefined> {
   const allowed = process.platform === 'win32' ? CHILD_ENV_KEYS_WIN : CHILD_ENV_KEYS;
-  const env: NodeJS.ProcessEnv = {};
+  const env: Record<string, string | undefined> = {};
   for (const [key, value] of Object.entries(parent)) {
     if (value === undefined) continue;
     const upper = key.toUpperCase();
@@ -44,7 +47,7 @@ export interface SpawnAcpOptions {
   command: string;
   args: string[];
   cwd: string;
-  env?: NodeJS.ProcessEnv;
+  env?: Record<string, string | undefined>;
   /** stderr ring buffer size (default 64 KiB). */
   stderrLimitBytes?: number;
   logger?: Logger;
@@ -52,13 +55,14 @@ export interface SpawnAcpOptions {
 
 export interface AgentExit {
   code: number | null;
-  signal: NodeJS.Signals | null;
+  signal: ProcessSignal | null;
   /** Set when the process could not be spawned at all. */
   spawnError?: Error;
 }
 
 export interface SpawnedAgent {
-  readonly child: ChildProcess;
+  /** The child process; undefined when it could not be spawned (see `exitInfo().spawnError`). */
+  readonly child: Bun.Subprocess<'pipe', 'pipe', 'pipe'> | undefined;
   readonly pid: number | undefined;
   /** Resolves once the child is gone; never rejects. */
   readonly exit: Promise<AgentExit>;
@@ -81,30 +85,13 @@ export interface SpawnedAgent {
  * Spawn an ACP agent process with piped stdio. The caller drives stdin and
  * stdout; this wrapper keeps a bounded stderr ring, an exit promise that never
  * rejects, and a kill escalation path (SIGTERM then SIGKILL).
+ *
+ * `Bun.spawn` reports a command it cannot start by throwing synchronously, so
+ * a failed spawn settles `exit` at once with `spawnError`.
  */
 export async function spawnAcpAgent(options: SpawnAcpOptions): Promise<SpawnedAgent> {
   const logger = options.logger ?? silentLogger;
   const limit = Math.max(1024, options.stderrLimitBytes ?? STDERR_RING_BYTES);
-
-  const child = spawn(options.command, options.args, {
-    cwd: options.cwd,
-    env: childEnvironment(process.env, options.env),
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-
-  // A dead socket must never crash the runner with an unhandled 'error'.
-  for (const stream of [child.stdin, child.stdout, child.stderr]) {
-    stream?.on('error', (error: Error) => {
-      logger.debug('agent stream error', { pid: child.pid, error: error.message });
-    });
-  }
-
-  let stderr = Buffer.alloc(0);
-  child.stderr?.on('data', (chunk: Buffer) => {
-    const combined = Buffer.concat([stderr, chunk]);
-    stderr = combined.length > limit ? combined.subarray(combined.length - limit) : combined;
-  });
 
   let exitInfo: AgentExit | null = null;
   const exitWaiters: Array<(info: AgentExit) => void> = [];
@@ -117,54 +104,98 @@ export async function spawnAcpAgent(options: SpawnAcpOptions): Promise<SpawnedAg
     exitWaiters.push(resolve);
   });
 
-  child.once('exit', (code, signal) => {
-    settleExit({ code: code ?? null, signal: signal ?? null });
-  });
-  child.once('error', (error: Error) => {
-    // For a failed spawn, 'exit' may never fire; 'error' is authoritative.
-    const errno = (error as NodeJS.ErrnoException).code;
-    const detail =
-      errno === 'ENOENT'
-        ? `agent command not found: ${options.command}`
-        : `failed to start agent command ${options.command}: ${error.message}`;
-    settleExit({ code: null, signal: null, spawnError: new Error(detail) });
-  });
-
+  const env = childEnvironment(Bun.env, options.env);
+  let stderr = new Uint8Array(0);
   let inputEnded = false;
+  let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'> | undefined;
 
-  const sendSignal = (signal: NodeJS.Signals): void => {
+  try {
+    // Bun.spawn locates the executable through the parent's PATH and ignores
+    // env.PATH; resolve it through the child's PATH first. A command that
+    // already names a path is left for Bun.spawn to report ENOENT or EACCES.
+    const executable = hasPathSeparator(options.command) ? options.command : Bun.which(options.command, { PATH: env.PATH });
+    if (executable === null) throw spawnError(options.command, 'ENOENT');
+    proc = Bun.spawn({
+      cmd: [executable, ...options.args],
+      cwd: options.cwd,
+      env,
+      stdin: 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      windowsHide: true,
+    });
+  } catch (error) {
+    // For a failed spawn no exit will ever happen; this is authoritative.
+    const detail =
+      (error as { code?: unknown }).code === 'ENOENT'
+        ? `agent command not found: ${options.command}`
+        : `failed to start agent command ${options.command}: ${spawnFailure(options.command, error)}`;
+    settleExit({ code: null, signal: null, spawnError: new Error(detail) });
+  }
+
+  if (proc !== undefined) {
+    const child = proc;
+    const pid = child.pid;
+
+    // Bounded stderr ring for crash reports. A dead socket must never crash
+    // the runner: a failed read is logged, not thrown.
+    const readStderr = async (stream: ReadableStream<Uint8Array>): Promise<void> => {
+      const reader = stream.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) return;
+          const combined = new Uint8Array(stderr.length + value.byteLength);
+          combined.set(stderr);
+          combined.set(value, stderr.length);
+          stderr = combined.length > limit ? combined.slice(combined.length - limit) : combined;
+        }
+      } catch (error) {
+        logger.debug('agent stream error', { pid, error: (error as Error).message });
+      }
+    };
+    void readStderr(child.stderr);
+
+    // `exited` never rejects; the number it resolves with (137/143 after a
+    // kill) is not the exit code, so the classification comes from the fields.
+    void child.exited.then(() => settleExit({ code: child.exitCode, signal: child.signalCode }));
+  }
+
+  const sendSignal = (signal: 'SIGTERM' | 'SIGKILL'): void => {
     try {
-      child.kill(signal);
+      proc?.kill(signal);
     } catch (error) {
-      logger.debug('failed to signal agent', { pid: child.pid, signal, error: (error as Error).message });
+      logger.debug('failed to signal agent', { pid: proc?.pid, signal, error: (error as Error).message });
     }
   };
 
   return {
-    child,
-    pid: child.pid,
+    child: proc,
+    pid: proc?.pid,
     exit,
     exitInfo: () => exitInfo,
     exited: () => exitInfo !== null,
-    stderrTail: () => stderr.toString('utf8'),
+    stderrTail: () => new TextDecoder().decode(stderr),
     endInput: () => {
-      if (inputEnded) return;
+      if (inputEnded || proc === undefined) return;
       inputEnded = true;
       try {
-        child.stdin?.end();
+        // `end()` can still be flushing when the child is already gone; that
+        // failure is not an error of the runner.
+        void Promise.resolve(proc.stdin.end()).catch(() => {});
       } catch {
         // The child may already be gone.
       }
     },
     kill: async (graceMs: number = DEFAULT_KILL_GRACE_MS): Promise<void> => {
-      if (exitInfo !== null) return;
-      logger.info('terminating agent process', { pid: child.pid, graceMs });
+      if (proc === undefined || exitInfo !== null) return;
+      logger.info('terminating agent process', { pid: proc.pid, graceMs });
       sendSignal('SIGTERM');
       if (exitInfo === null) {
         await Promise.race([exit, sleep(graceMs)]);
       }
       if (exitInfo === null) {
-        logger.warn('agent did not exit after SIGTERM; sending SIGKILL', { pid: child.pid });
+        logger.warn('agent did not exit after SIGTERM; sending SIGKILL', { pid: proc.pid });
         sendSignal('SIGKILL');
         await Promise.race([exit, sleep(1_000)]);
       }
