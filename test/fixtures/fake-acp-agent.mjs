@@ -9,6 +9,14 @@
  *   crash              exits non-zero right after session/prompt starts
  *   slow               keeps the prompt pending until session/cancel
  *   slow-end-turn      like slow, but answers the cancel with end_turn (non-compliant agent)
+ *   ignore-cancel      never answers the prompt and exits 0 on SIGTERM
+ *   hold-stdout        like ignore-cancel, with a background child (its pid is
+ *                      the message) that keeps stdout open after the exit
+ *   last-words         ignores the cancel; on SIGTERM its last message and its answer
+ *                      reach the pipe a moment after it exited
+ *   answer-on-kill     ignores the cancel and stdin EOF; answers on SIGTERM and exits a moment later
+ *   crash-new          fails session/new by exiting 7
+ *   exit-zero          exits 0 in the middle of the prompt
  *   no-load            advertises agentCapabilities.loadSession: false
  *   auth-required      fails session/new with -32000
  *   tool-calls         emits tool_call + tool_call_update + usage_update
@@ -184,6 +192,39 @@ async function handlePrompt(id, params) {
       if (session) session.pendingCancel = { id, stopReason: 'end_turn' };
       return;
     }
+    case 'exit-zero': {
+      messageChunk(sessionId, 'leaving early\n');
+      process.exit(0);
+    }
+    case 'ignore-cancel':
+    case 'hold-stdout': {
+      process.on('SIGTERM', () => process.exit(0));
+      const holder = MODE === 'hold-stdout' ? Bun.spawn(['sleep', '45'], { stdout: 'inherit' }) : null;
+      messageChunk(sessionId, holder === null ? 'working; session/cancel is ignored\n' : String(holder.pid));
+      return;
+    }
+    case 'last-words': {
+      process.on('SIGTERM', () => {
+        const update = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'last words' } };
+        const lines = [
+          { jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } },
+          { jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } },
+        ].map((line) => JSON.stringify(line));
+        // A child that shares stdout writes them, so they are always later than the exit.
+        Bun.spawn(['sh', '-c', 'sleep 0.3; printf "%s\\n" "$@"', 'sh', ...lines], { stdout: 'inherit' });
+        process.exit(0);
+      });
+      messageChunk(sessionId, 'working; ');
+      return;
+    }
+    case 'answer-on-kill': {
+      process.on('SIGTERM', () => {
+        respond(id, { stopReason: 'end_turn' });
+        setTimeout(() => process.exit(0), 500);
+      });
+      messageChunk(sessionId, 'working; ');
+      return;
+    }
     case 'silent': {
       respond(id, { stopReason: 'end_turn' });
       return;
@@ -340,6 +381,10 @@ function handleLine(line) {
           authMethods: [{ id: 'fake-login', type: 'agent', name: 'Fake agent login' }],
         });
         return;
+      }
+      if (MODE === 'crash-new') {
+        process.stderr.write('no session today\n');
+        process.exit(7);
       }
       sessionCounter += 1;
       // Live smokes can force a UUID (the server's /events session binding

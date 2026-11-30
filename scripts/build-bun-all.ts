@@ -25,7 +25,7 @@ for (const target of targets) {
   const outfile = path.join(outDir, target.os === 'windows' ? 'itsaplan-acp.exe' : 'itsaplan-acp');
   process.stdout.write(`\n==> building ${label} -> ${outfile}\n`);
   const result = Bun.spawnSync(
-    ['bun', 'build', '--compile', '--minify', 'src/cli.ts', `--target=bun-${label}`, '--outfile', outfile],
+    ['bun', 'build', '--compile', '--no-compile-autoload-dotenv', '--no-compile-autoload-bunfig', '--minify', 'src/cli.ts', `--target=bun-${label}`, '--outfile', outfile],
     { stdio: ['inherit', 'inherit', 'inherit'] },
   );
   if (result.exitCode !== 0) {

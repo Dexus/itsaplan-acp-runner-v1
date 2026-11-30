@@ -23,13 +23,13 @@ export interface DoctorCheck {
 /** How many board issues doctor scans for foreign machine markers. */
 const BOARD_MACHINE_SCAN_LIMIT = 10;
 
-/** The runtime check: this CLI only runs on Bun, 1.4.0 or newer. */
-function runtimeCheck(): DoctorCheck {
-  const supported = Bun.semver.satisfies(Bun.version, '>=1.4.0');
+/** The runtime check: this CLI only runs on Bun, 1.4.3 or newer. */
+export function runtimeCheck(version: string = Bun.version): DoctorCheck {
+  const supported = Bun.semver.satisfies(version, '>=1.4.3');
   return {
     name: 'runtime',
     status: supported ? 'pass' : 'fail',
-    detail: supported ? `bun ${Bun.version}` : `bun ${Bun.version} (need >= 1.4.0)`,
+    detail: supported ? `bun ${version}` : `bun ${version} (need >= 1.4.3)`,
   };
 }
 

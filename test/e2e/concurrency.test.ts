@@ -3,6 +3,42 @@ import { FakeItsaplanServer } from './server.js';
 import { buildHarness, makeRemoteRepo, waitFor, type Harness, type RemoteRepo } from './harness.js';
 
 /**
+ * Run the scheduler until both runs succeeded and were reported. A run that ends
+ * any other way throws its error at once; the scheduler always stops, so it
+ * cannot claim the next test's runs.
+ */
+async function runUntilBothSucceed(
+  server: FakeItsaplanServer,
+  harness: Harness,
+  runA: string,
+  runB: string,
+): Promise<void> {
+  const scheduler = harness.buildScheduler({ once: false, heartbeatIntervalMs: 2_000 });
+  const done = scheduler.run();
+  try {
+    // Wait for the results AND the ledger rows: stopping on the report alone
+    // races the ledger's status update.
+    await waitFor(
+      () => {
+        const runs = harness.ledger.listRuns({ limit: 10 });
+        const bad = runs.find((run) => run.status === 'failed' || run.status === 'canceled');
+        if (bad !== undefined) throw new Error(`run ${bad.id} ended ${bad.status}: ${bad.error}`);
+        return (
+          server.queueResults.has(runA) &&
+          server.queueResults.has(runB) &&
+          runs.filter((run) => run.status === 'success').length >= 2
+        );
+      },
+      50_000,
+      100,
+    );
+  } finally {
+    scheduler.stop();
+    await done;
+  }
+}
+
+/**
  * Concurrency: the queue and the board both have the same issue available.
  * The queue wins; the board scan finds the issue lease held and skips it, so
  * exactly one run happens.
@@ -122,20 +158,7 @@ describe('e2e instance-level concurrency cap', () => {
     server.enqueueRun({ id: runA, issueId: issues[0], issueIdentifier: `APP-${issues[0]}`, apiKey: 'key-a' });
     server.enqueueRun({ id: runB, issueId: issues[1], issueIdentifier: `APP-${issues[1]}`, apiKey: 'key-b' });
 
-    const scheduler = harness.buildScheduler({ once: false, heartbeatIntervalMs: 2_000 });
-    const done = scheduler.run();
-    // Wait for the results AND the ledger rows: stopping on the report alone
-    // races the ledger's status update.
-    await waitFor(
-      () =>
-        server.queueResults.has(runA) &&
-        server.queueResults.has(runB) &&
-        harness.ledger.listRuns({ limit: 10 }).filter((run) => run.status === 'success').length >= 2,
-      60_000,
-      100,
-    );
-    scheduler.stop();
-    await done;
+    await runUntilBothSucceed(server, harness, runA, runB);
 
     return harness.ledger
       .listRuns({ limit: 10 })
@@ -208,18 +231,7 @@ describe('e2e per-agent queue concurrency', () => {
     server.enqueueRun({ id: runA, issueId: issues[0], issueIdentifier: `APP-${issues[0]}` });
     server.enqueueRun({ id: runB, issueId: issues[1], issueIdentifier: `APP-${issues[1]}` });
 
-    const scheduler = harness.buildScheduler({ once: false, heartbeatIntervalMs: 2_000 });
-    const done = scheduler.run();
-    await waitFor(
-      () =>
-        server.queueResults.has(runA) &&
-        server.queueResults.has(runB) &&
-        harness.ledger.listRuns({ limit: 10 }).filter((run) => run.status === 'success').length >= 2,
-      60_000,
-      100,
-    );
-    scheduler.stop();
-    await done;
+    await runUntilBothSucceed(server, harness, runA, runB);
   }
 
   function successIntervals(): Array<{ startedAt: number; endedAt: number }> {

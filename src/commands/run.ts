@@ -6,7 +6,6 @@ import { parseFlags, stringFlag, booleanFlag } from './args.js';
 import {
   requireConfig,
   requireLedger,
-  writeBeforeExit,
   type CommandContext,
   type CommandDefinition,
   type CommandResult,
@@ -87,23 +86,22 @@ async function runCommand(args: string[], context: CommandContext): Promise<Comm
     stateDir: config.stateDir,
   });
 
+  // `on`, not `once`: while a fired `once` listener runs, no listener is left and
+  // a second signal takes the default action, which kills without the line.
+  let signaled = false;
   const onSignal = (signal: string): void => {
+    if (signaled) {
+      context.stderr.write('\nforcing exit\n');
+      process.exit(130);
+    }
+    signaled = true;
     context.stderr.write(`\n${signal} received; stopping claims and canceling active runs (again to force)...\n`);
     scheduler.stop();
   };
-  const forceExit = (): void => {
-    writeBeforeExit(context, '\nforcing exit\n');
-    process.exit(130);
-  };
-  const onFirstSignal = (signal: string): void => {
-    onSignal(signal);
-    process.once('SIGINT', forceExit);
-    process.once('SIGTERM', forceExit);
-  };
-  const onSigInt = (): void => onFirstSignal('SIGINT');
-  const onSigTerm = (): void => onFirstSignal('SIGTERM');
-  process.once('SIGINT', onSigInt);
-  process.once('SIGTERM', onSigTerm);
+  const onSigInt = (): void => onSignal('SIGINT');
+  const onSigTerm = (): void => onSignal('SIGTERM');
+  process.on('SIGINT', onSigInt);
+  process.on('SIGTERM', onSigTerm);
 
   let summary: SchedulerSummary;
   try {
@@ -111,8 +109,6 @@ async function runCommand(args: string[], context: CommandContext): Promise<Comm
   } finally {
     process.removeListener('SIGINT', onSigInt);
     process.removeListener('SIGTERM', onSigTerm);
-    process.removeListener('SIGINT', forceExit);
-    process.removeListener('SIGTERM', forceExit);
     await lock.release().catch(() => {});
   }
 

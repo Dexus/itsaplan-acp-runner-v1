@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, spyOn } from 'bun:test';
 import { probeAcp } from '../../src/acp/connection.js';
 import { AcpAuthRequiredError, AcpCrashError, AcpError, AcpTimeoutError } from '../../src/acp/errors.js';
 import type { RunEvent } from '../../src/backends/types.js';
@@ -240,6 +240,187 @@ describe('connectAcp against the fake agent', () => {
     expect((error as Error).message).toContain('700ms');
     await fs.rm(cwd, { recursive: true, force: true });
   }, 15_000);
+
+  it('reports a timeout when the agent ignores the cancel and exits 0 on the kill', async () => {
+    const cwd = await tempWorkspace();
+    const { error, events } = await runFakeAgent({ cwd, mode: 'ignore-cancel', timeoutMs: 5_000, cancelGraceMs: 300 });
+    expect(joinedMessages(events)).toContain('working');
+    expect(error?.message).toBe('the agent did not finish within 5000ms');
+    expect(error).toBeInstanceOf(AcpTimeoutError);
+    await fs.rm(cwd, { recursive: true, force: true });
+  }, 30_000);
+
+  it('reports a cancel when the agent ignores it and exits 0 on the kill', async () => {
+    const cwd = await tempWorkspace();
+    const controller = new AbortController();
+    const { outcome, error } = await runFakeAgent({
+      cwd,
+      mode: 'ignore-cancel',
+      signal: controller.signal,
+      cancelGraceMs: 300,
+      onEvent: (event) => {
+        if (event.type === 'message') controller.abort();
+      },
+    });
+    expect(error).toBeUndefined();
+    expect(outcome?.canceled).toBe(true);
+    expect(outcome?.stopReason).toBe('cancelled');
+    await fs.rm(cwd, { recursive: true, force: true });
+  }, 30_000);
+
+  it('settles a canceled turn although a background child keeps the killed agent\'s stdout open', async () => {
+    const cwd = await tempWorkspace();
+    const controller = new AbortController();
+    let holder = 0;
+    let abortedAt = 0;
+    const { outcome, error } = await runFakeAgent({
+      cwd,
+      mode: 'hold-stdout',
+      signal: controller.signal,
+      cancelGraceMs: 300,
+      onEvent: (event) => {
+        if (event.type !== 'message') return;
+        holder = Number(event.text);
+        abortedAt = Date.now();
+        controller.abort();
+      },
+    });
+    // The grace plus two seconds for the last output, and room for a loaded machine.
+    expect(Date.now() - abortedAt).toBeLessThan(12_000);
+    // kill(0) would hit the test runner's own process group.
+    expect(holder).toBeGreaterThan(0);
+    // Throws ESRCH when the turn waited for the holder to end.
+    process.kill(holder, 'SIGKILL');
+    expect(error).toBeUndefined();
+    expect(outcome?.canceled).toBe(true);
+    await fs.rm(cwd, { recursive: true, force: true });
+  }, 60_000);
+
+  /** A turn whose agent is killed while a process it left behind keeps stdout open. */
+  async function heldTurn(options: { cancelGraceMs: number; abort?: 'at once' | 'after the timeout' }) {
+    const cwd = await tempWorkspace();
+    const log = path.join(cwd, 'requests.log');
+    const controller = new AbortController();
+    let holder = 0;
+    const canceled = async (): Promise<boolean> => (await readRequestLog(log)).some((entry) => entry.method === 'session/cancel');
+    const run = runFakeAgent({
+      cwd,
+      mode: 'hold-stdout',
+      timeoutMs: 5_000,
+      cancelGraceMs: options.cancelGraceMs,
+      signal: controller.signal,
+      env: { FAKE_ACP_LOG: log },
+      onEvent: (event) => {
+        if (event.type !== 'message') return;
+        holder = Number(event.text);
+        if (options.abort === 'at once') controller.abort();
+      },
+    });
+    if (options.abort === 'after the timeout') {
+      while (!(await canceled())) await Bun.sleep(10);
+      controller.abort();
+    }
+    const result = await run;
+    expect(holder).toBeGreaterThan(0);
+    process.kill(holder, 'SIGKILL');
+    const methods = (await readRequestLog(log)).map((entry) => entry.method);
+    await fs.rm(cwd, { recursive: true, force: true });
+    return { ...result, cancels: methods.filter((method) => method === 'session/cancel').length };
+  }
+
+  it('reports a timeout when a background child keeps the killed agent\'s stdout open', async () => {
+    const { error } = await heldTurn({ cancelGraceMs: 300 });
+    expect(error).toBeInstanceOf(AcpTimeoutError);
+  }, 30_000);
+
+  it('keeps a cancel canceled when the deadline falls into the wait after it', async () => {
+    // The abort comes before the deadline, the kill after it.
+    const { outcome, error, cancels } = await heldTurn({ cancelGraceMs: 5_500, abort: 'at once' });
+    expect(error).toBeUndefined();
+    expect(outcome?.canceled).toBe(true);
+    expect(cancels).toBe(1);
+  }, 45_000);
+
+  it('keeps a timeout a timeout when an abort falls into the wait after it', async () => {
+    const { error, cancels } = await heldTurn({ cancelGraceMs: 1_500, abort: 'after the timeout' });
+    expect(error).toBeInstanceOf(AcpTimeoutError);
+    expect(cancels).toBe(1);
+  }, 45_000);
+
+  it('leaves no timer behind when the killed agent answers before it exits', async () => {
+    const cwd = await tempWorkspace();
+    const controller = new AbortController();
+    const timers = spyOn(globalThis, 'setTimeout');
+    try {
+      const { outcome } = await runFakeAgent({
+        cwd,
+        mode: 'answer-on-kill',
+        signal: controller.signal,
+        cancelGraceMs: 2_345,
+        onEvent: (event) => {
+          if (event.type === 'message') controller.abort();
+        },
+      });
+      expect(outcome).toMatchObject({ canceled: true, stopReason: 'end_turn' });
+      await Bun.sleep(50);
+      // Only the shutdown's own wait for the exit: the turn was over, nothing waits for its last output.
+      expect(timers.mock.calls.filter(([, ms]) => ms === 2_000)).toHaveLength(1);
+    } finally {
+      timers.mockRestore();
+    }
+    await fs.rm(cwd, { recursive: true, force: true });
+  }, 30_000);
+
+  it('keeps the last output of a killed agent, which can arrive after its exit', async () => {
+    const cwd = await tempWorkspace();
+    const controller = new AbortController();
+    const { outcome, error } = await runFakeAgent({
+      cwd,
+      mode: 'last-words',
+      signal: controller.signal,
+      cancelGraceMs: 300,
+      onEvent: (event) => {
+        if (event.type === 'message') controller.abort();
+      },
+    });
+    expect(error).toBeUndefined();
+    expect(outcome).toMatchObject({ canceled: true, stopReason: 'end_turn', lastMessage: 'working; last words' });
+    await fs.rm(cwd, { recursive: true, force: true });
+  }, 30_000);
+
+  it('reports a crash during session/new with its exit code and stderr', async () => {
+    const cwd = await tempWorkspace();
+    const { error } = await runFakeAgent({ cwd, mode: 'crash-new' });
+    expect(error).toBeInstanceOf(AcpCrashError);
+    expect(error?.message).toBe('the agent process exited unexpectedly (code 7): no session today');
+    await fs.rm(cwd, { recursive: true, force: true });
+  });
+
+  it('keeps the message of an agent that leaves with exit 0 in the middle of a turn', async () => {
+    const cwd = await tempWorkspace();
+    const { error } = await runFakeAgent({ cwd, mode: 'exit-zero' });
+    expect(error).toBeInstanceOf(AcpError);
+    expect(error?.message).toBe('agent failed: ACP connection closed');
+    await fs.rm(cwd, { recursive: true, force: true });
+  });
+
+  it('tells the permission handler that its request died when the turn times out', async () => {
+    const cwd = await tempWorkspace();
+    let dead: AbortSignal | undefined;
+    const { error } = await runFakeAgent({
+      cwd,
+      mode: 'permission',
+      timeoutMs: 5_000,
+      cancelGraceMs: 300,
+      permissions: (request) => {
+        dead = request.signal;
+        return new Promise(() => {}); // a prompt nobody answers
+      },
+    });
+    expect(error).toBeInstanceOf(AcpTimeoutError);
+    expect(dead?.aborted).toBe(true);
+    await fs.rm(cwd, { recursive: true, force: true });
+  }, 30_000);
 
   it('kills an agent that never answers initialize within the timeout', async () => {
     const cwd = await tempWorkspace();

@@ -22,6 +22,7 @@ import {
   currentBranch,
   diffStat,
   fetchBranch,
+  GitError,
   headSha,
   isInsideWorkTree,
   logOneline,
@@ -105,6 +106,43 @@ export interface PushResult extends Workspace {
 function projectKeyFromRef(projectRef: string): string {
   const separator = projectRef.indexOf('/');
   return separator === -1 ? projectRef : projectRef.slice(separator + 1);
+}
+
+/** Settles with the last queued section per repository; see `inRepoOrder`. Exported for the test that it empties. */
+export const repoQueues = new Map<string, Promise<void>>();
+
+/**
+ * Run `work` after every earlier section on the same repository. `git worktree
+ * add` creates its `commondir` file before filling it, and a concurrent
+ * `worktree add`, `worktree list` or `fetch` that reads it empty dies ("failed
+ * to read .git/worktrees/<name>/commondir"). A fetch can hang on its remote, so
+ * it stays outside and only a lost one is repeated here (`WorkspaceManager.fetch`),
+ * where it can hold up the others until its timeout.
+ * shortcut: one process only, and a linked worktree or a subfolder given as `repo`
+ * counts as another repository; use a lock file in the common git dir if that
+ * bites. A hook that leaves a job behind makes every `worktree add` hold the queue
+ * until its timeout; read git's exit instead of the end of its output if that does.
+ */
+async function inRepoOrder<T>(repo: string, signal: AbortSignal | undefined, work: () => Promise<T>): Promise<T> {
+  // An abort from before the listener below is in place.
+  signal?.throwIfAborted();
+  const before = repoQueues.get(repo);
+  const done = Promise.withResolvers<void>();
+  const last = Promise.all([before, done.promise]).then(() => {
+    if (repoQueues.get(repo) === last) repoQueues.delete(repo);
+  });
+  repoQueues.set(repo, last);
+  const aborted = Promise.withResolvers<void>();
+  const onAbort = (): void => aborted.resolve();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    await Promise.race([before, aborted.promise]);
+    signal?.throwIfAborted();
+    return await work();
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    done.resolve();
+  }
 }
 
 /**
@@ -226,111 +264,12 @@ export class WorkspaceManager {
 
     const issueId = this.issueLedgerId(input);
     const branch = branchNameFor(this.branchTemplate, input.identifier);
-    const canonical = this.canonicalWorktreePath(input);
     const baseRef = await this.resolveBase();
+    // Outside the queue: waiting for another run of this issue must not hold up the other issues.
     const lease = await this.acquireIssueLease(issueId, options.leaseOwner);
 
     try {
-      const existingIssue = this.ledger.getIssue(issueId);
-      const reusable = await this.validReuse(existingIssue, branch);
-
-      let workspacePath: string | null = reusable;
-      let created = false;
-      let reused = reusable !== null;
-
-      if (!workspacePath) {
-        const worktrees = await worktreeList(this.repo, this.gitOptions);
-        const matching = worktrees.find((entry) => entry.branch === branch);
-        if (matching) {
-          const matchingPath = await fs.realpath(matching.path);
-          const rootPath = await fs.realpath(this.root);
-          // The root itself is not a managed worktree: only paths strictly
-          // inside the root may be adopted.
-          if (matchingPath === rootPath || !pathContains(rootPath, matchingPath)) {
-            throw new WorkspaceError(
-              `branch "${branch}" is checked out at ${matching.path}, which is outside the worktree root ${this.root}; refusing to move it`,
-              { branch, path: matching.path, root: this.root },
-            );
-          }
-          workspacePath = matchingPath;
-          reused = true;
-          this.logger.info('adopting existing worktree', { branch, path: matching.path });
-        } else if (await branchExists(branch, this.repo, this.gitOptions)) {
-          await this.assertPathFree(canonical);
-          await fs.mkdir(path.dirname(canonical), { recursive: true });
-          await worktreeAdd(canonical, branch, this.repo, this.gitOptions);
-          workspacePath = await fs.realpath(canonical);
-          created = true;
-          this.logger.info('created worktree for existing branch', { branch, path: canonical });
-        } else {
-          await this.assertPathFree(canonical);
-          await fs.mkdir(path.dirname(canonical), { recursive: true });
-          // Cross-machine: when the branch is already on the remote, start
-          // the local branch at the remote tip instead of the base, so a
-          // second machine continues the shared branch instead of diverging.
-          let startRef = baseRef;
-          if (this.sync === 'ff' && (await remoteExists('origin', this.repo, this.gitOptions))) {
-            try {
-              await fetchBranch('origin', branch, this.repo, this.gitOptions);
-              if (await revParse(`origin/${branch}`, this.repo, this.gitOptions)) {
-                startRef = `origin/${branch}`;
-                this.logger.info('branch exists on the remote; continuing from the remote tip', { branch });
-              }
-            } catch (error) {
-              this.logger.warn('remote check before branch creation failed; using the base', { branch, error });
-            }
-          }
-          await worktreeAddNew(canonical, branch, startRef, this.repo, this.gitOptions);
-          workspacePath = await fs.realpath(canonical);
-          created = true;
-          this.logger.info('created worktree and branch', { branch, path: canonical, base: startRef });
-        }
-      }
-
-      if (!workspacePath) {
-        throw new WorkspaceError(`failed to resolve a worktree for ${input.identifier}`, { branch });
-      }
-
-      let syncWarning: string | undefined;
-      if (!created && this.sync === 'ff') {
-        try {
-          const warning = await syncWithRemote({
-            worktreePath: workspacePath,
-            branch,
-            sync: this.sync,
-            git: this.gitOptions,
-          });
-          if (warning) {
-            syncWarning = warning;
-            this.logger.warn('worktree sync warning', { branch, warning });
-          }
-        } catch (error) {
-          syncWarning = (error as Error).message;
-          this.logger.warn('worktree sync failed', { branch, error });
-        }
-      }
-
-      const details = await readWorkspaceDetails(workspacePath, branch, baseRef, reused, this.gitOptions);
-      const workspace: EnsureResult = {
-        path: workspacePath,
-        branch,
-        base: this.base,
-        created,
-        pushed: false,
-        ...details,
-        ...(syncWarning === undefined ? {} : { syncWarning }),
-      };
-
-      this.ledger.upsertIssue({
-        id: issueId,
-        projectRef: input.projectRef,
-        issueId: input.issueId,
-        identifier: input.identifier,
-        branch,
-        worktreePath: workspacePath,
-      });
-
-      return workspace;
+      return await this.ensureWorktree(input, issueId, branch, baseRef);
     } finally {
       // A caller-provided lease owner stays held; the caller releases it when
       // the run finishes.
@@ -338,6 +277,123 @@ export class WorkspaceManager {
         this.ledger.releaseLease(lease.resource, lease.runId);
       }
     }
+  }
+
+  private async inOrder<T>(work: () => Promise<T>): Promise<T> {
+    return inRepoOrder(await fs.realpath(this.repo), this.gitOptions.signal, work);
+  }
+
+  /** `fetchBranch`, repeated once in its turn when it ran into another run's `worktree add`. */
+  private readonly fetch: typeof fetchBranch = async (...args) => {
+    try {
+      await fetchBranch(...args);
+    } catch (error) {
+      // Git's words are translated; the file names are not. Older git writes HEAD late as well.
+      if (!(error instanceof GitError && /worktrees\/[^/]+\/(commondir|HEAD)/.test(error.stderr))) throw error;
+      await this.inOrder(() => fetchBranch(...args));
+    }
+  };
+
+  /**
+   * Where a new branch starts. Cross-machine: when the branch is already on the
+   * remote, start the local branch at the remote tip instead of the base, so a
+   * second machine continues the shared branch instead of diverging.
+   */
+  private async startRef(branch: string, baseRef: string): Promise<string> {
+    if (this.sync !== 'ff' || (await branchExists(branch, this.repo, this.gitOptions))) return baseRef;
+    if (!(await remoteExists('origin', this.repo, this.gitOptions))) return baseRef;
+    try {
+      await this.fetch('origin', branch, this.repo, this.gitOptions);
+      if (await revParse(`origin/${branch}`, this.repo, this.gitOptions)) {
+        this.logger.info('branch exists on the remote; continuing from the remote tip', { branch });
+        return `origin/${branch}`;
+      }
+    } catch (error) {
+      this.logger.warn('remote check before branch creation failed; using the base', { branch, error });
+    }
+    return baseRef;
+  }
+
+  /** Adopt the branch's worktree or add one, in the repository's order. */
+  private async addWorktree(input: EnsureInput, branch: string, baseRef: string): Promise<{ path: string; created: boolean }> {
+    const canonical = this.canonicalWorktreePath(input);
+    const startRef = await this.startRef(branch, baseRef);
+    return this.inOrder(async () => {
+      const worktrees = await worktreeList(this.repo, this.gitOptions);
+      const matching = worktrees.find((entry) => entry.branch === branch);
+      if (matching) {
+        const matchingPath = await fs.realpath(matching.path);
+        const rootPath = await fs.realpath(this.root);
+        // The root itself is not a managed worktree: only paths strictly
+        // inside the root may be adopted.
+        if (matchingPath === rootPath || !pathContains(rootPath, matchingPath)) {
+          throw new WorkspaceError(
+            `branch "${branch}" is checked out at ${matching.path}, which is outside the worktree root ${this.root}; refusing to move it`,
+            { branch, path: matching.path, root: this.root },
+          );
+        }
+        this.logger.info('adopting existing worktree', { branch, path: matching.path });
+        return { path: matchingPath, created: false };
+      }
+      await this.assertPathFree(canonical);
+      await fs.mkdir(path.dirname(canonical), { recursive: true });
+      if (await branchExists(branch, this.repo, this.gitOptions)) {
+        await worktreeAdd(canonical, branch, this.repo, this.gitOptions);
+        this.logger.info('created worktree for existing branch', { branch, path: canonical });
+      } else {
+        await worktreeAddNew(canonical, branch, startRef, this.repo, this.gitOptions);
+        this.logger.info('created worktree and branch', { branch, path: canonical, base: startRef });
+      }
+      return { path: await fs.realpath(canonical), created: true };
+    });
+  }
+
+  private async ensureWorktree(input: EnsureInput, issueId: string, branch: string, baseRef: string): Promise<EnsureResult> {
+    const reusable = await this.validReuse(this.ledger.getIssue(issueId), branch);
+    const { path: workspacePath, created } =
+      reusable === null ? await this.addWorktree(input, branch, baseRef) : { path: reusable, created: false };
+
+    let syncWarning: string | undefined;
+    if (!created && this.sync === 'ff') {
+      try {
+        const warning = await syncWithRemote({
+          worktreePath: workspacePath,
+          branch,
+          sync: this.sync,
+          git: this.gitOptions,
+          fetch: this.fetch,
+        });
+        if (warning) {
+          syncWarning = warning;
+          this.logger.warn('worktree sync warning', { branch, warning });
+        }
+      } catch (error) {
+        syncWarning = (error as Error).message;
+        this.logger.warn('worktree sync failed', { branch, error });
+      }
+    }
+
+    const details = await readWorkspaceDetails(workspacePath, branch, baseRef, !created, this.gitOptions);
+    const workspace: EnsureResult = {
+      path: workspacePath,
+      branch,
+      base: this.base,
+      created,
+      pushed: false,
+      ...details,
+      ...(syncWarning === undefined ? {} : { syncWarning }),
+    };
+
+    this.ledger.upsertIssue({
+      id: issueId,
+      projectRef: input.projectRef,
+      issueId: input.issueId,
+      identifier: input.identifier,
+      branch,
+      worktreePath: workspacePath,
+    });
+
+    return workspace;
   }
 
   private async assertPathFree(candidate: string): Promise<void> {

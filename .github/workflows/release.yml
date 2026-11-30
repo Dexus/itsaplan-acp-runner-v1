@@ -49,7 +49,7 @@ jobs:
           mkdir -p "dist/bin/${{ matrix.target }}"
           binary=dist/bin/${{ matrix.target }}/itsaplan-acp
           if [ "${{ matrix.os }}" = "windows" ]; then binary="${binary}.exe"; fi
-          bun build --compile --minify src/cli.ts --target=bun-${{ matrix.target }} --outfile "$binary"
+          bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --minify src/cli.ts --target=bun-${{ matrix.target }} --outfile "$binary"
           ls -lh "$binary"
 
       - name: Smoke the built binary on its own platform

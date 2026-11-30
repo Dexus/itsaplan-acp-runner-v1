@@ -19,7 +19,7 @@ import { silentLogger, type Logger } from '../util/log.js';
 const AUTH_REQUIRED_CODE = -32_000;
 /** Grace between sending session/cancel and killing the agent. */
 const DEFAULT_CANCEL_GRACE_MS = 5_000;
-/** Time the agent gets to exit on stdin EOF before SIGTERM. */
+/** Time the agent gets to exit on stdin EOF before SIGTERM, and its last output to arrive after a kill. */
 const SHUTDOWN_EOF_GRACE_MS = 2_000;
 
 export interface ConnectAcpOptions {
@@ -345,14 +345,19 @@ async function promptTurn(
     };
 
     const escalate = (kind: 'cancelled' | 'timeout'): void => {
-      if (settled) return;
+      // The first cause wins: a deadline after a cancel, or an abort after a timeout, changes nothing.
+      if (settled || pendingKind !== null) return;
       pendingKind = kind;
       agent.notify('session/cancel', { sessionId }).catch(() => {});
       graceTimer = setTimeout(() => {
         // The agent did not settle within the grace period; kill the child.
         // Its pending prompt request then rejects and the handlers below
-        // resolve the turn with `pendingKind`.
-        void spawned.kill(cancelGraceMs);
+        // resolve the turn with `pendingKind`. A process it left behind can
+        // keep stdout open past the kill; then no reject comes and we finish
+        // here, after the time its last output gets to arrive.
+        void spawned.kill(cancelGraceMs).then(() => {
+          if (!settled) graceTimer = setTimeout(() => finish({ kind }), SHUTDOWN_EOF_GRACE_MS);
+        });
       }, cancelGraceMs);
     };
 
@@ -477,12 +482,20 @@ export async function connectAcp(options: ConnectAcpOptions, spec: AcpPromptSpec
       rawInput: toolCall.rawInput,
       locations: toolCall.locations ?? undefined,
       options: params.options ?? [],
+      signal: context.signal,
     });
   });
 
+  let turn: Promise<AcpPromptOutcome> | undefined;
   try {
-    return await app.connectWith(stream, (agent) => runTurn(agent, spawned, options, spec, { queue, messages }));
+    return await app.connectWith(stream, (agent) => (turn = runTurn(agent, spawned, options, spec, { queue, messages })));
   } catch (error) {
+    // The connection closing under a killed agent can win against the turn,
+    // which knows why it ended: a timeout and a cancel are reported as such.
+    const settled = await turn?.catch((reason: unknown) => {
+      if (reason instanceof AcpTimeoutError) throw reason;
+    });
+    if (settled) return settled;
     throw (await mapTerminalError(error, options, spawned));
   } finally {
     await shutdownAgent(spawned);

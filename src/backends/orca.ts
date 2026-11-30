@@ -2,7 +2,7 @@ import path from 'node:path';
 import { readTextFile, writeJsonAtomic } from '../util/atomic.js';
 import { DEFAULT_STATE_DIR, DEFAULT_TIMEOUT_MS, expandHome } from '../config/schema.js';
 import { AppError } from '../util/errors.js';
-import { commandFailure, runRaw, spawnFailure, type RawCommandResult } from '../util/exec.js';
+import { commandFailure, overflowFailure, runRaw, spawnFailure, type RawCommandResult } from '../util/exec.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import { sleep } from '../util/sleep.js';
 import { readResultFile } from '../report/result.js';
@@ -238,9 +238,6 @@ export class OrcaCli {
   }
 
   private async exec(args: string[], options: OrcaCallOptions): Promise<RawExecution> {
-    this.signal?.throwIfAborted();
-    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
-    const started = Date.now();
     let raw: RawCommandResult;
     try {
       raw = await runRaw(this.binary, args, {
@@ -249,31 +246,27 @@ export class OrcaCli {
         // Always close stdin: a child that reads stdin would otherwise block
         // forever. The child may exit before reading.
         stdin: new Blob([options.input ?? '']),
-        timeoutMs,
+        timeoutMs: options.timeoutMs ?? this.timeoutMs,
         maxBuffer: this.maxBuffer,
         signal: this.signal,
       });
     } catch (error) {
+      // An aborted call reports the abort, not a wrong label.
+      this.signal?.throwIfAborted();
       // Bun.spawn reports a binary it cannot start by throwing.
       return { stdout: '', stderr: '', exitCode: null, failure: 'spawn', failureMessage: spawnFailure(this.binary, error) };
     }
-    // An aborted call (our SIGKILL) reports the abort, not a wrong label.
-    this.signal?.throwIfAborted();
-    const stdout = raw.stdout;
-    const stderr = raw.stderr;
-    const exitCode = raw.exitCode;
-    if (exitCode !== null) return { stdout, stderr, exitCode };
-    // A signal ended the process. Bun's timer kills with `killSignal`
-    // (SIGTERM) once the deadline has passed; Bun exposes no flag for it, so
-    // the clock decides. A SIGTERM that arrives before the deadline comes
-    // from outside or from maxBuffer (the same signal); both are spawn
-    // failures, as before.
-    const timedOut = raw.signal === 'SIGTERM' && Date.now() - started >= timeoutMs;
+    const { stdout, stderr, exitCode } = raw;
+    if (raw.overflow !== null) {
+      return { stdout, stderr, exitCode: null, failure: 'spawn', failureMessage: overflowFailure(raw.overflow) };
+    }
+    if (exitCode === 0 || (exitCode !== null && !raw.timedOut)) return { stdout, stderr, exitCode };
+    // A signal from outside is a spawn failure, as before.
     return {
       stdout,
       stderr,
       exitCode,
-      failure: timedOut ? 'timeout' : 'spawn',
+      failure: raw.timedOut ? 'timeout' : 'spawn',
       failureMessage: commandFailure(this.binary, args, stderr),
     };
   }

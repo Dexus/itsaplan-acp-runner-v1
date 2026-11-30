@@ -4,8 +4,8 @@ import type { Logger } from '../util/log.js';
 import { UsageError } from '../util/errors.js';
 
 /**
- * Minimal text sink for command output: the `Bun.stdout` / `Bun.stderr`
- * adapters and the test collectors both satisfy it.
+ * Minimal text sink for command output: the process streams and
+ * the test collectors both satisfy it.
  */
 export interface TextWriter {
   write(text: string): unknown;
@@ -22,13 +22,6 @@ export interface CommandContext {
   cwd: string;
   stdout: TextWriter;
   stderr: TextWriter;
-  /**
-   * Synchronous stderr write for a last line right before `process.exit`:
-   * on Bun 1.4.5 `Bun.stderr.write` flushes a regular file asynchronously and
-   * the exit does not wait. Absent for a context built without one (tests
-   * that inject writers), which keeps its `stderr` writer.
-   */
-  syncStderr?: (text: string) => void;
   env: Record<string, string | undefined>;
 }
 
@@ -50,12 +43,6 @@ export interface CommandDefinition {
   /** Doctor loads config when present but still runs without it. */
   optionalConfig?: boolean;
   run(args: string[], context: CommandContext): Promise<CommandResult>;
-}
-
-/** A last stderr line before `process.exit`; see `CommandContext.syncStderr`. */
-export function writeBeforeExit(context: CommandContext, text: string): void {
-  if (context.syncStderr) context.syncStderr(text);
-  else context.stderr.write(text);
 }
 
 export function requireConfig(context: CommandContext): Config {

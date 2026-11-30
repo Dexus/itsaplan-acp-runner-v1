@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'bun:test';
 import { main, type CliIo } from '../../src/cli.js';
+import { runtimeCheck } from '../../src/commands/doctor.js';
 import { TrackerClient } from '../../src/tracker/client.js';
 import { buildTestConfig, makeTempDir, writeJsonFile, type TestConfigOptions } from '../fixtures/tmp-repo.js';
 import { startFakeServer, type FakeColumn, type FakeItsaplanServer } from '../board/server.js';
@@ -66,6 +67,22 @@ async function writeConfig(dir: string, options: TestConfigOptions): Promise<str
 }
 
 const COLUMNS: FakeColumn[] = [{ id: 1, name: 'Todo', stateType: 'start' }];
+
+describe('doctor runtime check', () => {
+  it.each([
+    ['1.3.14', 'fail', 'bun 1.3.14 (need >= 1.4.3)'],
+    ['1.4.2', 'fail', 'bun 1.4.2 (need >= 1.4.3)'],
+    ['1.4.3', 'pass', 'bun 1.4.3'],
+    ['1.5.0', 'pass', 'bun 1.5.0'],
+  ] as const)('on Bun %s: %s', (version, status, detail) => {
+    expect(runtimeCheck(version)).toEqual({ name: 'runtime', status, detail });
+  });
+
+  it('matches engines in package.json', async () => {
+    const { engines } = await Bun.file(path.join(import.meta.dir, '../../package.json')).json();
+    expect(engines.bun).toBe('>=1.4.3');
+  });
+});
 
 describe('doctor hardening checks', () => {
   it('warns when the state dir is not 0700 and the config is not 0600', async () => {

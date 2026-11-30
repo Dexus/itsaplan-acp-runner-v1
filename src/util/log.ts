@@ -28,17 +28,12 @@ export interface Logger {
 }
 
 /**
- * Minimal writer the logger needs. The `Bun.stderr` adapter and the rotating
+ * Minimal writer the logger needs. `process.stderr` and the rotating
  * file writer both satisfy it; tests can pass any object with a `write` method.
  */
 export interface LineWriter {
-  write(line: string): boolean | void;
+  write(line: string): unknown;
 }
-
-/** `Bun.stderr` behind `LineWriter`: its `write` returns a non-boolean, so the result is dropped. */
-const stderrWriter: LineWriter = {
-  write: (line: string): void => void Bun.stderr.write(line),
-};
 
 const utf8 = new TextEncoder();
 
@@ -90,7 +85,7 @@ function serializeFields(fields: LogFields, redact: Redactor): Record<string, un
 export function createLogger(options: LoggerOptions = {}): Logger {
   const level = options.level ?? 'info';
   const json = options.json ?? false;
-  const stream = options.stream ?? stderrWriter;
+  const stream = options.stream ?? process.stderr;
   const timestamps = options.timestamps ?? true;
   const machine = options.machine ?? os.hostname();
   const redact = createRedactor(options.secrets ?? []);

@@ -66,7 +66,45 @@ touch, and (2) the credentials the runner itself holds.
 - `strict` — only the allow-list runs; the deny-list wins over it, and the
   token rules above still deny unverifiable commands.
 - `ask` — same analysis, then a terminal prompt; non-interactive contexts
-  default to deny.
+  default to deny. The question is written to stderr, so a redirected stderr
+  (`2>file`) counts as non-interactive too: every prompt is denied and stdin is not
+  read. A redirected stdout does not matter. One prompt is on screen at a time
+  across all runs. Typed-ahead input is discarded until a last look at the input just
+  before the prompt (half-typed lines and the rest of a paste included, also when the
+  process was stopped or stalled), end of input denies, and a run that is canceled or
+  over takes its prompt down. A half-typed answer is no answer. The prompt shows the title and kind (the
+  agent's own words), then in full every command and path the analysis reads from
+  the call, and names the input fields it does not show. A nested command, an
+  `args` field, an edit's content or a URL is not shown, only its field name.
+  Values are JSON with control, format, bidi and invisible characters escaped;
+  letters that look alike, combining marks and right-to-left letters are not. The
+  log lines and the streamed agent text are not escaped. A `SIGHUP`, `SIGQUIT` or
+  `SIGTSTP` sent from outside in the moment before a prompt appears can leave the
+  terminal in raw mode (`stty sane` restores it); a Ctrl-Z typed in that moment is
+  lost, a Ctrl-\ quits.
+
+  `ask` is a convenience for a person watching a trusted agent, not a boundary
+  against a hostile one. Known limits:
+  - A `y` typed in the few milliseconds between the last look and the prompt
+    approves it (longer if the process stalls there).
+  - Streamed agent text and log lines can draw over or imitate the prompt.
+  - `y` takes the first allow option the agent offers, which can be a standing
+    grant ("always"); the prompt does not name it.
+  - A run that timed out keeps its prompt open until the agent is stopped; a `y`
+    in that time still approves.
+  - A long request can scroll its command out of view, a prompt that waited while
+    the window was resized can wrap, and an empty path is not shown.
+
+## Files Bun reads before the CLI starts
+
+Bun takes code and settings from the folder it is started in, before any check
+of the CLI can run: `.env`, `bunfig.toml` (`preload`) and the `paths` of
+`tsconfig.json`/`jsconfig.json`, the latter from parent folders too. The shebang of
+the installed command and the build flags of the single-file binaries turn these
+off. Not covered: `bun dist/cli.js`, `bun run`, `bunx`, a relative launch path
+without `./` (a `package.json` script of that name runs instead), and
+`BUN_*` variables in the operator's own environment. See the
+README's installation section.
 
 ## Agent process environment
 

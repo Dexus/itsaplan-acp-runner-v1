@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it, spyOn } from 'bun:test';
 import { main, type CliIo } from '../../src/cli.js';
 import { Ledger } from '../../src/ledger/db.js';
 import {
@@ -276,8 +276,15 @@ describe('CLI', () => {
     const configPath = path.join(dir, 'itsaplan-acp.json');
     await Bun.write(configPath, JSON.stringify(raw));
     const captureIo = capture(dir);
+    const listeners = (): number[] => ['SIGINT', 'SIGTERM'].map((signal) => process.listenerCount(signal));
+    const before = listeners();
+    const added = spyOn(process, 'on');
     const code = await main(['run', '--once', '--config', configPath, '--json'], captureIo.io);
     expect(code).toBe(0);
+    // Taken down after the run.
+    expect(added.mock.calls.map(([event]) => String(event))).toEqual(expect.arrayContaining(['SIGINT', 'SIGTERM']));
+    added.mockRestore();
+    expect(listeners()).toEqual(before);
     const envelope = JSON.parse(captureIo.stdout()) as {
       ok: boolean;
       result: { instances: Array<{ counts: { claimed: number; started: number } }> };

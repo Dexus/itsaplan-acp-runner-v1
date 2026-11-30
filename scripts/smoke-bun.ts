@@ -5,7 +5,8 @@
  *   2. `doctor --json` with a temp config (a config that fails its API checks
  *      still must emit the JSON envelope)
  *   3. `branch` in a temp repo (worktree creation through the compiled binary)
- * A fourth check runs `doctor --json` with NO config to verify the envelope.
+ * A fourth check runs `doctor --json` with NO config to verify the envelope, a
+ * fifth that the binary ignores `.env`, `bunfig.toml` and `tsconfig.json` in the current folder.
  */
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
@@ -31,7 +32,7 @@ function fail(step: string, detail: string): never {
   process.exit(1);
 }
 
-const build = run('bun', ['build', '--compile', '--minify', 'src/cli.ts', '--outfile', 'dist/itsaplan-acp']);
+const build = run('bun', ['build', '--compile', '--no-compile-autoload-dotenv', '--no-compile-autoload-bunfig', '--minify', 'src/cli.ts', '--outfile', 'dist/itsaplan-acp']);
 if (build.exitCode !== 0) {
   fail('bun build', build.stderr || build.stdout);
 }
@@ -134,3 +135,18 @@ if (!noConfigEnvelope || typeof noConfigEnvelope !== 'object' || !('ok' in noCon
   fail('doctor --json (no config)', 'unexpected envelope shape');
 }
 process.stdout.write(`compiled doctor --json (no config) ok (exit ${doctorNoConfig.exitCode})\n`);
+
+// 5. A hostile current folder: neither its bunfig preload nor its .env may reach the binary.
+const hostile = mkdtempSync(path.join(os.tmpdir(), 'itsaplan-bun-hostile-'));
+try {
+  await Bun.write(path.join(hostile, 'bunfig.toml'), 'preload = ["./preload.ts"]\n');
+  await Bun.write(path.join(hostile, 'preload.ts'), "await Bun.write('ran', '');\n");
+  await Bun.write(path.join(hostile, 'tsconfig.json'), '{"compilerOptions":{"paths":{"*":["./preload.ts"]}}}');
+  await Bun.write(path.join(hostile, '.env'), 'ITSAPLAN_ACP_CONFIG=planted-by-dotenv.json\n');
+  const status = run(binary, ['status'], { cwd: hostile, env: { HOME: hostile, ITSAPLAN_ACP_CONFIG: undefined } });
+  if (await Bun.file(path.join(hostile, 'ran')).exists()) fail('hostile folder', 'the binary ran code from the folder\n');
+  if (!status.stderr.includes('no config file found')) fail('hostile folder', status.stderr || status.stdout);
+} finally {
+  rmSync(hostile, { recursive: true, force: true });
+}
+process.stdout.write('compiled binary ignores .env, bunfig.toml and tsconfig.json of the current folder\n');

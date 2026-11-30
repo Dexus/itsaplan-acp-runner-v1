@@ -337,6 +337,27 @@ describe('exec command (E2E with the fake agent)', () => {
     expect(text.stdout()).not.toContain('super-secret-token-42');
   });
 
+  it('logs to the terminal, with configured secrets redacted', async () => {
+    const env = await setupConfig({ LEAKABLE_TOKEN: 'super-secret-token-42' });
+    const config = (await Bun.file(env.configPath).json()) as { instances: Array<{ workspace: { base: string } }> };
+    config.instances[0]!.workspace.base = 'super-secret-token-42';
+    await Bun.write(env.configPath, JSON.stringify(config));
+    const io = capture(env.stateDir);
+    expect(await main(['exec', '--issue', 'APP-1', '--config', env.configPath], io.io)).toBe(1);
+    expect(io.stderr()).toMatch(/ERROR workspace ensure failed .*\[REDACTED\]/);
+    expect(io.stderr()).not.toContain('super-secret-token-42');
+  });
+
+  it('takes its signal listener down after the run', async () => {
+    const env = await setupConfig({});
+    const before = process.listenerCount('SIGINT');
+    const add = vi.spyOn(process, 'on');
+    expect((await execOnce(env)).code).toBe(0);
+    expect(add.mock.calls.filter(([event]) => String(event) === 'SIGINT')).toHaveLength(1);
+    add.mockRestore();
+    expect(process.listenerCount('SIGINT')).toBe(before);
+  });
+
   it('redacts configured secrets from streamed --print-events output', async () => {
     const env = await setupConfig({ LEAKABLE_TOKEN: 'super-secret-token-42', FAKE_ACP_ECHO_ENV: 'LEAKABLE_TOKEN' });
     const io = capture(env.stateDir);

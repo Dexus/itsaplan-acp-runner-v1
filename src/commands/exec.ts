@@ -29,7 +29,7 @@ import type { RunOutcome, RunTask } from '../backends/types.js';
 import { WorkspaceManager, type EnsureResult } from '../workspace/worktree.js';
 import { UsageError, toAppError } from '../util/errors.js';
 import { booleanFlag, parseFlags, stringFlag } from './args.js';
-import { requireConfig, requireInstance, requireLedger, writeBeforeExit, type CommandContext, type CommandDefinition, type CommandResult } from './context.js';
+import { requireConfig, requireInstance, requireLedger, type CommandContext, type CommandDefinition, type CommandResult } from './context.js';
 
 function summarizeOutcome(outcome: RunOutcome, workspace: { path: string; branch: string; base: string }): string[] {
   const lines = [
@@ -152,7 +152,7 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
   const onInterrupt = (): void => {
     interrupts += 1;
     if (interrupts > 1) {
-      writeBeforeExit(context, '\nforcing exit\n');
+      context.stderr.write('\nforcing exit\n');
       process.exit(130);
     }
     context.stderr.write('\ncanceling agent run (ctrl-c again to force)...\n');
@@ -187,7 +187,7 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
     logger.warn('worktree lease busy', { runId: run.id, path: workspace.path });
     ledger.appendEvent(run.id, 'error', { text: 'worktree lease busy', at: Date.now() });
   } else {
-    process.once('SIGINT', onInterrupt);
+    process.on('SIGINT', onInterrupt);
     ledger.updateRun(run.id, {
       status: 'running',
       startedAt: Date.now(),

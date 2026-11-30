@@ -560,7 +560,8 @@ describe('ChatIntake', () => {
 
     const backend = new FakeBackend(async (_input, emit) => {
       emit({ type: 'message', text: 'Part one.', at: 1 });
-      await delay(60);
+      // A late flush would merge both parts into one delta.
+      await waitFor(() => acceptedEvents.length === 1);
       emit({ type: 'message', text: 'Part two.', at: 2 });
       return { status: 'success', summary: '', checks: [], prs: [], commits: [], sessionId: 'acp-s1' };
     });

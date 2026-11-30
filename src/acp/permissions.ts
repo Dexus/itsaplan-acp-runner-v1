@@ -1,8 +1,10 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import type { PermissionsConfig, PermissionMode } from '../config/schema.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import { pathContains } from '../util/paths.js';
+import { sleep } from '../util/sleep.js';
 
 /** The subset of an ACP permission request the policy inspects. */
 export interface PermissionRequest {
@@ -19,6 +21,8 @@ export interface PermissionRequest {
   locations?: Array<{ path: string }>;
   /** Options the agent offered; the answer must select one of them. */
   options: Array<{ optionId: string; name?: string; kind?: string }>;
+  /** Fires when the request itself died: the connection closed or the agent withdrew it. */
+  signal?: AbortSignal;
 }
 
 export type PermissionOutcome = 'allow' | 'deny' | 'cancelled';
@@ -35,7 +39,7 @@ export interface PermissionHandlerOptions {
   /** When aborted, every pending and future request answers `cancelled`. */
   signal?: AbortSignal;
   /** Streams for `ask` mode prompting; defaults to the process terminal. */
-  streams?: { stdin: ReadableStream<Uint8Array>; stderr: { write(text: string): unknown } };
+  streams?: PromptStreams;
   /** Force the interactive path in tests (ask mode only). */
   interactive?: boolean;
 }
@@ -44,6 +48,8 @@ const READ_ONLY_KINDS = new Set(['read', 'search', 'think', 'fetch']);
 
 const PATH_FIELDS = ['path', 'file', 'filePath', 'filename', 'target', 'cwd', 'directory', 'dir', 'root'];
 const PATH_LIST_FIELDS = ['paths', 'files', 'locations', 'directories'];
+
+const COMMAND_FIELDS = ['command', 'cmd', 'script', 'commands'];
 
 const DEVICE_PATHS = new Set(['/dev/null', '/dev/stdout', '/dev/stderr']);
 
@@ -455,7 +461,7 @@ function collectCommands(request: PermissionRequest): string[] {
   const commands: string[] = [];
   const raw = request.rawInput;
   const record = raw !== null && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  for (const field of ['command', 'cmd', 'script', 'commands']) {
+  for (const field of COMMAND_FIELDS) {
     const value = record[field];
     if (typeof value === 'string') commands.push(value);
     else if (Array.isArray(value)) {
@@ -635,24 +641,172 @@ function summarize(request: PermissionRequest): string {
   return request.title ?? request.toolName ?? request.toolCallId ?? request.sessionId;
 }
 
-type LineReader = { read(): Promise<{ done: boolean; value?: Uint8Array }> };
+interface PromptStreams {
+  stdin: NodeJS.ReadableStream & Partial<Pick<NodeJS.ReadStream, 'isTTY' | 'setRawMode' | 'readableEnded' | 'destroyed'>>;
+  stderr: { write(text: string): unknown; columns?: number; isTTY?: boolean };
+}
+
+/** Everything but the plain space that moves the cursor, reorders text, or takes space or none unseen. */
+const UNPRINTABLE = /(?! )[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+const CONTINUED = '    + ';
 
 /**
- * One reader per stdin stream, shared by every handler that prompts on it.
- * `Bun.stdin.stream()` is one stream for the whole process and a reader locks
- * its stream, so a second `getReader()` (a concurrent prompt, or the next
- * run's handler) would throw. Reads on the shared reader queue up: each
- * prompt gets its own line.
+ * One line of the prompt: the value as JSON, so nothing in it can act on the
+ * terminal. It is broken into rows here, marked as such, because a value the
+ * terminal wraps could continue with something that looks like another line.
  */
-const stdinReaders = new WeakMap<ReadableStream<Uint8Array>, LineReader>();
-
-function readerFor(stdin: ReadableStream<Uint8Array>): LineReader {
-  let reader = stdinReaders.get(stdin);
-  if (reader === undefined) {
-    reader = stdin.getReader();
-    stdinReaders.set(stdin, reader);
+function promptLine(label: string, value: unknown, columns: number): string {
+  const text = JSON.stringify(value).replace(UNPRINTABLE, (char) => `\\u{${char.codePointAt(0)!.toString(16)}}`);
+  const rows: string[] = [];
+  let row = `  ${label}: `;
+  let free = columns - 1 - row.length;
+  for (const char of text) {
+    const width = char > '~' ? 2 : 1;
+    if (free < width) {
+      rows.push(row);
+      row = CONTINUED;
+      free = columns - 1 - row.length;
+    }
+    row += char;
+    free -= width;
   }
-  return reader;
+  return [...rows, row, ''].join('\n');
+}
+
+/**
+ * What the operator is asked to approve: the title and kind the agent chose,
+ * then every command and path the analysis reads from the call itself. The
+ * title is left out of those, it proves nothing.
+ */
+function promptText(request: PermissionRequest, columns: number): string {
+  const call = { ...request, title: undefined };
+  const raw = request.rawInput;
+  const record = raw !== null && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  // A command field is shown whole: an argv array loses its meaning word by word.
+  const fields = COMMAND_FIELDS.map((field) => record[field]).filter((value) => value !== undefined);
+  const commands = withEmbedded(collectCommands(call));
+  const paths = new Set([...collectPaths(call), ...commands.flatMap(pathWordsIn)]);
+  const isText = (value: unknown): boolean => typeof value === 'string';
+  const other = Object.entries(record).filter(
+    ([field, value]) =>
+      !COMMAND_FIELDS.includes(field) &&
+      !(PATH_FIELDS.includes(field) && isText(value)) &&
+      !(PATH_LIST_FIELDS.includes(field) && Array.isArray(value) && value.every(isText)),
+  );
+  const lines = (label: string, values: unknown[]): string =>
+    values.map((value) => promptLine(label, value, columns)).join('') || `  ${label}: none found\n`;
+  return [
+    '\n[permission]\n',
+    lines("title (the agent's words)", [summarize(request)]),
+    lines('kind', request.kind ? [request.kind] : []),
+    lines('command', [...fields, ...commands.filter((command) => !fields.flat().includes(command))]),
+    lines('path', [...paths]),
+    other.length > 0 ? promptLine('other input, not shown', other.map(([field]) => field), columns) : '',
+    '  allow? [y/N] ',
+  ].join('');
+}
+
+/** No input for this long means everything typed before the prompt was read. */
+const TYPED_AHEAD_QUIET_MS = 100;
+/** A 1 ms wait this late means the process stalled; a machine that is always that slow still gets its prompt. */
+const LATE_LOOK_MS = 5;
+const MAX_LATE_LOOKS = 20;
+const CTRL_C = 0x03;
+const CTRL_BACKSLASH = 0x1c;
+
+/**
+ * Throw away what was typed ahead, up to the last look at the input: an answer
+ * should be to the question on screen. Raw mode hands out a half-typed line as well, which
+ * the terminal otherwise keeps back until Enter, after the prompt is shown.
+ * False when the user quit instead and the process lives on.
+ * shortcut: what is typed in the few milliseconds between the last look and the
+ * prompt still answers it (longer after a stall there), as does input behind a stall
+ * of less than LATE_LOOK_MS or MAX_LATE_LOOKS late looks. Show the question first,
+ * then discard, then ask, when that bites.
+ * shortcut: a SIGHUP, SIGQUIT or SIGTSTP sent from outside in this phase leaves the
+ * terminal raw (a listener would end a process started with `nohup`: Bun cannot give
+ * an ignored signal back), and a typed ctrl-z is lost (a half-typed line of the time
+ * outside raw mode would not be discarded). Upgrade when Bun has `tcflush`.
+ */
+async function discardTypedAhead(stdin: PromptStreams['stdin'], signal: AbortSignal): Promise<boolean> {
+  let quiet = false;
+  let quit = false;
+  let lateLooks = 0;
+  const discard = (chunk: Uint8Array): void => {
+    quiet = false;
+    // Raw mode turns ctrl-c and ctrl-\ into bytes; they still have to cancel the run and quit.
+    if (chunk.includes(CTRL_C)) process.kill(process.pid, 'SIGINT');
+    if (chunk.includes(CTRL_BACKSLASH) && process.platform !== 'win32') {
+      quit = true;
+      stdin.setRawMode?.(false);
+      process.kill(process.pid, 'SIGQUIT');
+    }
+  };
+  // Before the listener: a read that started earlier never sees a half-typed line.
+  stdin.setRawMode?.(true);
+  stdin.on('data', discard);
+  stdin.resume();
+  try {
+    while (!quiet && !quit && !signal.aborted) {
+      quiet = true;
+      await sleep(TYPED_AHEAD_QUIET_MS, signal);
+      // After a stall a timer fires before the input of that time is read: look again, and
+      // once more when the look itself came late.
+      const look = performance.now();
+      await sleep(1, signal);
+      if (performance.now() - look > LATE_LOOK_MS && (lateLooks += 1) < MAX_LATE_LOOKS) quiet = false;
+    }
+  } finally {
+    stdin.off('data', discard);
+    stdin.setRawMode?.(false);
+    stdin.pause();
+  }
+  return !quit;
+}
+
+/** Show one prompt and read its line. Empty on abort, EOF or a broken terminal, which all deny. */
+async function readAnswer({ stdin, stderr }: PromptStreams, prompt: string, signal: AbortSignal): Promise<string> {
+  const answer = Promise.withResolvers<string>();
+  const closed = (): void => answer.resolve('');
+  // Ahead of readline, which turns a half-typed line into an answer when the input ends.
+  const endings = ['end', 'error', 'close'];
+  for (const event of endings) stdin.on(event, closed);
+  try {
+    const ready = await discardTypedAhead(stdin, signal);
+    // readline never reports the end of a stream that has already ended.
+    if (!ready || signal.aborted || stdin.readableEnded || stdin.destroyed) return '';
+    const lines = createInterface({ input: stdin, signal });
+    lines.once('line', answer.resolve);
+    lines.once('close', closed);
+    lines.once('error', closed);
+    try {
+      stderr.write(prompt);
+      return await answer.promise;
+    } finally {
+      // Also pauses stdin, which lets the process exit.
+      lines.close();
+    }
+  } finally {
+    for (const event of endings) stdin.off(event, closed);
+  }
+}
+
+/** The prompt on screen, process-wide: the next one is shown only after it is settled. */
+let openPrompt: Promise<unknown> = Promise.resolve();
+
+/** Queue one prompt. Its line, or empty when the signal fires first, queued or open. */
+async function ask(streams: PromptStreams, prompt: string, signal: AbortSignal): Promise<string> {
+  const aborted = Promise.withResolvers<string>();
+  const onAbort = (): void => aborted.resolve('');
+  signal.addEventListener('abort', onAbort, { once: true });
+  // A terminal that fails denies, and must not block the prompts behind it.
+  const answer = openPrompt.then(() => (signal.aborted ? '' : readAnswer(streams, prompt, signal))).catch(() => '');
+  openPrompt = answer;
+  try {
+    return await Promise.race([answer, aborted.promise]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
 }
 
 /**
@@ -671,18 +825,16 @@ export function createPermissionHandler(
     return rootPromise;
   };
 
-  const promptUser = async (request: PermissionRequest): Promise<PermissionDecision> => {
-    // `Bun.stdin` has no `isTTY`, so the terminal check stays on `process.stdin`.
-    const streams = options.streams ?? { stdin: Bun.stdin.stream(), stderr: Bun.stderr };
-    const interactive = options.interactive ?? process.stdin.isTTY === true;
-    if (!interactive) {
-      return { outcome: 'deny', reason: 'ask mode: non-interactive, defaulting to deny' };
+  const promptUser = async (request: PermissionRequest, signal: AbortSignal): Promise<PermissionDecision> => {
+    const streams: PromptStreams = options.streams ?? { stdin: process.stdin, stderr: process.stderr };
+    // Without stderr (`2>file`) an answer would be to a question nobody sees.
+    const missing = (['stdin', 'stderr'] as const).filter((name) => streams[name].isTTY !== true);
+    if (!(options.interactive ?? missing.length === 0)) {
+      const reason = `ask mode: non-interactive (no terminal on ${missing.join(' and ')}), defaulting to deny`;
+      return { outcome: 'deny', reason };
     }
-    streams.stderr.write(`\n[permission] ${summarize(request)}\n  allow? [y/N] `);
-    // One read is one line on a terminal. A closed stdin reads `undefined`,
-    // which denies like an empty answer.
-    const { value } = await readerFor(streams.stdin).read();
-    const answer = (value === undefined ? '' : new TextDecoder().decode(value)).trim().toLowerCase();
+    const prompt = promptText(request, streams.stderr.columns || 80);
+    const answer = (await ask(streams, prompt, signal)).trim().toLowerCase();
     if (answer === 'y' || answer === 'yes') {
       return { outcome: 'allow', reason: 'approved by user', optionId: allowOption(request) };
     }
@@ -690,30 +842,31 @@ export function createPermissionHandler(
   };
 
   return async (request: PermissionRequest) => {
+    const signal = AbortSignal.any([options.signal, request.signal].filter((source) => source !== undefined));
     let decision: PermissionDecision;
-    if (options.signal?.aborted) {
+    if (signal.aborted) {
       decision = { outcome: 'cancelled', reason: 'run aborted' };
     } else if (config.mode === 'ask') {
       // The workspace analysis runs first: what it denies (destructive
       // commands, targets outside the worktree) stays denied, and only a
       // request the analysis would allow reaches the user prompt.
       const analysis = await decidePermission(config, workspaceRoot, request, {
-        aborted: () => options.signal?.aborted === true,
+        aborted: () => signal.aborted,
         resolvedRoot: await resolvedRoot(),
       });
-      if (options.signal?.aborted) {
+      if (signal.aborted) {
         decision = { outcome: 'cancelled', reason: 'run aborted' };
       } else if (analysis.outcome === 'deny') {
         decision = analysis;
       } else {
-        decision = await promptUser(request);
-        if (options.signal?.aborted) {
+        decision = await promptUser(request, signal);
+        if (signal.aborted) {
           decision = { outcome: 'cancelled', reason: 'run aborted' };
         }
       }
     } else {
       decision = await decidePermission(config, workspaceRoot, request, {
-        aborted: () => options.signal?.aborted === true,
+        aborted: () => signal.aborted,
         resolvedRoot: await resolvedRoot(),
       });
     }

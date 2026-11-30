@@ -4,10 +4,50 @@
 
 ### Runtime moved to Bun (breaking)
 
-- `itsaplan-acp` now runs on Bun 1.4 or newer. Node and pnpm are no longer
+- `itsaplan-acp` now runs on Bun 1.4.3 or newer. Node and pnpm are no longer
   supported for `dist/cli.js` and the npm package: install it with
   `bun add -g itsaplan-acp-runner`, or with `npm i -g` while Bun is on `PATH`.
 - The package ships one bundle, `dist/cli.js`, without `.d.ts` files.
+- The installed command and the single-file binaries ignore `.env`,
+  `bunfig.toml`, `tsconfig.json` and `jsconfig.json` of the current folder and its
+  parents: a `preload` or `paths` in an untrusted clone no longer runs its code.
+  `bun dist/cli.js` and `bun src/cli.ts` still load all of them, and a relative
+  launch path without `./` still lets a `package.json` script take over (see
+  README). The package's command needs an `env` with `-S` (on Alpine: `apk add
+  coreutils`). On Windows use the single-file binary.
+- `ask` mode shows one prompt at a time across all runs, discards
+  typed-ahead input, takes down the prompt of a canceled or finished run, and denies
+  on end of input, a half-typed `y` included. The known limits are in
+  docs/security.md.
+- `ask` mode denies when stderr is not a terminal (breaking): the question went into
+  the file unseen and a typed `y` approved it. Anyone who redirects the log with
+  `2>file` while answering prompts now gets every prompt denied; the log is also in
+  `<stateDir>/logs/runner.log`. The reason names the missing stream.
+- The `ask` prompt shows what is approved instead of only the agent's title: the
+  kind, every command and every path the analysis reads from the call, in full,
+  and the names of the input fields it does not show. Values are JSON with control,
+  format, bidi and other invisible characters escaped, broken into marked rows.
+- A turn that times out or is canceled is reported as such when the agent
+  ignores the cancel and exits 0 on the kill (it was "ACP connection closed"),
+  and settles when a process the agent left behind keeps its stdout open. The
+  last output of a killed agent has two seconds to arrive. The first cause counts:
+  a deadline after a cancel, or a cancel after a timeout, changes nothing.
+- While `exec` runs its agent and while `run` runs its scheduler, a second Ctrl-C
+  (or `SIGTERM` for `run`) ends the process with exit 130 and the "forcing exit"
+  line, also while the first is being handled. Before that, while `exec` pushes,
+  and in the up to two seconds the process can live on after its result, one
+  signal ends it without the line.
+- Runs of one process that add worktrees to the same repository take turns:
+  overlapping `git worktree add` calls could fail a run. A hanging `git fetch`
+  does not hold up the others, unless it is the repeat of one that collided with a
+  `git worktree add`. Two processes can still collide, and so can two
+  instances whose `repo` is the same repository through a linked worktree or a
+  subfolder.
+- A git command that exited 0 before its deadline succeeds even when a job it left
+  behind (a hook, a background fetch) holds its output open until the deadline.
+  The job is still waited for and then killed.
+- A git that cannot be started reports exit 127, so a missing folder is an error
+  instead of "not an ancestor".
 - Tests run on `bun:test` (`bun run test`); the typecheck is `bun check`
   (`bun run typecheck`).
 - A JSON config syntax error reports the file path without `line/column`

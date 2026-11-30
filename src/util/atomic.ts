@@ -22,17 +22,11 @@ export async function readTextFile(filePath: string): Promise<string> {
   return utf8KeepBom.decode(await Bun.file(filePath).bytes());
 }
 
-/** Lowercase hex of `count` random bytes: the suffix that keeps temp names apart. */
-function randomHex(count: number): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(count));
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
-}
-
 /** Write a file atomically by renaming a sibling temp file into place. */
 export async function writeFileAtomic(filePath: string, data: string, mode?: number): Promise<void> {
   const dir = path.dirname(filePath);
   await ensureDir(dir);
-  const temp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${randomHex(6)}.tmp`);
+  const temp = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${crypto.randomUUID()}.tmp`);
   // node:fs on purpose: on Bun 1.4.5 `Bun.write` ignores its `mode` option, and init
   // writes its API-key config 0600 through here.
   await fs.writeFile(temp, data, { encoding: 'utf8', mode });

@@ -32,17 +32,16 @@ jobs:
         run: bun run build
 
       # dist/cli.js is the npm package's bin. Its shebang launches it through
-      # Bun, so run it directly once and through bun for the rest.
+      # Bun with the flags that ignore the current folder's config files.
       - name: Bundle smoke
         run: |
           "$GITHUB_WORKSPACE/dist/cli.js" --version
-          bun dist/cli.js --version
-          bun dist/cli.js --help >/dev/null
+          dist/cli.js --help >/dev/null
           tmp=$(mktemp -d)
           cd "$tmp"
-          bun "$GITHUB_WORKSPACE/dist/cli.js" init
+          "$GITHUB_WORKSPACE/dist/cli.js" init
           set +e
-          bun "$GITHUB_WORKSPACE/dist/cli.js" doctor --json > doctor.json
+          "$GITHUB_WORKSPACE/dist/cli.js" doctor --json > doctor.json
           code=$?
           set -e
           cat doctor.json

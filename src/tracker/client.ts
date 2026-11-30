@@ -117,7 +117,7 @@ export class TrackerClient {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TRACKER_TIMEOUT_MS;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     if (typeof this.fetchImpl !== 'function') {
-      throw new Error('global fetch is not available; Bun >= 1.4 is required');
+      throw new Error('global fetch is not available; Bun >= 1.4.3 is required');
     }
   }
 

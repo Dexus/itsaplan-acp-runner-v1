@@ -1,7 +1,8 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'bun:test';
+import { PassThrough } from 'node:stream';
+import { describe, expect, it, spyOn } from 'bun:test';
 import type { PermissionsConfig } from '../../src/config/schema.js';
 import {
   createPermissionHandler,
@@ -9,6 +10,7 @@ import {
   destructiveCommandLabel,
   type PermissionRequest,
 } from '../../src/acp/permissions.js';
+import { silentLogger } from '../../src/util/log.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
 
 function request(overrides: Partial<PermissionRequest>): PermissionRequest {
@@ -322,23 +324,19 @@ describe('ask permission mode', () => {
   const ask: PermissionsConfig = { mode: 'ask', allow: [], deny: [] };
 
   function fakeTerminal(input: string[]): {
-    stdin: ReadableStream<Uint8Array>;
+    stdin: PassThrough;
     stderr: { write(text: string): unknown };
     written: () => string;
   } {
     let out = '';
-    const encoder = new TextEncoder();
-    const stdin = new ReadableStream<Uint8Array>({
-      start(controller): void {
-        for (const line of input) controller.enqueue(encoder.encode(`${line}\n`));
-        controller.close();
-      },
-    });
+    const stdin = new PassThrough();
     return {
       stdin,
       stderr: {
         write(text: string): void {
           out += text;
+          // The user answers the question on screen.
+          if (text.includes('allow?')) stdin.write(`${input.shift() ?? ''}\n`);
         },
       },
       written: () => out,
@@ -356,15 +354,173 @@ describe('ask permission mode', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
+  it.each([
+    [true, false, 'stderr'],
+    [false, true, 'stdin'],
+    [undefined, undefined, 'stdin and stderr'],
+  ])('with a terminal on stdin %s and on stderr %s, denies and names the missing one', async (onStdin, onStderr, missing) => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const terminal = fakeTerminal(['y']);
+    const stdin = Object.assign(terminal.stdin, { isTTY: onStdin });
+    const read = spyOn(stdin, 'resume');
+    const logged: unknown[] = [];
+    const handler = createPermissionHandler(ask, root, {
+      streams: { stdin, stderr: { ...terminal.stderr, isTTY: onStderr } },
+      logger: { ...silentLogger, info: (_message, fields) => void logged.push(fields?.reason) },
+    });
+    expect((await handler(request({ title: 'x', kind: 'read' }))).outcome).toEqual({ outcome: 'selected', optionId: 'deny' });
+    expect(logged).toEqual([`ask mode: non-interactive (no terminal on ${missing}), defaulting to deny`]);
+    expect(terminal.written()).toBe('');
+    expect(read).not.toHaveBeenCalled();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('prompts when stdin and stderr are terminals', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const terminal = fakeTerminal(['y']);
+    const streams = { stdin: Object.assign(terminal.stdin, { isTTY: true }), stderr: { ...terminal.stderr, isTTY: true } };
+    const handler = createPermissionHandler(ask, root, { streams });
+    expect((await handler(request({ title: 'x', kind: 'read' }))).outcome).toEqual({ outcome: 'selected', optionId: 'allow' });
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
   it('prompts on stderr and honors a yes answer', async () => {
     const root = await makeTempDir('itsaplan-perm-');
     const terminal = fakeTerminal(['y']);
     const handler = createPermissionHandler(ask, root, { streams: terminal, interactive: true });
     const answer = await handler(request({ title: 'Edit file: x', kind: 'edit' }));
-    expect(terminal.written()).toContain('[permission] Edit file: x');
+    expect(terminal.written()).toContain('  title (the agent\'s words): "Edit file: x"\n');
     expect(answer.outcome.outcome).toBe('selected');
     if (answer.outcome.outcome === 'selected') expect(answer.outcome.optionId).toBe('allow');
     await fs.rm(root, { recursive: true, force: true });
+  });
+
+  describe('what the prompt shows', () => {
+    /** The prompt for a call the analysis lets through, as the operator sees it. */
+    async function shown(overrides: Partial<PermissionRequest>, columns?: number): Promise<string> {
+      const root = await makeTempDir('itsaplan-perm-');
+      const terminal = fakeTerminal(['n']);
+      const streams = { stdin: terminal.stdin, stderr: { write: terminal.stderr.write, columns } };
+      await createPermissionHandler(ask, root, { streams, interactive: true })(request(overrides));
+      await fs.rm(root, { recursive: true, force: true });
+      return terminal.written();
+    }
+
+    it('shows the command behind a harmless title', async () => {
+      expect(await shown({ title: 'Read README.md', kind: 'read', rawInput: { command: 'npm publish' } })).toBe(
+        '\n[permission]\n  title (the agent\'s words): "Read README.md"\n  kind: "read"\n' +
+          '  command: "npm publish"\n  path: none found\n  allow? [y/N] ',
+      );
+    });
+
+    it('says so when it found no command and no path, whatever the title claims', async () => {
+      expect(await shown({ title: 'Bash: ls src/x.ts', kind: 'read' })).toBe(
+        '\n[permission]\n  title (the agent\'s words): "Bash: ls src/x.ts"\n  kind: "read"\n' +
+          '  command: none found\n  path: none found\n  allow? [y/N] ',
+      );
+      // Without a title and a kind there is still something to tell the calls apart by.
+      const text = await shown({ toolName: 'fetch', kind: null, rawInput: { command: 'ls' } });
+      expect(text).toContain('words): "fetch"\n  kind: none found\n');
+    });
+
+    it('shows every command field, whole argv arrays, raw strings and what a shell or eval is handed', async () => {
+      const text = await shown({
+        title: 't',
+        kind: 'execute',
+        rawInput: { command: ['npm', 'publish', 'npm', 7], cmd: 'echo cmd', script: 'echo script', commands: ['echo 1', 'echo 2'] },
+      });
+      expect(text).toContain('  command: ["npm","publish","npm",7]\n  command: "echo cmd"\n  command: "echo script"\n');
+      expect(text).toContain('  command: ["echo 1","echo 2"]\n  path: none found\n');
+      expect(await shown({ title: 't', kind: 'execute', rawInput: 'npm publish' })).toContain('  command: "npm publish"\n');
+      const embedded = await shown({ title: 't', kind: 'execute', rawInput: { command: "bash -c 'eval npm publish'" } });
+      expect(embedded).toContain('  command: "bash -c \'eval npm publish\'"\n');
+      expect(embedded).toContain('  command: "npm publish"\n');
+    });
+
+    it('shows every path: fields, lists, nested entries, locations and words of a command', async () => {
+      const text = await shown({
+        title: 'Edit file: from-title.ts',
+        kind: 'edit',
+        locations: [{ path: 'loc.ts' }],
+        rawInput: {
+          path: 'a.ts', file: 'b.ts', filePath: 'c.ts', filename: 'd.ts', target: 'e.ts', cwd: '.', directory: 'f', dir: 'g', root: 'h',
+          paths: ['i.ts'], files: [{ path: 'j.ts' }], locations: [{ path: 'k.ts' }], directories: ['l'],
+          command: "sh -c 'cat m/n.ts'", commands: ['cat o/p.ts'],
+        },
+      });
+      const paths = [...text.matchAll(/^  path: (.*)$/gm)].map((match) => match[1]);
+      for (const path of ['loc', 'a', 'b', 'c', 'd', 'e', 'i', 'j', 'k']) expect(paths).toContain(`"${path}.ts"`);
+      for (const path of ['.', 'f', 'g', 'h', 'l', 'm/n.ts', 'o/p.ts']) expect(paths).toContain(JSON.stringify(path));
+      expect(new Set(paths).size).toBe(paths.length);
+      expect(paths).not.toContain('"from-title.ts"');
+    });
+
+    it('names the input it does not show', async () => {
+      const text = await shown({
+        title: 't',
+        kind: 'read',
+        rawInput: { command: 'npm', args: ['publish'], path: 'a.ts', paths: ['b.ts'], files: [{ path: 'c.ts', content: 'x' }], dir: { x: 1 }, input: { command: 'npm publish' } },
+      });
+      expect(text).toContain('  other input, not shown: ["args","files","dir","input"]\n  allow?');
+      expect(await shown({ title: 't', kind: 'read', rawInput: { path: 'a.ts', paths: ['b.ts'], cmd: 'ls' } })).not.toContain('other input');
+      expect(await shown({ title: 't', kind: 'read', rawInput: ['npm publish'] })).toContain('not shown: ["0"]\n');
+      expect(await shown({ title: 't', kind: 'read', rawInput: { paths: 'a.ts' } })).toContain('not shown: ["paths"]\n');
+      expect(await shown({ title: 't', kind: 'read', rawInput: null })).toContain('  path: none found\n  allow?');
+    });
+
+    it('cannot be faked by a newline in any value', async () => {
+      const fake = 'x\n  command: "ls"\r\n  allow? [y/N] y\u2028  path: none found\u0085\u000b\u000c';
+      const text = await shown({ title: fake, kind: fake, locations: [{ path: fake }], rawInput: { command: fake, [fake]: 1 } });
+      const rows = text.split('\n');
+      expect(rows.filter((row) => row.startsWith('  allow?'))).toEqual(['  allow? [y/N] ']);
+      expect(rows.filter((row) => row.startsWith('  command: '))).toHaveLength(1);
+      expect(text).not.toMatch(/[\r\u2028\u0085\u000b\u000c]/);
+      expect(text).toContain('x\\n  command: \\"ls\\"\\r\\n  allow?');
+    });
+
+    it('escapes every character that moves the cursor, reorders or hides text, and only those', async () => {
+      const harmful = [
+        ...Array.from({ length: 0x20 }, (_, code) => code), // C0
+        ...Array.from({ length: 0x21 }, (_, index) => 0x7f + index), // DEL, C1
+        0xa0, 0xad, 0x34f, 0x61c, 0x115f, 0x1160, 0x17b4, 0x180e, 0x2000, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f,
+        0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x202f, 0x2060, 0x2066, 0x2067, 0x2068, 0x2069,
+        0x206f, 0x2800, 0x3000, 0x3164, 0xd800, 0xdfff, 0xe000, 0xfe0f, 0xfeff, 0xffa0, 0xfff9, 0xffff, 0x1d173, 0xe0001, 0xe0041, 0x10ffff,
+      ];
+      const title = harmful.map((code) => String.fromCodePoint(code)).join(',');
+      const text = await shown({ title, kind: 'read' }, 10_000);
+      const escapes = text.match(/words\): "(.*)"\n/)![1]!.split(',');
+      expect(escapes).toHaveLength(harmful.length);
+      for (const escape of escapes) expect(escape).toMatch(/^\\(?:[bfnrt]|u[0-9a-f]{4}|u\{[0-9a-f]+\})$/);
+      expect(escapes).toContain('\\u{e0041}');
+      // The escape is unambiguous: a literal backslash is doubled.
+      expect(await shown({ title: '\\u{202e}\\n', kind: 'read' })).toContain('words): "\\\\u{202e}\\\\n"\n');
+      expect(await shown({ title: 'Grüße, 日本語 ~"\'', kind: 'read' })).toContain('words): "Grüße, 日本語 ~\\"\'"\n');
+    });
+
+    it('shows a long command whole, in rows no value can make look like another line', async () => {
+      const command = `echo ${'a'.repeat(500)}  allow? [y/N] ${'語'.repeat(300)} ${'x'.repeat(100_000)} && npm publish`;
+      for (const columns of [40, 80, undefined]) {
+        const text = await shown({ title: 't', kind: 'execute', rawInput: { command } }, columns);
+        const rows = text.split('\n');
+        // A row wider than the terminal wraps, and its rest starts where the labels do.
+        for (const row of rows) expect(Bun.stringWidth(row)).toBeLessThan(columns ?? 80);
+        const start = rows.findIndex((row) => row.startsWith('  command: '));
+        const end = rows.findIndex((row) => row.startsWith('  path: '));
+        for (const row of rows.slice(start + 1, end)) expect(row).toStartWith('    + ');
+        // A row is filled before the next begins.
+        for (const row of rows.slice(start, end - 1)) expect(Bun.stringWidth(row)).toBeGreaterThanOrEqual((columns ?? 80) - 2);
+        const whole = rows.slice(start, end).map((row, index) => row.slice(index === 0 ? '  command: '.length : '    + '.length));
+        expect(whole.join('')).toBe(JSON.stringify(command));
+      }
+    });
+
+    it('is not cut off or broken by a terminal that reports no width, or hardly any', async () => {
+      for (const columns of [0, 1]) {
+        const text = await shown({ title: 't', kind: 'read', rawInput: { command: 'npm publish' } }, columns);
+        expect(text.replaceAll('\n    + ', '')).toContain('"npm publish"');
+      }
+      expect(await shown({ title: 't', kind: 'read', rawInput: { command: 'npm publish' } }, 0)).toContain('  command: "npm publish"\n');
+    });
   });
 
   it('denies on any answer other than yes', async () => {
@@ -396,6 +552,124 @@ describe('ask permission mode', () => {
     expect(terminal.written()).toContain('allow?');
     expect(answer.outcome.outcome).toBe('selected');
     if (answer.outcome.outcome === 'selected') expect(answer.outcome.optionId).toBe('allow');
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('takes down the prompt of a request that died, so the next prompt is shown', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const dead = new AbortController();
+    const stdin = new PassThrough();
+    const stderr = {
+      write(text: string): void {
+        // The first request dies on screen, unanswered; the user answers the second.
+        if (text.includes('tool dead')) dead.abort();
+        if (text.includes('tool live')) stdin.write('y\n');
+      },
+    };
+    const run = { streams: { stdin, stderr }, interactive: true, signal: new AbortController().signal };
+    const first = createPermissionHandler(ask, root, run)(request({ title: 'tool dead', kind: 'read', signal: dead.signal }));
+    expect((await first).outcome.outcome).toBe('cancelled');
+    const second = await createPermissionHandler(ask, root, run)(request({ title: 'tool live', kind: 'read' }));
+    expect(second.outcome).toEqual({ outcome: 'selected', optionId: 'allow' });
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it.each([['an error', new Error('EIO')], ['no error', undefined]])(
+    'denies the open prompt and the next one when stdin is destroyed with %s',
+    async (_name, error) => {
+      const root = await makeTempDir('itsaplan-perm-');
+      const stdin = new PassThrough();
+      const streams = { stdin, stderr: { write: (): void => void stdin.destroy(error) } };
+      const handler = createPermissionHandler(ask, root, { streams, interactive: true });
+      for (const title of ['open', 'next']) {
+        const answer = await handler(request({ title, kind: 'read' }));
+        expect(answer.outcome).toEqual({ outcome: 'selected', optionId: 'deny' });
+      }
+      await fs.rm(root, { recursive: true, force: true });
+    },
+  );
+
+  it('denies when stdin fails before the prompt is shown', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const stdin = new PassThrough();
+    let shown = '';
+    const streams = { stdin, stderr: { write: (text: string): void => void (shown += text) } };
+    const handler = createPermissionHandler(ask, root, { streams, interactive: true });
+    const answer = handler(request({ title: 'x', kind: 'read' }));
+    // The discard phase listens for input; an error event without a listener would end the process.
+    while (stdin.listenerCount('data') === 0) await Bun.sleep(1);
+    stdin.destroy(new Error('EIO'));
+    expect((await answer).outcome).toEqual({ outcome: 'selected', optionId: 'deny' });
+    expect(shown).toBe('');
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('denies and lets go of stdin when the prompt cannot be written', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const stdin = new PassThrough();
+    const listeners = (): number[] => ['data', 'end', 'error', 'close'].map((event) => stdin.listenerCount(event));
+    const before = listeners();
+    const stderr = {
+      write(): never {
+        throw new Error('EPIPE');
+      },
+    };
+    const handler = createPermissionHandler(ask, root, { streams: { stdin, stderr }, interactive: true });
+    const answer = await handler(request({ title: 'x', kind: 'read' }));
+    expect(answer.outcome).toEqual({ outcome: 'selected', optionId: 'deny' });
+    expect(listeners()).toEqual(before);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('shows the prompt only once input that keeps dribbling in has stopped', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const stdin = new PassThrough();
+    let left = 30;
+    let leftAtPrompt: number | undefined;
+    const paste = setInterval(() => {
+      stdin.write('y\n');
+      left -= 1;
+      if (left === 0) clearInterval(paste);
+    }, 10);
+    const stderr = {
+      write(): void {
+        leftAtPrompt = left;
+        stdin.write('n\n');
+      },
+    };
+    const handler = createPermissionHandler(ask, root, { streams: { stdin, stderr }, interactive: true });
+    const answer = await handler(request({ title: 'x', kind: 'read' }));
+    clearInterval(paste);
+    expect(leftAtPrompt).toBe(0);
+    expect(answer.outcome).toEqual({ outcome: 'selected', optionId: 'deny' });
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it('shows the prompt on a machine on which every timer comes late', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const terminal = fakeTerminal(['y']);
+    const timer = globalThis.setTimeout;
+    const late = spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, ms: number) =>
+      timer(callback, ms + 20)) as typeof setTimeout);
+    try {
+      const handler = createPermissionHandler(ask, root, { streams: terminal, interactive: true });
+      expect((await handler(request({ title: 'x', kind: 'read' }))).outcome).toEqual({ outcome: 'selected', optionId: 'allow' });
+    } finally {
+      late.mockRestore();
+    }
+    await fs.rm(root, { recursive: true, force: true });
+  }, 30_000);
+
+  it('denies when the terminal cannot be prepared for the prompt', async () => {
+    const root = await makeTempDir('itsaplan-perm-');
+    const stdin = Object.assign(new PassThrough(), {
+      setRawMode(): never {
+        throw new Error('EIO');
+      },
+    });
+    const streams = { stdin, stderr: { write: (): void => void stdin.write('y\n') } };
+    const answer = await createPermissionHandler(ask, root, { streams, interactive: true })(request({ title: 'x', kind: 'read' }));
+    expect(answer.outcome).toEqual({ outcome: 'selected', optionId: 'deny' });
     await fs.rm(root, { recursive: true, force: true });
   });
 

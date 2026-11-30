@@ -1,14 +1,14 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'bun:test';
+import { afterEach, describe, expect, it, spyOn } from 'bun:test';
 import { Ledger } from '../../src/ledger/db.js';
 import { branchNameFor, worktreeDirectoryName } from '../../src/workspace/branch.js';
 import { buildHandoff } from '../../src/workspace/handoff.js';
-import { WorkspaceManager, WorkspaceError, readWorkspaceStatus } from '../../src/workspace/worktree.js';
+import { WorkspaceManager, WorkspaceError, readWorkspaceStatus, repoQueues } from '../../src/workspace/worktree.js';
 import { commitsBetween, gitTry } from '../../src/workspace/git.js';
 import type { RunTask, Workspace } from '../../src/backends/types.js';
 import { rejection } from '../fixtures/assertions.js';
-import { createTempRepo, makeTempDir, type TempRepo } from '../fixtures/tmp-repo.js';
+import { createTempRepo, makeTempDir, runGit, type TempRepo } from '../fixtures/tmp-repo.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 const ledgers: Ledger[] = [];
@@ -34,6 +34,7 @@ interface Fixture {
 
 async function fixture(options: { branchTemplate?: string; root?: string; ledger?: Ledger } = {}): Promise<Fixture> {
   const repo = await createTempRepo();
+  cleanups.push(() => repo.cleanup());
   const dir = await makeTempDir('itsaplan-workspace-');
   cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
   const ledger = options.ledger ?? new Ledger(path.join(dir, 'ledger.db'));
@@ -144,6 +145,12 @@ describe('WorkspaceManager.ensure', () => {
     });
   });
 
+  it('refuses a path that is taken but is no worktree, even an empty folder', async () => {
+    const { manager, root } = await fixture();
+    await fs.mkdir(path.join(root, 'test', 'APP', 'APP-8'), { recursive: true });
+    expect(((await rejection(manager.ensure(ensureInput('APP-8')))) as Error).message).toContain('not a registered git worktree');
+  });
+
   it('reuses a dirty worktree without resetting or cleaning it', async () => {
     const { manager } = await fixture();
     const first = await manager.ensure(ensureInput('APP-5'));
@@ -167,6 +174,253 @@ describe('WorkspaceManager.ensure', () => {
     expect(second.behind).toBe(1);
     expect(second.ahead).toBe(0);
     expect(second.commits).toEqual([]);
+  });
+
+  describe('several ensure calls on one repository', () => {
+    /**
+     * A git whose `worktree add` fails when it overlaps another, as real git rarely does, and waits
+     * while `hold` exists. A fetch of a branch named in `stuck` hangs, one named in `raced` fails
+     * once as it does beside a `worktree add`. `log` gets a line per `fetch` and `worktree add`.
+     */
+    async function slowGit(sync: 'none' | 'ff' = 'none', lost = 'failed to read .git/worktrees/x/commondir: Success') {
+      const { repo, dir, root, ledger } = await fixture();
+      const realGit = Bun.which('git')!;
+      const git = path.join(dir, 'git');
+      // node:fs: the fake git must be executable, and Bun.write ignores `mode`.
+      await fs.writeFile(
+        git,
+        `#!/bin/sh\nif [ "$1" = fetch ]; then\n  echo "fetch $4" >> "$0.log"\n` +
+          `  if [ "$4" = "$(cat "$0.stuck" 2>/dev/null)" ]; then exec sleep 45; fi\n` +
+          `  if [ "$4" = "$(cat "$0.raced" 2>/dev/null)" ]; then rm "$0.raced"\n` +
+          `    echo "fatal: ${lost}" >&2; exit 1; fi\nfi\n` +
+          `[ "$1 $2" = "worktree add" ] || exec '${realGit}' "$@"\n` +
+          `mkdir "$0.busy" || exit 128\nsleep 0.2\nwhile [ -e "$0.hold" ]; do sleep 0.05; done\n` +
+          `'${realGit}' "$@"\ncode=$?\necho "add" >> "$0.log"\nrmdir "$0.busy"\nexit $code\n`,
+        { mode: 0o700 },
+      );
+      return {
+        ledger,
+        repoPath: await fs.realpath(repo.path),
+        hold: Bun.file(`${git}.hold`),
+        stuck: Bun.file(`${git}.stuck`),
+        raced: Bun.file(`${git}.raced`),
+        log: () => fs.readFile(`${git}.log`, 'utf8').then((text) => text.trim().split('\n'), () => []),
+        /** An origin that has each branch one commit ahead of main; the tip of each. */
+        async pushed(...branches: string[]): Promise<string[]> {
+          const origin = path.join(dir, 'origin.git');
+          await runGit(dir, ['init', '--bare', origin]);
+          await repo.git(['remote', 'add', 'origin', origin]);
+          const tips: string[] = [];
+          for (const branch of branches) {
+            await repo.git(['checkout', '-q', '-b', branch, 'main']);
+            tips.push(await repo.commit(`${branch}.txt`, 'x', branch));
+            await repo.git(['push', '-q', 'origin', branch]);
+            await repo.git(['checkout', '-q', 'main']);
+            await repo.git(['branch', '-D', branch]);
+            await repo.git(['update-ref', '-d', `refs/remotes/origin/${branch}`]);
+          }
+          return tips;
+        },
+        async busy(): Promise<void> {
+          while (!(await fs.stat(`${git}.busy`).catch(() => null))) await Bun.sleep(10);
+        },
+        /** Start a call and wait until it has its place in the queue. */
+        async queued<T>(call: () => Promise<T>): Promise<{ result: Promise<T> }> {
+          const key = await fs.realpath(repo.path);
+          const before = repoQueues.get(key);
+          const result = call();
+          while (repoQueues.get(key) === before) await Bun.sleep(1);
+          return { result };
+        },
+        manager: (signal?: AbortSignal, repoPath = repo.path) => new WorkspaceManager({ ledger, repo: repoPath, root, base: 'main',
+          branchTemplate: 'itsaplan/{identifier}', sync, push: 'never', leaseWaitMs: 5_000,
+          git: { signal, env: { PATH: `${dir}:${process.env.PATH}` } } }),
+      };
+    }
+
+    it('never runs two `git worktree add` at once, and forgets the repository afterwards', async () => {
+      const { manager, repoPath } = await slowGit();
+      const alias = `${repoPath}-alias`;
+      await fs.symlink(repoPath, alias);
+      cleanups.push(() => fs.rm(alias));
+      const results = await Promise.all([
+        manager().ensure(ensureInput('APP-1')),
+        manager().ensure(ensureInput('APP-2')),
+        manager(undefined, alias).ensure(ensureInput('APP-3')),
+      ]);
+      expect(results.map((result) => result.created)).toEqual([true, true, true]);
+      expect(repoQueues.size).toBe(0);
+    });
+
+    it('rejects a queued call at once when it is aborted, and the one behind it still waits its turn', async () => {
+      const { manager, hold, queued } = await slowGit();
+      await Bun.write(hold, '');
+      const order: string[] = [];
+      const controller = new AbortController();
+      const added = spyOn(controller.signal, 'addEventListener');
+      const removed = spyOn(controller.signal, 'removeEventListener');
+      const reason = new Error('shutting down');
+      const first = await queued(() => manager().ensure(ensureInput('APP-1')).then(() => order.push('first')));
+      const second = await queued(() =>
+        rejection(manager(controller.signal).ensure(ensureInput('APP-2'))).finally(() => order.push('second')),
+      );
+      const third = await queued(() => manager().ensure(ensureInput('APP-3')).then(() => order.push('third')));
+      controller.abort(reason);
+      expect(await second.result).toBe(reason);
+      // A third call that did not wait would fail on the first one's `worktree add` by now.
+      await Bun.sleep(500);
+      expect(order).toEqual(['second']);
+      await hold.delete();
+      await Promise.all([first.result, third.result]);
+      expect(order).toEqual(['second', 'first', 'third']);
+      expect(repoQueues.size).toBe(0);
+      // The scheduler's signal lives as long as the process.
+      expect(added).not.toHaveBeenCalledTimes(0);
+      expect(removed.mock.calls.length).toBe(added.mock.calls.length);
+    }, 20_000);
+
+    it('makes a call that comes later wait for the last one in the queue, too', async () => {
+      const { manager, hold, queued } = await slowGit();
+      const first = await queued(() => manager().ensure(ensureInput('APP-1')));
+      const second = await queued(() => manager().ensure(ensureInput('APP-2')));
+      await first.result;
+      await Bun.write(hold, '');
+      const third = await queued(() => manager().ensure(ensureInput('APP-3')));
+      await Bun.sleep(500);
+      await hold.delete();
+      expect((await Promise.all([second.result, third.result])).map((result) => result.created)).toEqual([true, true]);
+    });
+
+    it('runs the next call after one that failed', async () => {
+      const { manager, hold, busy, queued, repoPath } = await slowGit();
+      await Bun.write(hold, '');
+      const failing = rejection(manager().ensure(ensureInput('APP-1')));
+      await busy();
+      const next = await queued(() => manager().ensure(ensureInput('APP-2')));
+      // The branch exists by the time git gets to it, so this `worktree add -b` fails.
+      await runGit(repoPath, ['branch', 'itsaplan/APP-1']);
+      await hold.delete();
+      expect(((await failing) as Error).message).toContain('already exists');
+      expect((await next.result).created).toBe(true);
+    });
+
+    it('does not hold up the repository while the fetch of a new branch hangs', async () => {
+      const { manager, stuck, log, pushed } = await slowGit('ff');
+      const [tip] = await pushed('itsaplan/APP-2');
+      await Bun.write(stuck, 'itsaplan/APP-1');
+      const controller = new AbortController();
+      const hanging = rejection(manager(controller.signal).ensure(ensureInput('APP-1')));
+      while ((await log()).length === 0) await Bun.sleep(10);
+      const result = await manager().ensure(ensureInput('APP-2'));
+      expect(result).toMatchObject({ created: true, head: tip });
+      const reason = new Error('shutting down');
+      controller.abort(reason);
+      expect(await hanging).toBe(reason);
+      expect(repoQueues.size).toBe(0);
+    }, 20_000);
+
+    it('does not hold up the repository while the fetch for an existing worktree hangs', async () => {
+      const { manager, stuck, log, pushed } = await slowGit('ff');
+      const [tip] = await pushed('itsaplan/APP-2');
+      await manager().ensure(ensureInput('APP-1'));
+      await Bun.write(stuck, 'itsaplan/APP-1');
+      const controller = new AbortController();
+      const before = (await log()).length;
+      const hanging = rejection(manager(controller.signal).ensure(ensureInput('APP-1')));
+      while ((await log()).length === before) await Bun.sleep(10);
+      expect(await manager().ensure(ensureInput('APP-2'))).toMatchObject({ created: true, head: tip });
+      controller.abort(new Error('shutting down'));
+      await hanging;
+    }, 20_000);
+
+    it.each([
+      'failed to read .git/worktrees/x/commondir: Success',
+      'bad object worktrees/x/HEAD',
+    ])('repeats a fetch that lost against a `worktree add` once, in its turn: %s', async (lost) => {
+      const { manager, hold, busy, raced, log, pushed } = await slowGit('ff', lost);
+      const [tip] = await pushed('itsaplan/APP-2');
+      await Bun.write(hold, '');
+      const first = manager().ensure(ensureInput('APP-1'));
+      await busy();
+      await Bun.write(raced, 'itsaplan/APP-2');
+      const second = manager().ensure(ensureInput('APP-2'));
+      while ((await log()).length < 2) await Bun.sleep(10);
+      // A retry that did not wait for its turn would be in the log by now.
+      await Bun.sleep(500);
+      await hold.delete();
+      await first;
+      expect(await second).toMatchObject({ created: true, head: tip });
+      expect(await log()).toEqual(['fetch itsaplan/APP-1', 'fetch itsaplan/APP-2', 'add', 'fetch itsaplan/APP-2', 'add']);
+      expect(repoQueues.size).toBe(0);
+    }, 20_000);
+
+    it('repeats the fetch for an existing worktree as well, and no fetch that failed otherwise', async () => {
+      const { manager, raced, log, pushed, repoPath } = await slowGit('ff');
+      const [tip] = await pushed('itsaplan/APP-1');
+      await runGit(repoPath, ['branch', 'itsaplan/APP-1', 'main']);
+      await manager().ensure(ensureInput('APP-1'));
+      expect(await log()).toEqual(['add']);
+      await Bun.write(raced, 'itsaplan/APP-1');
+      const synced = await manager().ensure(ensureInput('APP-1'));
+      expect(synced).toMatchObject({ created: false, head: tip });
+      expect(synced.syncWarning).toBeUndefined();
+      expect(await log()).toEqual(['add', 'fetch itsaplan/APP-1', 'fetch itsaplan/APP-1']);
+      // Not on the remote: the fetch fails for its own reason.
+      expect((await manager().ensure(ensureInput('APP-2'))).created).toBe(true);
+      expect((await log()).slice(3)).toEqual(['fetch itsaplan/APP-2', 'add']);
+    }, 20_000);
+
+    it('fetches for a new branch only when it syncs and has a remote, and starts at the base when nothing was tracked', async () => {
+      const { manager, log, pushed, repoPath } = await slowGit('ff');
+      await manager().ensure(ensureInput('APP-1'));
+      expect(await log()).toEqual(['add']);
+      await pushed('itsaplan/APP-2');
+      await runGit(repoPath, ['config', 'remote.origin.fetch', '+refs/heads/main:refs/remotes/origin/main']);
+      expect(await manager().ensure(ensureInput('APP-2'))).toMatchObject({ created: true, head: await runGit(repoPath, ['rev-parse', 'main']) });
+      expect(await log()).toEqual(['add', 'fetch itsaplan/APP-2', 'add']);
+
+      const unsynced = await slowGit('none');
+      await unsynced.pushed('itsaplan/APP-1');
+      await unsynced.manager().ensure(ensureInput('APP-1'));
+      expect(await unsynced.log()).toEqual(['add']);
+    }, 20_000);
+
+    it('rejects at once when the abort comes between the lease and the queue', async () => {
+      const { manager, hold, busy, ledger } = await slowGit();
+      await Bun.write(hold, '');
+      const first = manager().ensure(ensureInput('APP-1'));
+      await busy();
+      const controller = new AbortController();
+      const reason = new Error('shutting down');
+      const acquire = ledger.acquireLease.bind(ledger);
+      const spy = spyOn(ledger, 'acquireLease').mockImplementation((...args) => {
+        const result = acquire(...args);
+        controller.abort(reason);
+        return result;
+      });
+      const order: string[] = [];
+      const second = rejection(manager(controller.signal).ensure(ensureInput('APP-2'))).finally(() => order.push('second'));
+      await Bun.sleep(500);
+      order.push('still held');
+      await hold.delete();
+      expect(await second).toBe(reason);
+      spy.mockRestore();
+      await first;
+      expect(order).toEqual(['second', 'still held']);
+      expect(repoQueues.size).toBe(0);
+    }, 20_000);
+
+    it('does not hold up the repository while a call waits for its issue lease', async () => {
+      const { manager, ledger } = await slowGit();
+      const order: string[] = [];
+      ledger.acquireLease('issue:test/APP:ident:APP-1', 'another-run', { ttlMs: 60_000 });
+      const waiting = manager().ensure(ensureInput('APP-1')).then(() => order.push('waiting'), () => order.push('gave up'));
+      await Bun.sleep(300);
+      await manager().ensure(ensureInput('APP-2')).then(() => order.push('free'));
+      ledger.releaseLease('issue:test/APP:ident:APP-1', 'another-run');
+      await waiting;
+      expect(order).toEqual(['free', 'waiting']);
+    });
   });
 
   it('serializes concurrent ensure calls so both callers share one worktree', async () => {
@@ -239,6 +493,7 @@ describe('readWorkspaceStatus', () => {
 
   it('falls back to an empty snapshot on a missing base ref or non-git directory', async () => {
     const dir = await makeTempDir('itsaplan-no-git-');
+    cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
     const status = await readWorkspaceStatus({ path: dir, branch: 'main', base: 'no-such-base', created: false, pushed: false });
     expect(status).toEqual({
       path: dir,

@@ -1,3 +1,5 @@
+import { runRaw, spawnFailure, type RawCommandResult } from '../util/exec.js';
+
 export interface GitOptions {
   signal?: AbortSignal;
   cwd?: string;
@@ -45,108 +47,30 @@ function gitEnv(extra?: Record<string, string | undefined>): Record<string, stri
 
 /** Run git and return the raw result; never rejects for a non-zero exit. */
 export async function gitTry(args: string[], options: GitOptions = {}): Promise<GitRawResult> {
-  options.signal?.throwIfAborted();
-  // Bun.spawn resolves executables through the parent's PATH, not `env.PATH`;
-  // resolve git ourselves against the caller's PATH.
-  const gitPath = Bun.which('git', { PATH: options.env?.PATH ?? Bun.env.PATH });
-  if (gitPath === null) {
-    // 127 is the conventional "command not found": `isAncestor` reads 1 as its answer.
-    return { stdout: '', stderr: 'spawn git ENOENT', code: 127 };
-  }
-
-  let stdout = '';
-  let stderr = '';
-  let failure = '';
-  let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'> | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let stdoutReader: { cancel(): Promise<void> } | undefined;
-  let stderrReader: { cancel(): Promise<void> } | undefined;
-  let drained: Promise<unknown> = Promise.resolve();
-
-  // Kill the git process group too: fetch/push can leave a transport child holding pipes.
-  const abort = (): void => {
-    failure ||= 'git aborted';
-    if (proc === undefined) return;
-    if (process.platform !== 'win32') {
-      try { process.kill(-proc.pid, 'SIGKILL'); } catch { try { proc.kill('SIGKILL'); } catch { /* Already exited. */ } }
-    } else {
-      proc.kill('SIGKILL');
-    }
-  };
-
+  let raw: RawCommandResult;
   try {
-    proc = Bun.spawn([gitPath, ...args], {
-      stdin: 'ignore',
-      stdout: 'pipe',
-      stderr: 'pipe',
+    raw = await runRaw('git', args, {
       cwd: options.cwd,
       env: gitEnv(options.env),
-      windowsHide: true,
-      detached: process.platform !== 'win32',
+      stdin: 'ignore',
+      timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      maxBuffer: options.maxBuffer ?? DEFAULT_MAX_BUFFER,
+      signal: options.signal,
+      // fetch/push can leave a transport child holding pipes.
+      killGroup: true,
     });
   } catch (error) {
-    // Bun.spawn throws synchronously on ENOENT/EACCES.
-    failure = error instanceof Error ? error.message : String(error);
+    options.signal?.throwIfAborted();
+    // 127 is the conventional "command not found": `isAncestor` reads 1 as its answer.
+    return { stdout: '', stderr: spawnFailure('git', error), code: 127 };
   }
-
-  try {
-    if (proc !== undefined) {
-      timer = setTimeout(() => {
-        failure = 'git timed out';
-        abort();
-      }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-      const maxBuffer = options.maxBuffer ?? DEFAULT_MAX_BUFFER;
-      options.signal?.addEventListener('abort', abort, { once: true });
-
-      const outReader = proc.stdout.getReader();
-      const errReader = proc.stderr.getReader();
-      stdoutReader = outReader;
-      stderrReader = errReader;
-
-      const readPipe = async (name: 'stdout' | 'stderr', reader: typeof outReader): Promise<void> => {
-        let bytes = 0;
-        // `ignoreBOM` keeps a leading byte-order mark, as `setEncoding('utf8')` did.
-        const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
-        const append = (chunk: string): void => {
-          if (name === 'stdout') stdout += chunk;
-          else stderr += chunk;
-        };
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          bytes += value.byteLength;
-          if (bytes > maxBuffer) {
-            failure = `git ${name} maxBuffer exceeded`;
-            abort();
-          } else {
-            append(decoder.decode(value, { stream: true }));
-          }
-        }
-        if (bytes <= maxBuffer) append(decoder.decode());
-      };
-
-      drained = Promise.allSettled([readPipe('stdout', outReader), readPipe('stderr', errReader)]);
-
-      await proc.exited;
-    }
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    options.signal?.removeEventListener('abort', abort);
-    // Cancel both readers so a lingering transport child cannot hold the promise.
-    await Promise.allSettled([
-      stdoutReader?.cancel() ?? Promise.resolve(),
-      stderrReader?.cancel() ?? Promise.resolve(),
-    ]);
-    await drained;
-  }
-
-  if (options.signal?.aborted) {
-    throw options.signal.reason;
-  }
+  // Past the deadline only a git that was already done is a success: what held the call was a job it left behind.
+  const late = raw.timedOut && !(raw.exitCode === 0 && raw.exitedInTime);
+  const failure = raw.overflow !== null ? `git ${raw.overflow} maxBuffer exceeded` : late ? 'git timed out' : '';
   return {
-    stdout,
-    stderr: stderr || failure,
-    code: failure ? (proc?.exitCode || 1) : (proc?.exitCode ?? 1),
+    stdout: raw.stdout,
+    stderr: raw.stderr || failure,
+    code: failure ? raw.exitCode || 1 : (raw.exitCode ?? 1),
   };
 }
 

@@ -16,11 +16,12 @@ The script is idempotent. Without `--yes` it only reports what is missing. Insta
 
 ## Toolchain
 
-Bun only (1.4 or newer): nothing here runs on Node or pnpm, except that the `claude` and `codex` presets fall back to `npx` (Node's tool) when no local adapter binary is on `PATH`.
+Bun only (1.4.3 or newer): nothing here runs on Node or pnpm, except that the `claude` and `codex` presets fall back to `npx` (Node's tool) when no local adapter binary is on `PATH`.
 
 - `bun ci` installs from `bun.lock`, `bun run typecheck` is `bun check`, `bun run test` runs the suite, `bun run build` bundles `src/cli.ts` into `dist/cli.js`. Run the suite as `bun run test`, never bare `bun test`: without `--parallel` a module mock in one file leaks into later files.
-- Bun first: use Bun's own API before a `node:` module (`Bun.spawn` over `child_process`, `Bun.file`/`Bun.write` over `fs` reads and writes, `Bun.env`, `Bun.stdout`/`Bun.stderr`, `bun:sqlite`, `Bun.which`, `Bun.serve`, `import.meta.dir`).
-- The `node:` boundary. What stays, because Bun 1.4.5 has no equivalent: `node:path`; `node:os` (`homedir`, `tmpdir`, `hostname`); `node:fs` and `node:fs/promises` for `mkdir`, `rename`, hard `link`, `realpath`, `lstat`, `symlink`, `chmod`, `utimes`, `readdir`, exclusive create (`wx`), append, `mkdtemp`, recursive `rm`, `open` with `O_NOFOLLOW` and `constants`, `writeSync` for a last stderr line before `process.exit` (`Bun.stderr.write` flushes a file asynchronously), and for writes that must set a `mode` (`Bun.write` ignores it). `process.pid`, `process.platform`, `process.kill`, `process.exit`, `process.exitCode`, `process.cwd()`, the `SIGINT`/`SIGTERM` handlers and the `isTTY` checks on `process.stdin`/`process.stderr` stay as well.
+- Bun first: use Bun's own API before a `node:` module (`Bun.spawn` over `child_process`, `Bun.file`/`Bun.write` over `fs` reads and writes, `Bun.env`, `bun:sqlite`, `Bun.which`, `Bun.serve`, `import.meta.dir`).
+- The `node:` boundary. What stays, because Bun 1.4.5 has no equivalent: `node:path`; `node:os` (`homedir`, `tmpdir`, `hostname`); `node:fs` and `node:fs/promises` for `mkdir`, `rename`, hard `link`, `realpath`, `lstat`, `symlink`, `chmod`, `utimes`, `readdir`, exclusive create (`wx`), append, `mkdtemp`, recursive `rm`, `open` with `O_NOFOLLOW` and `constants`, and for writes that must set a `mode` (`Bun.write` ignores it). `process.pid`, `process.platform`, `process.kill`, `process.exit`, `process.exitCode`, `process.cwd()`, and the `SIGINT`/`SIGTERM` handlers stay as well. So do `process.stdout`/`process.stderr` for all terminal output (`Bun.stdout.write`/`Bun.stderr.write` reorder lines in a regular file), and `node:readline` on `process.stdin` for the `ask` prompt (a `Bun.stdin.stream()` reader cannot be released, so it keeps the process alive and eats the next prompt's line). Tests may use `node:stream` (`PassThrough`) as a fake terminal.
+- The shebang in `src/cli.ts` (and its copies in `scripts/build.ts` and `README.md`) turns off Bun's loading of `.env`, `bunfig.toml`, `tsconfig.json` and `jsconfig.json` from the current folder and its parents; every `bun build --compile` turns off `.env` and `bunfig.toml`, and leaves the other two off as is Bun's default. Keep the flags at every new entry point; `test/unit/launch.test.ts` and `smoke:bun` check them.
 - `opencode.json` is local and untracked.
 
 ## MCP servers
@@ -29,6 +30,6 @@ The project's own code uses no MCP servers (`src/acp/connection.ts` passes `mcpS
 
 ## Changes announced to agents
 
-- Ponytail is pinned for OpenCode through `opencode.json` (`plugin`), so OpenCode loads it without a manual install.
+- Ponytail is pinned for OpenCode in the user's global `~/.config/opencode/opencode.jsonc` (`plugins`), not in this repo.
 - Codex gets the pre-approved MCP servers from `.codex/config.toml`. Codex only loads project config for a trusted project.
 - `scripts/ensure-ponytail.sh` is the single install path for missing ponytail.

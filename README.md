@@ -15,7 +15,7 @@ agent, or another machine — sees the first run's commits.
 
 ## Install
 
-Requirements: Bun 1.4 or newer and `git` on `PATH`.
+Requirements: Bun 1.4.3 or newer and `git` on `PATH`.
 The [single-file Bun binaries](#single-file-binary-bun) need nothing else.
 One exception: the `claude` and `codex` agent presets fall back to `npx`, which needs Node and npm on `PATH`, so a machine with only Bun and git needs the adapter binary installed locally or an explicit `agent.command`.
 
@@ -25,8 +25,7 @@ git clone https://github.com/Dexus/itsaplan-acp-runner-v1.git
 cd itsapan-acp-runner
 bun install
 bun run build
-bun dist/cli.js --help
-bun src/cli.ts --help     # runs straight from the source too
+dist/cli.js --help
 
 # or install the published package (needs Bun on PATH)
 bun add -g itsaplan-acp-runner
@@ -35,6 +34,32 @@ bun add -g itsaplan-acp-runner
 The published npm package requires Bun: install it with
 `bun add -g itsaplan-acp-runner`, or with `npm i -g itsaplan-acp-runner` while
 Bun is on `PATH`. Node no longer runs it.
+
+Start the CLI through the installed command or `dist/cli.js` itself, not as
+`bun dist/cli.js`, `bun src/cli.ts`, `bun run itsaplan-acp` or `bunx`. Started
+that way, Bun runs code from a folder nobody vouches for before the CLI starts:
+it loads `.env` and the `preload` scripts of `bunfig.toml` from the folder you
+stand in, lets the `paths` of a `tsconfig.json` or `jsconfig.json` there or in a
+parent folder replace the CLI with another file, and `bun run` and `bunx` prefer
+the folder's own scripts and `node_modules/.bin`. Only the shebang
+(`#!/usr/bin/env -S bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null`)
+and the single-file binaries switch that off. What the shebang cannot switch off:
+
+- **Relative paths without `./`**: started as `node_modules/.bin/itsaplan-acp`, or
+  through a `PATH` entry such as `bin`, Bun runs a `package.json` script of that
+  name (the path: `bin/itsaplan-acp`) instead, if the folder or a parent has one.
+  Use the plain name with absolute `PATH` entries, an absolute path, a leading
+  `./`, or the single-file binary.
+- **Your own environment**: `BUN_OPTIONS` and `BUN_INSPECT_PRELOAD` still apply
+  (`BUN_OPTIONS` and `BUN_BE_BUN` to the single-file binary as well).
+
+A broken `package.json` in the folder prints Bun's parse error on stderr; it does
+not change what the CLI does. The shebang needs an `env` that knows `-S`:
+
+- **Alpine and other BusyBox systems**: run `apk add coreutils`, or start it as
+  `bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null "$(command -v itsaplan-acp)"`.
+- **Windows**: use the single-file binary. The package's command hands Bun
+  `/dev/null` as its config files, and Bun 1.4 does not know that path there.
 
 ## Quickstart
 
@@ -284,7 +309,13 @@ unmerged commits is never deleted.
 - `strict`: allow-list only (tool names or `title*` prefixes); deny-list
   wins, and unverifiable command tokens are denied even when an allow-list
   entry matched.
-- `ask`: the same analysis, then a terminal prompt (non-interactive denies).
+- `ask`: the same analysis, then a terminal prompt. Without a terminal on both
+  stdin and stderr every prompt is denied: redirecting stderr (`2>file`) to keep
+  the log denies everything. stdout may be redirected.
+  The prompt shows the agent's title and kind, and every command and path the
+  analysis reads from the call. Prompts are shown one at a time and
+  typed-ahead input is discarded; the known limits are in
+  [docs/security.md](docs/security.md).
 
 The runner itself never force-pushes, resets, or cleans, and never marks an
 issue complete: `reporting.board.moveTo` refuses completed/canceled columns.
@@ -342,13 +373,13 @@ always prints one envelope: `{ "ok": true, "result": … }` or
 ## Single-file binary (Bun)
 
 Bun is the dev/test runtime and the distribution runtime: the same source
-runs as `bun src/cli.ts`, as the bundle in the npm package, and compiled
+runs from `src/cli.ts`, as the bundle in the npm package, and compiled
 into one file (no runtime `package.json`, no native addons).
 
 ```sh
 bun run build:bun        # host binary -> dist/itsaplan-acp
 bun run build:bun:all    # all five targets -> dist/bin/<os>-<arch>/
-bun run smoke:bun        # compile + smoke --help, doctor --json, branch, no-config envelope
+bun run smoke:bun        # compile + smoke --help, doctor --json, branch, no-config envelope, hostile folder
 ```
 
 Targets: `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`,
@@ -389,7 +420,7 @@ are 85–105 MB and never committed.
 ```sh
 bun ci
 bun run typecheck
-bun run test            # 438 tests incl. e2e with a fake ACP agent and server
+bun run test            # 573 tests incl. e2e with a fake ACP agent and server
 ```
 
 Layout and design notes: [docs/](docs/) — [Community vs Pro](docs/community-vs-pro.md),

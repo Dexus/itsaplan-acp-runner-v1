@@ -6,6 +6,7 @@ export interface SyncInput {
   branch: string;
   sync: SyncMode;
   git?: GitOptions;
+  fetch?: typeof fetchBranch;
 }
 
 /**
@@ -19,7 +20,7 @@ export async function syncWithRemote(input: SyncInput): Promise<string | null> {
   if (!(await remoteExists('origin', input.worktreePath, options))) return null;
 
   try {
-    await fetchBranch('origin', input.branch, input.worktreePath, options);
+    await (input.fetch ?? fetchBranch)('origin', input.branch, input.worktreePath, options);
   } catch (error) {
     return `fetch failed: ${(error as Error).message}`;
   }

@@ -42,9 +42,16 @@ export interface RawCommandOptions {
   /** `ignore` gives the child an empty stdin; a `Blob` is written and closed. */
   stdin: 'ignore' | Blob;
   timeoutMs: number;
+  /** Byte limit per output stream; the child is stopped above it. */
   maxBuffer: number;
-  /** Kills the child with SIGKILL the moment it fires. */
+  /** Kills the child with SIGKILL the moment it fires; the call rejects with its reason. */
   signal?: AbortSignal;
+  /**
+   * Run the child in its own process group and stop it by killing the whole
+   * group with SIGKILL. Without it only the child itself is signalled (SIGTERM
+   * for the timer and maxBuffer), so a process it left behind on purpose survives.
+   */
+  killGroup?: boolean;
 }
 
 export interface RawCommandResult {
@@ -52,7 +59,15 @@ export interface RawCommandResult {
   stderr: string;
   /** Null when a signal ended the process. */
   exitCode: number | null;
-  signal: ProcessSignal | null;
+  /** The timer fired first; the child can still have exited on its own (it may catch SIGTERM). */
+  timedOut: boolean;
+  /**
+   * False when the timer fired before the exit was seen: an exit 0 can then come from
+   * a trap, or from a child whose output a stalled runner never read.
+   */
+  exitedInTime: boolean;
+  /** The stream that went over `maxBuffer`, whatever the exit code. */
+  overflow: 'stdout' | 'stderr' | null;
 }
 
 /** True when the command already names a path instead of a bare name to look up on PATH. */
@@ -77,17 +92,29 @@ export function commandFailure(command: string, args: string[], stderr: string):
   return `Command failed: ${line}\n${stderr}`;
 }
 
-/** Read a piped child stream to EOF as UTF-8 text. A failed read keeps what arrived. */
-async function readPipe(stream: ReadableStream<Uint8Array>): Promise<string> {
-  const reader = stream.getReader();
+/** `execFile`'s message for output above `maxBuffer`. */
+export function overflowFailure(name: 'stdout' | 'stderr'): string {
+  return `${name} maxBuffer length exceeded`;
+}
+
+type PipeReader = { read(): Promise<{ done: boolean; value?: Uint8Array }> };
+
+/** Read a piped child stream to EOF (or up to `limit` bytes) as UTF-8 text. A failed read keeps what arrived. */
+async function readPipe(reader: PipeReader, limit: number, onOverflow: () => void): Promise<string> {
   // `ignoreBOM` keeps a leading byte-order mark, as `encoding: 'utf8'` did.
   const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
   let text = '';
+  let room = limit;
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) break;
-      text += decoder.decode(value, { stream: true });
+      if (done || value === undefined) break;
+      text += decoder.decode(value.subarray(0, room), { stream: true });
+      room -= value.byteLength;
+      if (room < 0) {
+        onOverflow();
+        break;
+      }
     }
   } catch {
     // A pipe can fail under the runner (a kill, a broken pipe); the exit decides the outcome.
@@ -96,11 +123,15 @@ async function readPipe(stream: ReadableStream<Uint8Array>): Promise<string> {
 }
 
 /**
- * Run one child process without a shell and collect its output. The only
- * rejection is a command that could not be started; a non-zero exit, a
- * timeout and an abort all resolve with the exit code (null for a signal).
+ * Run one child process without a shell and collect its output until it has
+ * exited and both pipes are closed. A non-zero exit, a timeout and too much
+ * output resolve; only a command that could not be started and an abort reject.
+ *
+ * Stopping a child also drops its pipes: a process it left behind can hold
+ * them open long after the child is gone.
  */
 export async function runRaw(command: string, args: string[], options: RawCommandOptions): Promise<RawCommandResult> {
+  options.signal?.throwIfAborted();
   // Bun.spawn locates the executable through the parent's PATH and ignores
   // env.PATH; resolve it through the child's PATH first. A command that
   // already names a path is left for Bun.spawn to report ENOENT or EACCES.
@@ -109,6 +140,7 @@ export async function runRaw(command: string, args: string[], options: RawComman
     : Bun.which(command, { PATH: options.env.PATH ?? options.env.Path ?? Bun.env.PATH });
   if (executable === null) throw spawnError(command, 'ENOENT');
 
+  const ownGroup = options.killGroup === true && process.platform !== 'win32';
   const proc = Bun.spawn({
     cmd: [executable, ...args],
     cwd: options.cwd,
@@ -117,21 +149,46 @@ export async function runRaw(command: string, args: string[], options: RawComman
     stdout: 'pipe',
     stderr: 'pipe',
     windowsHide: true,
-    timeout: options.timeoutMs,
-    // What execFile used: the timer and maxBuffer send SIGTERM.
-    killSignal: 'SIGTERM',
-    maxBuffer: options.maxBuffer,
+    detached: ownGroup,
   });
+  const stdout = proc.stdout.getReader();
+  const stderr = proc.stderr.getReader();
+  let timedOut = false;
+  let exitedInTime = true;
+  let overflow: RawCommandResult['overflow'] = null;
 
-  const abort = (): void => {
-    proc.kill('SIGKILL');
+  // shortcut: a child that ignores SIGTERM holds the call until it exits, as under execFile; escalate to SIGKILL if that bites.
+  const stop = (signal: 'SIGTERM' | 'SIGKILL'): void => {
+    try {
+      if (!ownGroup) proc.kill(signal);
+      else process.kill(-proc.pid, 'SIGKILL');
+    } catch {
+      proc.kill('SIGKILL');
+    }
+    for (const reader of [stdout, stderr]) reader.cancel().catch(() => {});
   };
-  options.signal?.addEventListener('abort', abort, { once: true });
+  const onOverflow = (name: 'stdout' | 'stderr'): void => {
+    overflow ??= name;
+    stop('SIGTERM');
+  };
+  const onAbort = (): void => stop('SIGKILL');
+  const timer = setTimeout(() => {
+    timedOut = true;
+    exitedInTime = proc.exitCode !== null;
+    stop('SIGTERM');
+  }, options.timeoutMs);
+  options.signal?.addEventListener('abort', onAbort, { once: true });
   try {
-    const [stdout, stderr] = await Promise.all([readPipe(proc.stdout), readPipe(proc.stderr), proc.exited]);
-    return { stdout, stderr, exitCode: proc.exitCode, signal: proc.signalCode };
+    const [out, err] = await Promise.all([
+      readPipe(stdout, options.maxBuffer, () => onOverflow('stdout')),
+      readPipe(stderr, options.maxBuffer, () => onOverflow('stderr')),
+      proc.exited,
+    ]);
+    options.signal?.throwIfAborted();
+    return { stdout: out, stderr: err, exitCode: proc.exitCode, timedOut, exitedInTime, overflow };
   } finally {
-    options.signal?.removeEventListener('abort', abort);
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -154,6 +211,9 @@ export async function runCommand(command: string, args: string[] = [], options: 
     });
   } catch (error) {
     throw failed({ code: null, stderr: '', stdout: '' }, spawnFailure(command, error));
+  }
+  if (raw.overflow !== null) {
+    throw failed({ code: null, stderr: raw.stderr, stdout: raw.stdout }, overflowFailure(raw.overflow));
   }
   if (raw.exitCode === 0) return { stdout: raw.stdout, stderr: raw.stderr, code: 0 };
   throw failed({ code: raw.exitCode, stderr: raw.stderr, stdout: raw.stdout }, commandFailure(command, args, raw.stderr));

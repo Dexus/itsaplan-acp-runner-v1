@@ -19,7 +19,7 @@
     "CHANGELOG.md"
   ],
   "engines": {
-    "bun": ">=1.4.0"
+    "bun": ">=1.4.3"
   },
   "license": "MIT",
   "repository": {
@@ -41,7 +41,7 @@
     "build": "bun scripts/build.ts",
     "test": "bun test --parallel --timeout 60000",
     "typecheck": "bun check",
-    "build:bun": "bun build --compile --minify src/cli.ts --outfile dist/itsaplan-acp",
+    "build:bun": "bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --minify src/cli.ts --outfile dist/itsaplan-acp",
     "build:bun:all": "bun scripts/build-bun-all.ts",
     "smoke:bun": "bun scripts/smoke-bun.ts"
   },

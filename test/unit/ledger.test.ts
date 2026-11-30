@@ -244,15 +244,12 @@ describe('ledger leases', () => {
 
   it('expires and reaps leases, then allows a new owner', async () => {
     const ledger = open(await ledgerPath());
-    // A 1ms TTL races with scheduler jitter under parallel test load; use a
-    // short-but-safe TTL and poll for the reap instead of a fixed sleep.
-    expect(ledger.acquireLease('issue:test/APP:1', 'run_a', { ttlMs: 40 })).toBe(true);
+    expect(ledger.acquireLease('issue:test/APP:1', 'run_a', { ttlMs: 60_000 })).toBe(true);
     expect(ledger.acquireLease('issue:test/APP:1', 'run_b', { ttlMs: 60_000 })).toBe(false);
-    const deadline = Date.now() + 5_000;
-    while (ledger.reapExpiredLeases() !== 1) {
-      if (Date.now() > deadline) throw new Error('lease never expired');
-      await new Promise((resolve) => setTimeout(resolve, 5));
-    }
+    // The clock is passed in: a real short TTL can run out between two statements under load.
+    const expiresAt = ledger.listLeases()[0]!.expiresAt;
+    expect(ledger.reapExpiredLeases(expiresAt - 1)).toBe(0);
+    expect(ledger.reapExpiredLeases(expiresAt)).toBe(1);
     expect(ledger.acquireLease('issue:test/APP:1', 'run_b', { ttlMs: 60_000 })).toBe(true);
     expect(ledger.listLeases()).toHaveLength(1);
   });

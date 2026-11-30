@@ -1,5 +1,4 @@
-#!/usr/bin/env bun
-import { writeSync } from 'node:fs';
+#!/usr/bin/env -S bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null
 import path from 'node:path';
 import { loadConfigWithSource } from './config/load.js';
 import { configSecrets, type Config } from './config/schema.js';
@@ -35,25 +34,14 @@ export interface GlobalOptions {
 export interface CliIo {
   stdout: TextWriter;
   stderr: TextWriter;
-  /** Synchronous stderr write for a last line right before `process.exit`; tests that inject writers leave it out. */
-  syncStderr?: (text: string) => void;
   cwd: string;
   env: Record<string, string | undefined>;
 }
 
 export function defaultIo(): CliIo {
-  // `exec` reads `isTTY` off the stderr writer to stream agent events on a terminal.
-  const stderr: TextWriter & { isTTY?: boolean } = {
-    write: (text: string): void => void Bun.stderr.write(text),
-    isTTY: process.stderr.isTTY,
-  };
   return {
-    stdout: { write: (text: string): void => void Bun.stdout.write(text) },
-    stderr,
-    // `Bun.stderr.write` to a regular file flushes asynchronously and `process.exit` does not wait.
-    syncStderr: (text: string): void => {
-      writeSync(2, text);
-    },
+    stdout: process.stdout,
+    stderr: process.stderr,
     cwd: process.cwd(),
     env: Bun.env,
   };
@@ -134,8 +122,7 @@ async function buildContext(
   // Every log line goes to the console and to a size-based rotating file in
   // the state dir (5 files, 0600, redacted). The file sink is best-effort:
   // an unwritable state dir never breaks the command.
-  // The tee ignores write results, so the stderr writer is adapted to `LineWriter`.
-  const writers: LineWriter[] = [{ write: (line: string): void => void io.stderr.write(line) }];
+  const writers: LineWriter[] = [io.stderr];
   let closeLog = (): void => {};
   if (config) {
     try {
@@ -170,7 +157,6 @@ async function buildContext(
       cwd: io.cwd,
       stdout: io.stdout,
       stderr: io.stderr,
-      syncStderr: io.syncStderr,
       env: io.env,
     },
     secrets,
@@ -295,7 +281,7 @@ if (import.meta.main) {
     })
     .catch((error: unknown) => {
       const appError = error instanceof AppError ? error : toAppError(error);
-      void Bun.stderr.write(`error: ${appError.message}\n`);
+      process.stderr.write(`error: ${appError.message}\n`);
       process.exitCode = appError.exitCode;
     });
 }
