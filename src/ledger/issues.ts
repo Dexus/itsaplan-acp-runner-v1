@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Database } from 'bun:sqlite';
 import { identifierIssueRef, apiIssueRef } from '../config/schema.js';
 import type { IssueFilter, IssueRecord, IssueUpsert } from './types.js';
 
@@ -52,17 +52,17 @@ export function issueIdFor(input: Pick<IssueUpsert, 'projectRef' | 'issueId' | '
 }
 
 export class IssuesRepository {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(private readonly db: Database) {}
 
   private selectById(id: string): IssueRecord | null {
-    const row = this.db.prepare('SELECT * FROM issues WHERE id = ?').get(id) as IssueRow | undefined;
+    const row = this.db.prepare('SELECT * FROM issues WHERE id = ?').get(id) as IssueRow | null;
     return row ? toRecord(row) : null;
   }
 
   private selectByIdentifier(projectRef: string, identifier: string): IssueRecord | null {
     const row = this.db
       .prepare('SELECT * FROM issues WHERE project_ref = ? AND identifier = ?')
-      .get(projectRef, identifier) as IssueRow | undefined;
+      .get(projectRef, identifier) as IssueRow | null;
     return row ? toRecord(row) : null;
   }
 

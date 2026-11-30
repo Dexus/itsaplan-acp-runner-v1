@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { Database } from 'bun:sqlite';
 import { ChatThreadsRepository } from './chat.js';
 import { EventsRepository } from './events.js';
 import { IssuesRepository } from './issues.js';
@@ -27,11 +27,11 @@ export interface LedgerOptions {
 }
 
 /**
- * SQLite ledger (node:sqlite, WAL). One connection per process is normal;
+ * SQLite ledger (bun:sqlite, WAL). One connection per process is normal;
  * tests open two connections against the same file to verify lease races.
  */
 export class Ledger {
-  readonly db: DatabaseSync;
+  readonly db: Database;
   readonly path: string;
   readonly issues: IssuesRepository;
   readonly runs: RunsRepository;
@@ -45,7 +45,7 @@ export class Ledger {
     if (options.path !== ':memory:') {
       mkdirSync(path.dirname(path.resolve(options.path)), { recursive: true });
     }
-    this.db = new DatabaseSync(options.path);
+    this.db = new Database(options.path);
     this.db.exec(`PRAGMA busy_timeout = ${options.busyTimeoutMs ?? 5000}`);
     this.db.exec('PRAGMA journal_mode = WAL');
     this.db.exec('PRAGMA foreign_keys = ON');

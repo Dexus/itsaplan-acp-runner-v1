@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Database } from 'bun:sqlite';
 import type { LeaseOptions, LeaseRecord } from './types.js';
 
 export const DEFAULT_LEASE_TTL_MS = 60_000;
@@ -28,7 +28,7 @@ function toRecord(row: LeaseRow): LeaseRecord {
  * connections racing for the same resource have exactly one winner.
  */
 export class LeasesRepository {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(private readonly db: Database) {}
 
   acquire(resource: string, runId: string, options: LeaseOptions = {}): boolean {
     const now = options.now ?? Date.now();
@@ -67,7 +67,7 @@ export class LeasesRepository {
   }
 
   get(resource: string): LeaseRecord | null {
-    const row = this.db.prepare('SELECT * FROM leases WHERE resource = ?').get(resource) as LeaseRow | undefined;
+    const row = this.db.prepare('SELECT * FROM leases WHERE resource = ?').get(resource) as LeaseRow | null;
     return row ? toRecord(row) : null;
   }
 

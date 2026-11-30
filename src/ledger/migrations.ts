@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Database } from 'bun:sqlite';
 
 export const LEDGER_SCHEMA_VERSION = 2;
 
@@ -117,14 +117,14 @@ export const MIGRATIONS: readonly Migration[] = [
   },
 ];
 
-function hasVersionTable(db: DatabaseSync): boolean {
+function hasVersionTable(db: Database): boolean {
   const row = db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'")
-    .get() as { name?: string } | undefined;
+    .get() as { name?: string } | null;
   return row?.name === 'schema_migrations';
 }
 
-function appliedVersions(db: DatabaseSync): Set<number> {
+function appliedVersions(db: Database): Set<number> {
   if (!hasVersionTable(db)) return new Set();
   const rows = db.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: number }>;
   return new Set(rows.map((row) => Number(row.version)));
@@ -134,7 +134,7 @@ function appliedVersions(db: DatabaseSync): Set<number> {
  * Apply pending migrations. Idempotent: safe to call on every open and from
  * multiple processes (WAL + busy_timeout). Each migration is transactional.
  */
-export function migrate(db: DatabaseSync): number {
+export function migrate(db: Database): number {
   db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version INTEGER PRIMARY KEY,
@@ -173,10 +173,10 @@ export function migrate(db: DatabaseSync): number {
   return Math.max(current, LEDGER_SCHEMA_VERSION);
 }
 
-export function schemaVersion(db: DatabaseSync): number {
+export function schemaVersion(db: Database): number {
   if (!hasVersionTable(db)) return 0;
   const row = db.prepare('SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations').get() as
     | { version?: number }
-    | undefined;
+    | null;
   return Number(row?.version ?? 0);
 }

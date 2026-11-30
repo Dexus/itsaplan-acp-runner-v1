@@ -1,5 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import type { Database } from 'bun:sqlite';
 import { sanitizePathSegment } from '../config/schema.js';
 import type { RunSource } from '../backends/types.js';
 import type { CreateRunInput, RunDbStatus, RunFilter, RunRecord, UpdateRunPatch } from './types.js';
@@ -45,7 +44,7 @@ function toRecord(row: RunRow): RunRecord {
 }
 
 export function newRunId(): string {
-  return `run_${randomUUID()}`;
+  return `run_${crypto.randomUUID()}`;
 }
 
 const SOURCE_PREFIXES: Record<RunSource, string> = {
@@ -78,7 +77,7 @@ export function serverRunIdFromLocal(runId: string, source: RunSource, instanceN
 }
 
 export class RunsRepository {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(private readonly db: Database) {}
 
   create(input: CreateRunInput): RunRecord {
     const id = input.id ?? newRunId();
@@ -107,7 +106,7 @@ export class RunsRepository {
   }
 
   get(id: string): RunRecord | null {
-    const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id) as RunRow | undefined;
+    const row = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id) as RunRow | null;
     return row ? toRecord(row) : null;
   }
 
@@ -145,7 +144,7 @@ export class RunsRepository {
   latestFor(issueRef: string): RunRecord | null {
     const row = this.db
       .prepare('SELECT * FROM runs WHERE issue_ref = ? ORDER BY created_at DESC, rowid DESC LIMIT 1')
-      .get(issueRef) as RunRow | undefined;
+      .get(issueRef) as RunRow | null;
     return row ? toRecord(row) : null;
   }
 
@@ -153,7 +152,7 @@ export class RunsRepository {
   countFor(issueRef: string): number {
     const row = this.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE issue_ref = ?').get(issueRef) as
       | { n: number }
-      | undefined;
+      | null;
     return row?.n ?? 0;
   }
 
@@ -165,7 +164,7 @@ export class RunsRepository {
          WHERE issue_ref = ? AND agent = ? AND status = 'success' AND acp_session_id IS NOT NULL
          ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       )
-      .get(issueRef, agent) as { acp_session_id: string } | undefined;
+      .get(issueRef, agent) as { acp_session_id: string } | null;
     return row?.acp_session_id ?? null;
   }
 
@@ -207,14 +206,14 @@ export class RunsRepository {
   isCancelRequested(id: string): boolean {
     const row = this.db.prepare('SELECT cancel_requested FROM runs WHERE id = ?').get(id) as
       | { cancel_requested: number }
-      | undefined;
-    return row !== undefined && Number(row.cancel_requested) !== 0;
+      | null;
+    return row !== null && Number(row.cancel_requested) !== 0;
   }
 
   count(status?: RunDbStatus): number {
     const row = status
-      ? (this.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE status = ?').get(status) as { n: number } | undefined)
-      : (this.db.prepare('SELECT COUNT(*) AS n FROM runs').get() as { n: number } | undefined);
+      ? (this.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE status = ?').get(status) as { n: number } | null)
+      : (this.db.prepare('SELECT COUNT(*) AS n FROM runs').get() as { n: number } | null);
     return Number(row?.n ?? 0);
   }
 }

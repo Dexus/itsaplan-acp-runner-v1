@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Database } from 'bun:sqlite';
 import type { RunEventRecord } from './types.js';
 
 interface EventRow {
@@ -29,7 +29,7 @@ function toRecord(row: EventRow): RunEventRecord {
 }
 
 export class EventsRepository {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(private readonly db: Database) {}
 
   append(runId: string, kind: string, payload?: unknown, at: number = Date.now()): number {
     const result = this.db
@@ -48,7 +48,7 @@ export class EventsRepository {
   latestSeq(runId: string): number {
     const row = this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE run_id = ?').get(runId) as
       | { seq: number }
-      | undefined;
+      | null;
     return Number(row?.seq ?? 0);
   }
 }

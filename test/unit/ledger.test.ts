@@ -1,6 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { Database } from 'bun:sqlite';
 import { afterEach, describe, expect, it } from 'bun:test';
 import { Ledger } from '../../src/ledger/db.js';
 import { migrate, schemaVersion, MIGRATIONS } from '../../src/ledger/migrations.js';
@@ -45,7 +45,7 @@ function seedRun(ledger: Ledger, id = 'run_1') {
 
 describe('ledger migrations', () => {
   it('retains unscoped legacy sessions without assigning them to any instance', () => {
-    const db = new DatabaseSync(':memory:');
+    const db = new Database(':memory:');
     try {
       db.exec(MIGRATIONS[0]!.sql);
       db.exec("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)");

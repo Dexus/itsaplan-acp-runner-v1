@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { Database } from 'bun:sqlite';
 import type { ChatThreadRecord } from './types.js';
 
 interface ChatRow {
@@ -20,10 +20,10 @@ function toRecord(row: ChatRow): ChatThreadRecord {
 }
 
 export class ChatThreadsRepository {
-  constructor(private readonly db: DatabaseSync) {}
+  constructor(private readonly db: Database) {}
 
   get(instanceName: string, threadId: string): ChatThreadRecord | null {
-    const row = this.db.prepare('SELECT * FROM chat_threads WHERE instance_name = ? AND thread_id = ?').get(instanceName, threadId) as ChatRow | undefined;
+    const row = this.db.prepare('SELECT * FROM chat_threads WHERE instance_name = ? AND thread_id = ?').get(instanceName, threadId) as ChatRow | null;
     return row ? toRecord(row) : null;
   }
 
