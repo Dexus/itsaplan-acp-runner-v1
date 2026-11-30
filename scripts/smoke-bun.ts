@@ -6,9 +6,10 @@
  *      still must emit the JSON envelope)
  *   3. `branch` in a temp repo (worktree creation through the compiled binary)
  * A fourth check runs `doctor --json` with NO config to verify the envelope, a
- * fifth that the binary ignores `.env`, `bunfig.toml` and `tsconfig.json` in the current folder.
+ * fifth that the binary ignores `.env`, `bunfig.toml` and `tsconfig.json` in the current folder, a
+ * sixth that it runs the adapter next to it.
  */
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -116,6 +117,18 @@ try {
     fail('branch', branch.stderr || branch.stdout);
   }
   process.stdout.write('compiled branch (temp repo) ok\n');
+
+  // 6. The adapter next to the binary: a copy of the binary stands in, so the run itself fails.
+  const installed = path.join(tmp, path.basename(binary));
+  copyFileSync(binary, installed);
+  copyFileSync(binary, path.join(tmp, process.platform === 'win32' ? 'claude-agent-acp.exe' : 'claude-agent-acp'));
+  config.instances[0]!.agent.env = { CLAUDE_CODE_EXECUTABLE: binary };
+  await Bun.write(configPath, `${JSON.stringify(config, null, 2)}\n`);
+  const exec = run(installed, ['exec', '--issue', 'APP-1', '--config', configPath]);
+  if (!`${exec.stdout}${exec.stderr}`.includes('(bundled)')) {
+    fail('adapter next to the binary', `not used (is another claude-agent-acp on PATH?)\n${exec.stdout}${exec.stderr}`);
+  }
+  process.stdout.write('compiled binary uses the adapter next to it\n');
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

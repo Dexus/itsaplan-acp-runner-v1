@@ -1,0 +1,8 @@
+{
+  "private": true,
+  "description": "The ACP adapters scripts/build-adapters.ts compiles. Not part of the npm package.",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.113.0",
+    "@agentclientprotocol/codex-acp": "2.12.1"
+  }
+}

@@ -4,6 +4,7 @@ import { describe, expect, it } from 'bun:test';
 import { AcpBackend } from '../../src/backends/acp.js';
 import type { BackendRunInput, RunEvent, RunTask } from '../../src/backends/types.js';
 import type { AgentConfig } from '../../src/config/schema.js';
+import type { AcpPreset } from '../../src/acp/presets.js';
 import { AcpAuthRequiredError } from '../../src/acp/errors.js';
 import { rejection } from '../fixtures/assertions.js';
 import { createTempRepo, type TempRepo } from '../fixtures/tmp-repo.js';
@@ -53,6 +54,18 @@ async function fixture(runId: string, prompt: string): Promise<BackendFixture> {
 }
 
 describe('AcpBackend', () => {
+  it("starts the agent with the preset's variables, the config's own winning", async () => {
+    const f = await fixture('run_presetenv', 'x');
+    const agent = fakeAgentConfig({ ITSAPLAN_B: 'config' });
+    const command = path.join(f.repo.path, 'agent.sh');
+    // node:fs: the file must be executable, and Bun.write ignores `mode`.
+    await fs.writeFile(command, '#!/bin/sh\nprintf "%s %s" "$ITSAPLAN_A" "$ITSAPLAN_B" > seen\n', { mode: 0o755 });
+    const preset: AcpPreset = { preset: 'claude', command, args: [], source: 'bundled', env: { ITSAPLAN_A: 'preset', ITSAPLAN_B: 'preset' }, loginCommand: null };
+    await new AcpBackend({ agent, preset }).run(f.input()).catch(() => {});
+    expect(await Bun.file(path.join(f.repo.path, 'seen')).text()).toBe('preset config');
+    await f.repo.cleanup();
+  });
+
   it('parses the agent result file into a RunOutcome', async () => {
     const f = await fixture('run_backend1', 'Fix the login bug.');
     const events: RunEvent[] = [];

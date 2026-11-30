@@ -1,8 +1,10 @@
+import { realpath } from 'node:fs/promises';
+import path from 'node:path';
 import type { AgentConfig, AgentPreset } from '../config/schema.js';
 import { hasPathSeparator } from '../util/exec.js';
 
 /** How the agent command was resolved. */
-export type AcpPresetSource = 'local' | 'npx' | 'command' | 'custom';
+export type AcpPresetSource = 'local' | 'bundled' | 'npx' | 'command' | 'custom';
 
 export interface AcpPreset {
   /** Preset the agent config selected. */
@@ -11,6 +13,8 @@ export interface AcpPreset {
   command: string;
   args: string[];
   source: AcpPresetSource;
+  /** Variables the command needs on top of the agent's own `env`. */
+  env?: Record<string, string>;
   /** Command the user can run to authenticate the agent, when known. */
   loginCommand: string | null;
 }
@@ -22,6 +26,18 @@ const PRESET_LOCAL_BINARIES: Partial<Record<AgentPreset, string>> = {
   claude: 'claude-agent-acp',
   codex: 'codex-acp',
 };
+
+/** Variable through which an adapter without `node_modules` finds the agent CLI of the same name as the preset. */
+const PRESET_CLI_VARIABLES: Partial<Record<AgentPreset, string>> = {
+  claude: 'CLAUDE_CODE_EXECUTABLE',
+  codex: 'CODEX_PATH',
+};
+
+/** The folder of the compiled binary, where `scripts/build-adapters.ts` puts the adapters. */
+function compiledDir(): string | undefined {
+  // A compiled Bun program runs from a virtual folder (`B:\\~BUN` on Windows).
+  return /^(?:\/\$bunfs|[A-Z]:[\\/]~BUN)[\\/]/.test(Bun.main) ? path.dirname(process.execPath) : undefined;
+}
 
 /**
  * npx fallbacks when the local binary is not on PATH. Pinned to exact
@@ -63,13 +79,16 @@ function loginCommandFor(preset: AgentPreset): string | null {
 
 export interface ResolvePresetOptions {
   env?: Record<string, string | undefined>;
+  /** Where the shipped adapters are; the compiled binary's folder by default. */
+  adapterDir?: string;
 }
 
 /**
  * Resolve the agent config to a concrete command.
  *
  * - An explicit `agent.command` always wins.
- * - `claude`/`codex` prefer a local `claude-agent-acp`/`codex-acp` on PATH and
+ * - `claude`/`codex` prefer a local `claude-agent-acp`/`codex-acp` on PATH, then the
+ *   one shipped next to the compiled binary if the agent's CLI is there for it, and
  *   fall back to `npx -y <package>`.
  * - `opencode` runs `opencode acp`.
  * - `custom` requires a configured command (validated at config load).
@@ -91,9 +110,17 @@ export async function resolvePreset(agent: AgentConfig, options: ResolvePresetOp
   switch (agent.preset) {
     case 'claude':
     case 'codex': {
+      const dir = options.adapterDir ?? compiledDir();
+      const shipped = dir && (await resolveOnPath(path.join(dir, PRESET_LOCAL_BINARIES[agent.preset]!)));
       const local = await resolveOnPath(PRESET_LOCAL_BINARIES[agent.preset]!, env);
-      if (local) {
+      // The shipped adapter is often on PATH as well; started without its variable it finds no CLI.
+      if (local && !(shipped && (await realpath(local)) === (await realpath(shipped)))) {
         return { preset: agent.preset, command: local, args: [], source: 'local', loginCommand: loginCommandFor(agent.preset) };
+      }
+      const variable = PRESET_CLI_VARIABLES[agent.preset]!;
+      const cli = agent.env[variable] ?? (await resolveOnPath(agent.preset, { ...env, ...agent.env }));
+      if (shipped && cli) {
+        return { preset: agent.preset, command: shipped, args: [], source: 'bundled', env: { [variable]: cli }, loginCommand: loginCommandFor(agent.preset) };
       }
       return {
         preset: agent.preset,

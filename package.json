@@ -12,6 +12,8 @@
     "!dist/bin",
     "!dist/itsaplan-acp",
     "!dist/itsaplan-acp.exe",
+    "!dist/claude-agent-acp*",
+    "!dist/codex-acp*",
     "schema",
     "docs",
     "README.md",
@@ -42,6 +44,7 @@
     "test": "bun test --parallel --timeout 60000",
     "typecheck": "bun check",
     "build:bun": "bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --minify src/cli.ts --outfile dist/itsaplan-acp",
+    "build:adapters": "bun scripts/build-adapters.ts",
     "build:bun:all": "bun scripts/build-bun-all.ts",
     "smoke:bun": "bun scripts/smoke-bun.ts"
   },

@@ -53,10 +53,11 @@
 - A JSON config syntax error reports the file path without `line/column`
   (Bun's JSON parser exposes no offset). The parser's message is still never
   echoed.
-- The `claude` and `codex` agent presets still fall back to `npx -y <pinned
-  adapter>` when no local adapter binary is on `PATH`, and `npx` is Node's:
-  a machine with only Bun and git needs the adapter installed locally or an
-  explicit `agent.command`.
+- `bun run build:adapters` compiles the Claude and Codex ACP adapters into single
+  files, and each release has an archive of them with the binary. The compiled `itsaplan-acp` uses them from its own folder when the agent's
+  CLI is found, so the `claude` and `codex` presets need no Node (unless the CLI is
+  itself a Node script). Otherwise the presets still fall back to `npx -y <pinned
+  adapter>`, and `npx` is Node's.
 
 ### Runtime correctness wave from the second audits
 

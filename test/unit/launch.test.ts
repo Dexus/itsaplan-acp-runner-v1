@@ -100,7 +100,7 @@ describe('the installed command in a hostile folder', () => {
     expect(run([bin, 'two words', '--json']).text).toContain('unknown command \\"two words\\"');
   });
 
-  it.each(['package.json', 'scripts/build-bun-all.ts', 'scripts/smoke-bun.ts', '.github/workflows/release.yml'])(
+  it.each(['package.json', 'scripts/build-bun-all.ts', 'scripts/build-adapters.ts', 'scripts/smoke-bun.ts', '.github/workflows/release.yml'])(
     'compiles in %s with both autoload switches off',
     async (file) => {
       const lines = (await Bun.file(path.join(ROOT, file)).text()).split('\n');

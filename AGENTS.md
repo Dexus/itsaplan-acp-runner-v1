@@ -16,7 +16,7 @@ The script is idempotent. Without `--yes` it only reports what is missing. Insta
 
 ## Toolchain
 
-Bun only (1.4.3 or newer): nothing here runs on Node or pnpm, except that the `claude` and `codex` presets fall back to `npx` (Node's tool) when no local adapter binary is on `PATH`.
+Bun only (1.4.3 or newer): nothing here runs on Node or pnpm, except that the `claude` and `codex` presets fall back to `npx` (Node's tool) when no adapter is on `PATH` or, with the agent's CLI installed, next to the compiled binary (`bun run build:adapters`, versions in `adapters/package.json`).
 
 - `bun ci` installs from `bun.lock`, `bun run typecheck` is `bun check`, `bun run test` runs the suite, `bun run build` bundles `src/cli.ts` into `dist/cli.js`. Run the suite as `bun run test`, never bare `bun test`: without `--parallel` a module mock in one file leaks into later files.
 - Bun first: use Bun's own API before a `node:` module (`Bun.spawn` over `child_process`, `Bun.file`/`Bun.write` over `fs` reads and writes, `Bun.env`, `bun:sqlite`, `Bun.which`, `Bun.serve`, `import.meta.dir`).

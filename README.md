@@ -17,7 +17,7 @@ agent, or another machine — sees the first run's commits.
 
 Requirements: Bun 1.4.3 or newer and `git` on `PATH`.
 The [single-file Bun binaries](#single-file-binary-bun) need nothing else.
-One exception: the `claude` and `codex` agent presets fall back to `npx`, which needs Node and npm on `PATH`, so a machine with only Bun and git needs the adapter binary installed locally or an explicit `agent.command`.
+For the `claude` and `codex` agent presets the single-file binary also needs the agent's CLI and the [adapters](#claude-and-codex-without-node); otherwise, and always from source or the npm package, the presets need an adapter on `PATH` or fall back to `npx`, which needs Node and npm.
 
 ```sh
 # from source
@@ -186,7 +186,7 @@ list: `agent` with its `apiKey` parses to one agent named after the preset.
 | `intake.board.labels` | `[]` | When non-empty, the issue needs one of these labels. |
 | `intake.board.assignee` | — | Optional assignee/delegate filter (id only). |
 | `intake.board.anyAssignee` | `false` | Escape hatch from delegation-first: `true` drops the assigned-or-delegated-to-a-configured-agent requirement and restores the old any-assignee board behavior. |
-| `agent.preset` | `claude` | Shorthand only: `claude`, `codex`, `opencode` (local binary, else `npx` with a pinned adapter version), or `custom` (requires `command`). |
+| `agent.preset` | `claude` | Shorthand only: `claude`, `codex`, `opencode` (local binary, else the adapter next to the compiled binary if the agent's CLI is found, else `npx` with a pinned adapter version), or `custom` (requires `command`). |
 | `agent.model` / `agent.effort` | — | Used by the Orca backend; ACP v1 has no standard switch for these. |
 | `workspace.branchTemplate` | `itsaplan/{identifier}` | Must contain `{identifier}`. |
 | `workspace.root` | `~/.itsaplan-acp/worktrees` | Where worktrees are created. |
@@ -379,12 +379,32 @@ into one file (no runtime `package.json`, no native addons).
 ```sh
 bun run build:bun        # host binary -> dist/itsaplan-acp
 bun run build:bun:all    # all five targets -> dist/bin/<os>-<arch>/
+bun run build:adapters   # Claude and Codex adapters next to it, no npx or Node needed
 bun run smoke:bun        # compile + smoke --help, doctor --json, branch, no-config envelope, hostile folder
 ```
 
 Targets: `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`,
 `windows-x64`. Cross-compilation downloads the target Bun runtime; binaries
 are 85–105 MB and never committed.
+
+### Claude and Codex without Node
+
+`bun run build:adapters` compiles the pinned ACP adapters into `dist/` next to the
+host binary (`bun run build:adapters linux-x64` into `dist/bin/linux-x64/`). Keep them
+in the folder of `itsaplan-acp`. The presets use an adapter on `PATH` first, then the
+one in that folder, then `npx`. The agent's own CLI is not included: the adapter
+in that folder is used only when `claude` or `codex` is on the agent's `PATH`, or when
+`CLAUDE_CODE_EXECUTABLE` or `CODEX_PATH` in `agent.env` names it. A CLI installed
+through npm as a script can still need Node itself.
+
+A compiled adapter anywhere else on `PATH`, or used from source or the npm package, is
+not given the CLI: set the variable in `agent.env`. Without it, `codex-acp` looks for
+Codex in the worktree's `node_modules` and can start itself without end.
+
+Each release has an `itsaplan-acp-<os>-<arch>.tar.gz` with the binary and both
+adapters: unpack it and leave the files together. The npm package does not contain
+them. `claude-agent-acp` includes Anthropic's `claude-agent-sdk`, which is not open
+source; [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance) apply to it.
 
 ## Troubleshooting
 
@@ -409,8 +429,7 @@ are 85–105 MB and never committed.
   silently switches agent versions); install the adapter locally or set
   `agent.command` to run a different or newer one. That fallback needs Node
   and npm on `PATH` for `npx` (`agent command not found: npx` without them):
-  a machine with only Bun and git must install the adapter locally or set
-  `agent.command`.
+  see [Claude and Codex without Node](#claude-and-codex-without-node).
 - **Board results not visible** — board scans report `complete: false` (with
   the reason) whenever the flat board route fails and the fallback list is
   used; never assume coverage from an incomplete scan.
@@ -420,7 +439,7 @@ are 85–105 MB and never committed.
 ```sh
 bun ci
 bun run typecheck
-bun run test            # 573 tests incl. e2e with a fake ACP agent and server
+bun run test            # 589 tests incl. e2e with a fake ACP agent and server
 ```
 
 Layout and design notes: [docs/](docs/) — [Community vs Pro](docs/community-vs-pro.md),

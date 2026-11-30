@@ -52,6 +52,9 @@ jobs:
           bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --minify src/cli.ts --target=bun-${{ matrix.target }} --outfile "$binary"
           ls -lh "$binary"
 
+      - name: Compile the Claude and Codex adapters
+        run: bun run build:adapters ${{ matrix.target }}
+
       - name: Smoke the built binary on its own platform
         if: matrix.target == 'linux-x64'
         run: |
@@ -141,9 +144,15 @@ jobs:
                 itsaplan-acp.exe) cp "$f" "release/itsaplan-acp-${name#itsaplan-acp-}.exe" ;;
               esac
             done
+            # The adapters work under their own names, in one folder with the binary.
+            # An artifact loses the executable bit.
+            cp LICENSE "$dir/"
+            chmod +x "$dir"/*
+            ext=""; case "$name" in *-windows-*) ext=.exe ;; esac
+            tar -czf "release/$name.tar.gz" -C "$dir" "itsaplan-acp$ext" "claude-agent-acp$ext" "codex-acp$ext" claude-agent-acp.LICENSE codex-acp.LICENSE LICENSE
           done
           ls -lh release/
-          test "$(ls release/ | wc -l)" -eq 5
+          test "$(ls release/ | wc -l)" -eq 10
 
       - name: SHA256SUMS
         run: |

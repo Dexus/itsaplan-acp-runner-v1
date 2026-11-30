@@ -64,6 +64,93 @@ describe('resolvePreset', () => {
     expect(found.source).toBe('local');
   });
 
+  describe.each([
+    ['claude', 'claude-agent-acp', 'CLAUDE_CODE_EXECUTABLE'],
+    ['codex', 'codex-acp', 'CODEX_PATH'],
+  ] as const)('the %s adapter shipped next to the binary', (name, adapter, variable) => {
+    it('runs it with the CLI on PATH, without npx', async () => {
+      const shipped = await makeBin(adapter);
+      const cli = await makeBin(name);
+      const preset = await resolvePreset(agent({ preset: name }), { env: cli.env, adapterDir: shipped.dir });
+      expect(preset).toEqual({
+        preset: name,
+        command: shipped.path,
+        args: [],
+        source: 'bundled',
+        env: { [variable]: cli.path },
+        loginCommand: `${name} login`,
+      } satisfies AcpPreset);
+    });
+
+    it('prefers an adapter on PATH', async () => {
+      const shipped = await makeBin(adapter);
+      const local = await makeBin(adapter);
+      const cli = await makeBin(name);
+      const env = { PATH: `${local.dir}:${cli.dir}` };
+      const preset = await resolvePreset(agent({ preset: name }), { env, adapterDir: shipped.dir });
+      expect(preset).toMatchObject({ command: local.path, source: 'local' });
+      expect(preset.env).toBeUndefined();
+    });
+
+    it('gives it the CLI when its folder is on PATH, through a symlink too', async () => {
+      const shipped = await makeBin(adapter);
+      const cli = await makeBin(name);
+      const link = `${cli.dir}/link`;
+      await fs.symlink(shipped.dir, link);
+      for (const dir of [shipped.dir, link]) {
+        const preset = await resolvePreset(agent({ preset: name }), { env: { PATH: `${dir}:${cli.dir}` }, adapterDir: shipped.dir });
+        expect(preset).toMatchObject({ source: 'bundled', env: { [variable]: cli.path } });
+        expect((await resolvePreset(agent({ preset: name }), { env: { PATH: dir }, adapterDir: shipped.dir })).source).toBe('npx');
+      }
+    });
+
+    it('takes the CLI the config names over the one on PATH', async () => {
+      const shipped = await makeBin(adapter);
+      const cli = await makeBin(name);
+      const preset = await resolvePreset(agent({ preset: name, env: { [variable]: '/opt/cli' } }), {
+        env: cli.env,
+        adapterDir: shipped.dir,
+      });
+      expect(preset).toMatchObject({ command: shipped.path, env: { [variable]: '/opt/cli' } });
+    });
+
+    it('looks for the CLI on the PATH the agent gets', async () => {
+      const shipped = await makeBin(adapter);
+      const cli = await makeBin(name);
+      const preset = await resolvePreset(agent({ preset: name, env: { PATH: cli.dir } }), {
+        env: { PATH: '/nonexistent-itsaplan' },
+        adapterDir: shipped.dir,
+      });
+      expect(preset.env).toEqual({ [variable]: cli.path });
+    });
+
+    it('falls back to npx without a CLI or without the adapter', async () => {
+      const shipped = await makeBin(adapter);
+      const cli = await makeBin(name);
+      for (const options of [
+        { env: { PATH: '/nonexistent-itsaplan' }, adapterDir: shipped.dir },
+        { env: cli.env, adapterDir: '/nonexistent-itsaplan' },
+        { env: cli.env },
+      ]) {
+        expect((await resolvePreset(agent({ preset: name }), options)).source).toBe('npx');
+      }
+    });
+  });
+
+  it('builds the shipped adapters from the versions npx would run', async () => {
+    const { dependencies } = await Bun.file(`${import.meta.dir}/../../adapters/package.json`).json();
+    const pins: string[] = [];
+    for (const preset of ['claude', 'codex'] as const) {
+      pins.push((await resolvePreset(agent({ preset }), { env: { PATH: '/nonexistent-itsaplan' } })).args[1]!);
+    }
+    expect(Object.entries(dependencies).map(([name, version]) => `${name}@${version}`)).toEqual(pins);
+  });
+
+  it('keeps the shipped adapters out of the npm package', async () => {
+    const { files } = await Bun.file(`${import.meta.dir}/../../package.json`).json();
+    expect(files).toEqual(expect.arrayContaining(['!dist/claude-agent-acp*', '!dist/codex-acp*']));
+  });
+
   it('runs opencode acp', async () => {
     const missing = await resolvePreset(agent({ preset: 'opencode' }), { env: { PATH: '/nonexistent-itsaplan' } });
     expect(missing).toEqual({

@@ -141,7 +141,7 @@ export class AcpBackend implements Backend {
         command: preset.command,
         args: preset.args,
         cwd: input.workspace.path,
-        env: agent.env,
+        env: { ...preset.env, ...agent.env },
         loginHint: preset.loginCommand,
         logger,
         ...(this.options.cancelGraceMs === undefined ? {} : { cancelGraceMs: this.options.cancelGraceMs }),
