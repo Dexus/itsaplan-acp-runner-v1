@@ -189,7 +189,7 @@ function firstFiniteNumber(source: Record<string, unknown>, keys: string[]): num
  * `used` (tokens in context) and `size`; agents that report true
  * input/output token counts win when the fields are present.
  */
-function usageTotalsFrom(data: unknown): QueueResultUsage | null {
+export function usageTotalsFrom(data: unknown): QueueResultUsage | null {
   const record = asRecord(data);
   if (record === null) return null;
   const input = firstFiniteNumber(record, ['inputTokens', 'input_tokens', 'used']);
@@ -447,12 +447,14 @@ export class QueueIntake implements Intake {
         this.tracePush(state, text === undefined ? event : { ...event, text });
         return;
       }
-      case 'thought':
       case 'tool_call':
       case 'tool_result':
+        this.tracePush(state, event); // raw: the stream redacts what it sends of it
+        return;
+      case 'thought':
       case 'plan':
       case 'status':
-        // Tool titles, arguments, and result content can echo secrets.
+        // The stream sends none of their text; redacted all the same.
         this.tracePush(state, redactValue(event, this.secrets) as RunEvent);
         return;
     }
@@ -493,6 +495,7 @@ export class QueueIntake implements Intake {
     // and the result file stay keyed by the local id.
     const serverId = this.serverIdFor(task);
     const stream = new AgUiStream({
+      redact: (text) => this.redact(text),
       // The official runner labels queue traces `run-<id>`.
       threadId: `run-${serverId}`,
       runId: serverId,

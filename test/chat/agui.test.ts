@@ -1,3 +1,5 @@
+import { eventsError } from '../fixtures/agui-schema.js';
+import type { RunEvent } from '../../src/backends/types.js';
 import { describe, expect, it } from 'bun:test';
 import { mapSessionUpdate } from '../../src/acp/updates.js';
 import { AgUiStream, type AgUiBatch, type AgUiEvent, type AgUiSendOutcome } from '../../src/report/agui.js';
@@ -18,7 +20,7 @@ interface SendScript {
   cancelNotifications: number;
 }
 
-function makeStream(options: { sessionId?: string | null; flushIntervalMs?: number } = {}): {
+function makeStream(options: { sessionId?: string | null; flushIntervalMs?: number; redact?: (text: string) => string } = {}): {
   stream: AgUiStream;
   script: SendScript;
 } {
@@ -34,6 +36,7 @@ function makeStream(options: { sessionId?: string | null; flushIntervalMs?: numb
     runId: 'run-1',
     sessionId: options.sessionId ?? null,
     flushIntervalMs: options.flushIntervalMs ?? NO_TIMER,
+    ...(options.redact ? { redact: options.redact } : {}),
     send: async (batch): Promise<AgUiSendOutcome> => {
       script.attempts.push(JSON.parse(JSON.stringify(batch)) as AgUiBatch);
       if (script.failures > 0) {
@@ -110,7 +113,7 @@ describe('AgUiStream', () => {
       data: { arguments: '{"path":"a.ts"}' },
       at: 2,
     });
-    stream.push({ type: 'tool_result', toolCallId: 't1', status: 'success', data: 'file text', at: 3 });
+    stream.push({ type: 'tool_result', toolCallId: 't1', status: 'completed', data: 'file text', at: 3 });
     stream.push({ type: 'message', text: 'Done.', at: 4 });
     stream.finish('success');
     await stream.flush();
@@ -194,7 +197,7 @@ describe('AgUiStream', () => {
   it('caps batches at 200 events per request', async () => {
     const { stream, script } = makeStream();
     for (let index = 0; index < 250; index += 1) {
-      stream.push({ type: 'tool_result', toolCallId: `t${index}`, data: `ok ${index}`, at: index });
+      stream.push({ type: 'tool_result', toolCallId: `t${index}`, status: 'completed', data: `ok ${index}`, at: index });
     }
     await stream.flush();
 
@@ -215,7 +218,7 @@ describe('AgUiStream', () => {
       at: 1,
     });
     await stream.flush();
-    stream.push({ type: 'tool_result', toolCallId: 't1', data: 'r'.repeat(40_000), at: 2 });
+    stream.push({ type: 'tool_result', toolCallId: 't1', status: 'completed', data: 'r'.repeat(40_000), at: 2 });
     stream.finish('success');
     await stream.flush();
 
@@ -249,6 +252,89 @@ describe('AgUiStream', () => {
     expect(script.attempts[1]!.events).toEqual(script.attempts[0]!.events);
     expect(script.batches[1]!.events.map((event) => event.type)).toContain('RUN_FINISHED');
     expect(deltasOf(allEvents(script))).toEqual(['Part one.', 'Part two.']);
+  });
+
+  it('stays within what the server accepts, however long names, ids and errors are', async () => {
+    for (const length of [199, 200, 201, 5000]) {
+      const { stream, script } = makeStream();
+      stream.push({ type: 'tool_call', toolCallId: 'i'.repeat(length), title: 'n'.repeat(length), at: 1 });
+      stream.push({ type: 'tool_result', toolCallId: 'i'.repeat(length), status: 'completed', data: 'ok', at: 2 });
+      stream.finish('failed', 'e'.repeat(1800 + length));
+      await stream.flush();
+      for (const batch of script.batches) expect(eventsError(batch as unknown as Record<string, unknown>)).toBeNull();
+      const events = allEvents(script) as unknown as Array<Record<string, string>>;
+      const start = events.find((event) => event['type'] === 'TOOL_CALL_START')!;
+      expect(start['toolCallName']).toHaveLength(Math.min(length, 200));
+      expect(events.find((event) => event['type'] === 'TOOL_CALL_RESULT')!['toolCallId']).toBe(start['toolCallId']!);
+      expect(errorsOf(allEvents(script))[0]!.message).toHaveLength(Math.min(1800 + length, 2000));
+    }
+  });
+
+  it('sends one result per tool call, the final one', async () => {
+    const { stream, script } = makeStream();
+    stream.push({ type: 'tool_call', toolCallId: 't1', title: 'Terminal', status: 'pending', at: 1 });
+    // As recorded from the Claude adapter (no status) and from OpenCode (in_progress).
+    stream.push({ type: 'tool_result', toolCallId: 't1', title: 'ls', data: { rawInput: {} }, at: 2 });
+    stream.push({ type: 'tool_result', toolCallId: 't1', status: 'in_progress', data: 'half', at: 3 });
+    stream.push({ type: 'tool_result', toolCallId: 't1', status: 'failed', data: 'final', at: 4 });
+    stream.push({ type: 'tool_result', toolCallId: 't1', status: 'completed', data: 'again', at: 5 });
+    await stream.flush();
+    expect(resultsOf(allEvents(script)).map((event) => event.content)).toEqual(['final']);
+  });
+
+  // The update sequences are those recorded from the three adapters on a real server.
+  const step = (toolCallId: string, data: Record<string, unknown>, status?: string): RunEvent =>
+    ({ type: 'tool_result', toolCallId, ...(status ? { status } : {}), data, at: 1 });
+  const delta = (data: string) => ({ _meta: { terminal_output_delta: { data, terminal_id: 't' } } });
+
+  it.each<[string, RunEvent[], string]>([
+    ['Codex: output in pieces, the last with the exit', [step('t', delta('one ')), step('t', delta('two ')), step('t', { ...delta('three'), rawOutput: { exit_code: 0 } }, 'completed')], 'one two three'],
+    ['Codex: a read or search ends with nothing but the exit code', [step('t', delta('line 1\n')), step('t', delta('line 2\n')), step('t', { rawOutput: { exit_code: 0 } }, 'completed')], 'line 1\nline 2\n'],
+    ['Codex: output first, then a bare failure', [step('t', delta('boom')), step('t', { _meta: { terminal_exit: {} } }, 'failed')], 'boom'],
+    ['Codex: an MCP call', [step('t', { rawOutput: { result: { content: [] }, error: null } }, 'completed')], '{"result":{"content":[]},"error":null}'],
+    ['Claude: content in the final update', [step('t', { title: 'ls', rawInput: {} }), step('t', { content: [{ type: 'content', content: { type: 'text', text: 'files' } }], rawOutput: 'raw' }, 'completed')], 'files'],
+    ['Claude: rawOutput alone', [step('t', { rawOutput: 'raw text' }, 'completed')], 'raw text'],
+    ['content only before the final update', [step('t', { content: [{ type: 'content', content: { type: 'text', text: 'early' } }] }), step('t', {}, 'completed')], 'early'],
+  ])('collects the output of a call: %s', async (_name, steps, expected) => {
+    const { stream, script } = makeStream();
+    stream.push({ type: 'tool_call', toolCallId: 't', title: 'ls', at: 1 });
+    for (const event of steps) stream.push(event);
+    await stream.flush();
+    expect(resultsOf(allEvents(script)).map((event) => event.content)).toEqual([expected]);
+  });
+
+  it('redacts names, ids, arguments and JSON before it cuts or escapes them', async () => {
+    const { stream, script } = makeStream({ redact: (text) => text.replaceAll('se"cret', '[R]') });
+    stream.push({ type: 'tool_call', toolCallId: 'id-se"cret', title: `${'n'.repeat(196)}se"cret`, data: { rawInput: { token: 'se"cret' } }, at: 1 });
+    stream.push(step('id-se"cret', { rawOutput: { out: 'se"cret' } }, 'completed'));
+    await stream.flush();
+    const sent = JSON.stringify(allEvents(script));
+    expect(sent).not.toContain('cret');
+    expect(sent).not.toContain('nse');
+    expect(resultsOf(allEvents(script))).toMatchObject([{ toolCallId: 'id-[R]', content: '{"out":"[R]"}' }]);
+    expect(argsOf(allEvents(script))).toEqual(['{"token":"[R]"}']);
+  });
+
+  it('sends what a call had put out when the run ends before it', async () => {
+    const { stream, script } = makeStream();
+    stream.push({ type: 'tool_call', toolCallId: 't', title: 'ls', at: 1 });
+    stream.push(step('t', delta('half')));
+    stream.finish('canceled');
+    await stream.flush();
+    expect(resultsOf(allEvents(script)).map((event) => event.content)).toEqual(['half']);
+    expect(eventTypes(allEvents(script)).at(-1)).toBe('RUN_FINISHED');
+  });
+
+  it('redacts a secret that only the joined pieces contain, before it cuts them', async () => {
+    const { stream, script } = makeStream({ redact: (text) => text.replaceAll('SECRET-KEY', '[REDACTED]') });
+    stream.push({ type: 'tool_call', toolCallId: 't', title: 'ls', at: 1 });
+    stream.push(step('t', delta(`${'x'.repeat(31_995)}SECR`)));
+    stream.push(step('t', delta('ET-KEY tail'), 'completed'));
+    await stream.flush();
+    const [result] = resultsOf(allEvents(script));
+    expect(result!.content).not.toContain('SECR');
+    expect(result!.content).toEndWith('x[REDA');
+    expect(result!.content).toHaveLength(32_000);
   });
 
   it('emits RUN_ERROR once and never RUN_FINISHED after it', async () => {
@@ -286,7 +372,7 @@ describe('AgUiStream', () => {
     stream.push({ type: 'error', text: 'e'.repeat(20_000), at: 1 });
     await stream.flush();
     const [runError] = errorsOf(allEvents(script));
-    expect(runError!.message.length).toBe(8_001);
+    expect(runError!.message.length).toBe(2_000);
     expect(runError!.message.endsWith('…')).toBe(true);
   });
 

@@ -239,17 +239,17 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
         },
       });
     } catch (error) {
-      const appError = toAppError(error);
-      logger.error('agent run failed', { runId: run.id, error: appError.message });
+      const message = redactSecrets(toAppError(error).message, secrets).slice(0, 2_000);
+      logger.error('agent run failed', { runId: run.id, error: message });
       outcome = {
         status: 'failed',
-        summary: appError.message,
+        summary: message,
         checks: [],
         prs: [],
         commits: [],
-        error: appError.message,
+        error: message,
       };
-      ledger.appendEvent(run.id, 'error', { text: appError.message, at: Date.now() });
+      ledger.appendEvent(run.id, 'error', { text: message, at: Date.now() });
     } finally {
       process.removeListener('SIGINT', onInterrupt);
       // Text the stream redactor held back for a possible secret is released here.

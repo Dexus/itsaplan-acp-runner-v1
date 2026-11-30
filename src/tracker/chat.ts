@@ -12,7 +12,9 @@ import {
 import { redactSecrets, redactValue, StreamTextRedactor } from '../util/redact.js';
 import { abortAwareSleep } from '../util/sleep.js';
 import { silentLogger, type Logger } from '../util/log.js';
+import type { QueueResultUsage } from '../report/queue.js';
 import { ItsaplanApiError, TrackerClient } from './client.js';
+import { usageTotalsFrom } from './queue.js';
 import type { FetchLike } from './types.js';
 
 /**
@@ -120,7 +122,7 @@ interface ChatRunState {
   traceController: AbortController;
   finalizing: boolean;
   resultSent: boolean;
-  lastUsage: Record<string, unknown> | undefined;
+  lastUsage: QueueResultUsage | undefined;
   errorText: string | undefined;
 }
 
@@ -365,9 +367,8 @@ export class ChatIntake implements Intake {
       return;
     }
     if (event.type === 'usage') {
-      if (event.data && typeof event.data === 'object' && !Array.isArray(event.data)) {
-        state.lastUsage = event.data as Record<string, unknown>;
-      }
+      // The server refuses a result whose usage has any other shape.
+      state.lastUsage = usageTotalsFrom(event.data) ?? state.lastUsage;
       return;
     }
     if (event.type === 'error') {
@@ -377,7 +378,9 @@ export class ChatIntake implements Intake {
       return;
     }
     // Tool titles, arguments, and result content can echo secrets.
-    this.streamFor(state).push(redactValue(event, this.secrets) as RunEvent);
+    // Tool events raw: the stream redacts what it sends of them.
+    const raw = event.type === 'tool_call' || event.type === 'tool_result';
+    this.streamFor(state).push(raw ? event : (redactValue(event, this.secrets) as RunEvent));
   }
 
   // --- internals -----------------------------------------------------------
@@ -422,6 +425,7 @@ export class ChatIntake implements Intake {
     // stay keyed by the local id.
     const serverId = this.serverIdFor(state.task);
     const stream = new AgUiStream({
+      redact: (text) => this.redact(text),
       threadId: state.task.chat?.threadId ?? '',
       runId: serverId,
       sessionId: state.task.chat?.sessionId ?? null,

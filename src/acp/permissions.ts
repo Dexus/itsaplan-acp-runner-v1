@@ -19,6 +19,8 @@ export interface PermissionRequest {
   rawInput?: unknown;
   /** File locations the tool call touches, when provided. */
   locations?: Array<{ path: string }>;
+  /** MCP server of the tool, as the adapter reports it; undefined when the call is no MCP call. */
+  mcpServer?: string;
   /** Options the agent offered; the answer must select one of them. */
   options: Array<{ optionId: string; name?: string; kind?: string }>;
   /** Fires when the request itself died: the connection closed or the agent withdrew it. */
@@ -38,6 +40,8 @@ export interface PermissionHandlerOptions {
   logger?: Logger;
   /** When aborted, every pending and future request answers `cancelled`. */
   signal?: AbortSignal;
+  /** The MCP server this run handed to the agent: the only one whose tools the policy allows. */
+  mcpServer?: string;
   /** Streams for `ask` mode prompting; defaults to the process terminal. */
   streams?: PromptStreams;
   /** Force the interactive path in tests (ask mode only). */
@@ -541,6 +545,8 @@ function denyOption(request: PermissionRequest): string | undefined {
 }
 
 export interface DecideOptions {
+  /** See `PermissionHandlerOptions.mcpServer`. */
+  mcpServer?: string;
   /** Synchronous abort check (the handler also checks before deciding). */
   aborted?: () => boolean;
   /** Resolve the workspace root once for many decisions. */
@@ -567,6 +573,13 @@ export async function decidePermission(
   });
 
   const mode: PermissionMode = config.mode;
+
+  // Ahead of the rest: what an MCP tool takes as `path` or `command` is nothing this policy can read.
+  if (mode !== 'strict' && request.mcpServer !== undefined) {
+    if (request.mcpServer !== options.mcpServer) return describe('deny', `MCP server "${request.mcpServer}" is not It's a Plan's`);
+    const once = request.options.find((option) => option.kind === 'allow_once');
+    return { ...describe('allow', "tool of It's a Plan's MCP server"), ...(once ? { optionId: once.optionId } : {}) };
+  }
 
   const commands = withEmbedded(collectCommands(request));
   if (commands.length > EMBEDDED_LIMIT) {
@@ -853,6 +866,7 @@ export function createPermissionHandler(
       const analysis = await decidePermission(config, workspaceRoot, request, {
         aborted: () => signal.aborted,
         resolvedRoot: await resolvedRoot(),
+        mcpServer: options.mcpServer,
       });
       if (signal.aborted) {
         decision = { outcome: 'cancelled', reason: 'run aborted' };
@@ -868,6 +882,7 @@ export function createPermissionHandler(
       decision = await decidePermission(config, workspaceRoot, request, {
         aborted: () => signal.aborted,
         resolvedRoot: await resolvedRoot(),
+        mcpServer: options.mcpServer,
       });
     }
 

@@ -61,8 +61,10 @@ export const AGUI_TEXT_FLUSH_MS = 500;
 export const AGUI_MAX_DELTA_CHARS = 12_000;
 /** Tool arguments and results are truncated to this many chars from the front. */
 export const AGUI_MAX_TOOL_CONTENT_CHARS = 32_000;
-/** `RUN_ERROR` message clamp. */
-export const AGUI_MAX_ERROR_MESSAGE_CHARS = 8_000;
+/** The server refuses a longer `RUN_ERROR` message, and with it the whole batch. */
+export const AGUI_MAX_ERROR_MESSAGE_CHARS = 2_000;
+/** The same for tool names and ids; a shell command as the name is easily longer. */
+const AGUI_MAX_NAME_CHARS = 200;
 
 /** One `/events` request body (without the message route). */
 export interface AgUiBatch {
@@ -87,6 +89,11 @@ export interface AgUiStreamOptions {
   send: AgUiBatchSender;
   /** Text/time flush window; default 500ms. */
   flushIntervalMs?: number;
+  /**
+   * Redacts what tool events turn into. They come in raw: a secret can be whole only when
+   * the pieces of an output are joined, and a piece redacted before can no longer be matched.
+   */
+  redact?: (text: string) => string;
   /** Called when a batch fails to send (the batch stays queued for replay). */
   onSendError?: (error: unknown, batch: AgUiBatch) => void;
   /** Called once when an events response reports `canceled: true`. */
@@ -94,6 +101,17 @@ export interface AgUiStreamOptions {
 }
 
 type ToolEvent = Extract<RunEvent, { toolCallId: string }>;
+type Redact = (text: string) => string;
+
+/** Strings are redacted before JSON escapes them: a quote in a secret would hide it afterwards. */
+function redactedJson(value: unknown, redact: Redact): string {
+  return JSON.stringify(value, (_key, item: unknown) => {
+    if (typeof item === 'string') return redact(item);
+    const record = asRecord(item);
+    if (record === null) return item;
+    return Object.fromEntries(Object.entries(record).map(([key, entry]) => [redact(key), entry]));
+  });
+}
 
 function chunkText(text: string, max = AGUI_MAX_DELTA_CHARS): string[] {
   if (text === '') return [];
@@ -110,7 +128,7 @@ function truncateFront(text: string, max = AGUI_MAX_TOOL_CONTENT_CHARS): string 
 }
 
 function clampText(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max)}…`;
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -141,34 +159,34 @@ function contentItemText(item: unknown): string {
  * array is rendered through the content helper, anything else is
  * JSON-serialized so the trace shows what the tool did.
  */
-function rawInputText(raw: unknown): string {
-  if (typeof raw === 'string') return raw;
+function rawInputText(raw: unknown, redact: Redact): string {
+  if (typeof raw === 'string') return redact(raw);
   const record = asRecord(raw);
   if (record === null) return '';
   const content = record['content'];
-  if (typeof content === 'string') return content;
+  if (typeof content === 'string') return redact(content);
   if (Array.isArray(content)) {
     const text = content.map(contentItemText).filter((item) => item !== '').join('\n');
-    if (text !== '') return text;
+    if (text !== '') return redact(text);
   }
   try {
-    return JSON.stringify(raw);
+    return redactedJson(raw, redact);
   } catch {
     return '';
   }
 }
 
 /** Best-effort tool arguments text from the lenient `data` payload. */
-function toolArgsText(event: ToolEvent): string {
-  if (typeof event.data === 'string') return event.data;
+function toolArgsText(event: ToolEvent, redact: Redact): string {
+  if (typeof event.data === 'string') return redact(event.data);
   const record = asRecord(event.data);
   if (record === null) return '';
   for (const key of ['arguments', 'args', 'input']) {
     const value = record[key];
-    if (typeof value === 'string') return value;
+    if (typeof value === 'string') return redact(value);
     if (value !== undefined && value !== null) {
       try {
-        return JSON.stringify(value);
+        return redactedJson(value, redact);
       } catch {
         // fall through to the next candidate
       }
@@ -176,7 +194,7 @@ function toolArgsText(event: ToolEvent): string {
   }
   // ACP tool calls carry their input as `rawInput`.
   if (record['rawInput'] !== undefined && record['rawInput'] !== null) {
-    return rawInputText(record['rawInput']);
+    return rawInputText(record['rawInput'], redact);
   }
   return '';
 }
@@ -205,6 +223,25 @@ function toolCallName(event: ToolEvent): string {
     if (name !== undefined) return name;
   }
   return 'tool';
+}
+
+/** The next piece of a command's output, as Codex sends it. */
+function terminalDelta(event: ToolEvent): string | undefined {
+  const delta = asRecord(asRecord(asRecord(event.data)?.['_meta'])?.['terminal_output_delta']);
+  return typeof delta?.['data'] === 'string' ? delta['data'] : undefined;
+}
+
+/** What an ACP update says the call put out; undefined when it says nothing about it. */
+function toolOutputText(event: ToolEvent, withRaw: boolean, redact: Redact): string | undefined {
+  const record = asRecord(event.data);
+  if (record === null) return undefined;
+  if (Array.isArray(record['content'])) {
+    const text = record['content'].map(contentItemText).filter((item) => item !== '').join('\n');
+    if (text !== '') return text;
+  }
+  const raw = withRaw ? record['rawOutput'] : undefined;
+  if (raw === undefined || raw === null) return undefined;
+  return typeof raw === 'string' ? raw : redactedJson(raw, redact);
 }
 
 /** Best-effort error text from the lenient `error` event payload. */
@@ -266,6 +303,12 @@ export class AgUiStream {
   private lastMessageId: string | null = null;
   private textBuffer = '';
   private readonly seenTools = new Set<string>();
+  private readonly finishedTools = new Set<string>();
+  /** Output of the calls that are not over yet. */
+  private readonly toolOutputs = new Map<string, string>();
+  /** Calls whose output came in pieces. */
+  private readonly streamedTools = new Set<string>();
+  private readonly redact: Redact;
   private errored = false;
   private finished = false;
 
@@ -275,6 +318,7 @@ export class AgUiStream {
     this.threadId = options.threadId;
     this.runId = options.runId;
     this.send = options.send;
+    this.redact = options.redact ?? ((text) => text);
     this.flushIntervalMs = options.flushIntervalMs ?? AGUI_TEXT_FLUSH_MS;
     this.onSendError = options.onSendError;
     this.onServerCancel = options.onServerCancel;
@@ -338,6 +382,8 @@ export class AgUiStream {
    */
   finish(status: 'success' | 'failed' | 'canceled', errorMessage?: string, finalText?: string): void {
     if (this.closed || this.finished) return;
+    for (const [toolCallId, output] of this.toolOutputs) this.sendToolResult(toolCallId, output);
+    this.toolOutputs.clear();
     if (status === 'failed' && !this.errored) {
       this.closeMessage();
       this.appendFinalText(finalText);
@@ -426,7 +472,7 @@ export class AgUiStream {
   }
 
   private onToolCall(event: ToolEvent): void {
-    const toolCallId = String(event.toolCallId);
+    const toolCallId = clampText(this.redact(String(event.toolCallId)), AGUI_MAX_NAME_CHARS);
     if (this.seenTools.has(toolCallId)) return; // status updates never repeat START/END
     this.seenTools.add(toolCallId);
     this.closeMessage();
@@ -434,10 +480,10 @@ export class AgUiStream {
     this.queue.push({
       type: 'TOOL_CALL_START',
       toolCallId,
-      toolCallName: toolCallName(event),
+      toolCallName: clampText(this.redact(toolCallName(event)), AGUI_MAX_NAME_CHARS),
       parentMessageId,
     });
-    const args = truncateFront(toolArgsText(event));
+    const args = truncateFront(toolArgsText(event, this.redact));
     if (args !== '') {
       for (const delta of chunkText(args)) {
         this.queue.push({ type: 'TOOL_CALL_ARGS', toolCallId, delta });
@@ -447,13 +493,32 @@ export class AgUiStream {
   }
 
   private onToolResult(event: ToolEvent): void {
+    const toolCallId = clampText(this.redact(String(event.toolCallId)), AGUI_MAX_NAME_CHARS);
+    if (this.finishedTools.has(toolCallId)) return;
+    // Agents report every step of a call, and what a step does not repeat still holds.
+    const before = this.toolOutputs.get(toolCallId);
+    const delta = terminalDelta(event);
+    if (delta !== undefined) this.streamedTools.add(toolCallId);
+    // Codex ends a command whose output it sent in pieces with an exit code as the rawOutput.
+    const withRaw = !this.streamedTools.has(toolCallId);
+    const output = delta === undefined ? (toolOutputText(event, withRaw, this.redact) ?? before) : (before ?? '') + delta;
+    if (event.status !== 'completed' && event.status !== 'failed') {
+      if (output !== undefined) this.toolOutputs.set(toolCallId, output.slice(0, 2 * AGUI_MAX_TOOL_CONTENT_CHARS));
+      return;
+    }
+    this.toolOutputs.delete(toolCallId);
+    this.sendToolResult(toolCallId, output ?? toolResultText(event));
+  }
+
+  private sendToolResult(toolCallId: string, output: string): void {
+    this.finishedTools.add(toolCallId);
     this.closeMessage();
     this.toolResultSeq += 1;
     this.queue.push({
       type: 'TOOL_CALL_RESULT',
       messageId: `${this.runId}:r${this.toolResultSeq}`,
-      toolCallId: String(event.toolCallId),
-      content: truncateFront(toolResultText(event)),
+      toolCallId,
+      content: truncateFront(this.redact(output)),
     });
   }
 

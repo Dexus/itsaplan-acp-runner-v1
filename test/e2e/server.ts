@@ -8,6 +8,8 @@
  * TrackerClient uses (`/projects/{project}/issues/{id}/comments`).
  */
 
+import { eventsError, resultError } from '../fixtures/agui-schema.js';
+
 export interface RecordedRequest {
   method: string;
   url: string;
@@ -147,6 +149,8 @@ export class FakeItsaplanServer {
   readonly queueResults = new Map<string, Record<string, unknown>>();
   /** The api key that reported each result, for per-agent attribution tests. */
   readonly queueResultKeys = new Map<string, string>();
+  /** Bodies the real server would have refused. */
+  readonly refusals: string[] = [];
   readonly queueEvents = new Map<string, Array<Record<string, unknown>>>();
 
   // per-key /me identities: the user id an api key acts as (delegation).
@@ -285,6 +289,14 @@ export class FakeItsaplanServer {
     }
 
     // --- queue ---
+    /** Answer 400 as the real server does, and remember why. */
+    const refused = (reason: string | null): boolean => {
+      if (reason === null) return false;
+      this.refusals.push(`${path}: ${reason}`);
+      respondJson(response, 400, { error: reason });
+      return true;
+    };
+
     if (request.method === 'POST' && path === '/agent-runs/claim') {
       // A run scoped to a key is claimable only by that key: this is what
       // makes delegation fan-out to many agents observable in tests.
@@ -326,14 +338,17 @@ export class FakeItsaplanServer {
           respondJson(response, 409, { error: 'stale attempt', code: 'attempt_conflict' });
           return;
         }
+        if (refused(resultError(body))) return;
         this.queueResults.set(runId, body);
         this.queueResultKeys.set(runId, apiKey);
         respondJson(response, 200, { ok: true });
         return;
       }
       if (action === 'events') {
+        const body = (request.json() ?? {}) as Record<string, unknown>;
+        if (refused(eventsError(body))) return;
         const list = this.queueEvents.get(runId) ?? [];
-        list.push((request.json() ?? {}) as Record<string, unknown>);
+        list.push(body);
         this.queueEvents.set(runId, list);
         respondJson(response, 200, { ok: true });
         return;
@@ -461,15 +476,19 @@ export class FakeItsaplanServer {
         return;
       }
       if (action === 'events') {
+        const body = (request.json() ?? {}) as Record<string, unknown>;
+        if (refused(eventsError(body))) return;
         const list = this.chatEvents.get(messageId) ?? [];
-        list.push((request.json() ?? {}) as Record<string, unknown>);
+        list.push(body);
         this.chatEvents.set(messageId, list);
         const canceled = this.canceledChats.has(messageId);
         respondJson(response, 200, canceled ? { canceled: true } : { ok: true });
         return;
       }
       if (action === 'result') {
-        this.chatResults.set(messageId, (request.json() ?? {}) as Record<string, unknown>);
+        const body = (request.json() ?? {}) as Record<string, unknown>;
+        if (refused(resultError(body))) return;
+        this.chatResults.set(messageId, body);
         respondJson(response, 200, { ok: true });
         return;
       }

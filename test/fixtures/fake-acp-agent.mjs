@@ -7,6 +7,7 @@
  *   ok (default)      message chunks, file edit, best-effort commit, result file
  *   permission         asks session/request_permission before the write
  *   crash              exits non-zero right after session/prompt starts
+ *   crash-telling      exits with an env value on stderr, across whatever character it is cut at
  *   slow               keeps the prompt pending until session/cancel
  *   slow-end-turn      like slow, but answers the cancel with end_turn (non-compliant agent)
  *   ignore-cancel      never answers the prompt and exits 0 on SIGTERM
@@ -20,6 +21,7 @@
  *   no-load            advertises agentCapabilities.loadSession: false
  *   auth-required      fails session/new with -32000
  *   tool-calls         emits tool_call + tool_call_update + usage_update
+ *   long-command       a tool call whose title is longer than the server accepts
  *   plan               emits a plan update
  *   silent             no updates, just end_turn
  *   hang-init          never answers initialize (deadline/abort tests)
@@ -182,6 +184,10 @@ async function handlePrompt(id, params) {
       messageChunk(sessionId, 'about to crash\n');
       process.exit(1);
     }
+    case 'crash-telling': {
+      process.stderr.write(`${'x'.repeat(975)}${`${process.env[process.env.FAKE_ACP_ECHO_ENV]} `.repeat(100)}\n`);
+      process.exit(1);
+    }
     case 'slow': {
       messageChunk(sessionId, 'working slowly; send session/cancel to stop\n');
       if (session) session.pendingCancel = { id };
@@ -252,7 +258,16 @@ async function handlePrompt(id, params) {
         cost: { amount: 0.01, currency: 'USD' },
       });
       messageChunk(sessionId, 'Ran echo hello.\n');
-      respond(id, { stopReason: 'end_turn' });
+      respond(id, { stopReason: 'end_turn', usage: { inputTokens: 3, outputTokens: 7, cachedReadTokens: 20, cachedWriteTokens: 5, totalTokens: 35 } });
+      return;
+    }
+    case 'long-command': {
+      const title = `cd /tmp && echo ${'x'.repeat(263)}`;
+      notify(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'long-1', title, kind: 'execute', status: 'pending' });
+      notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'long-1', status: 'completed', rawOutput: 'x' });
+      messageChunk(sessionId, 'Done.\n');
+      // No usage_update: an agent that tells its usage only at the end.
+      respond(id, { stopReason: 'end_turn', usage: { inputTokens: 3, outputTokens: 7, cachedReadTokens: 20, cachedWriteTokens: 5, totalTokens: 35 } });
       return;
     }
     case 'plan': {
@@ -407,6 +422,11 @@ function handleLine(line) {
       if (!sessions.has(sessionId)) {
         sessions.set(sessionId, { id: sessionId, cwd: params.cwd ?? process.cwd(), pendingCancel: null });
       }
+      // As the protocol asks: the whole conversation so far, before the answer.
+      notify(sessionId, { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'OLD QUESTION' } });
+      notify(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'old-tool', title: `OLD ${'x'.repeat(300)}`, kind: 'execute', status: 'completed' });
+      notify(sessionId, { sessionUpdate: 'usage_update', used: 999_999, size: 1_000_000 });
+      messageChunk(sessionId, 'OLD ANSWER');
       respond(id, {});
       return;
     }

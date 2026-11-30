@@ -56,7 +56,7 @@ function okBehavior(newSession: string): Behavior {
   return async (input, emit) => {
     emit({ type: 'message', text: 'Working on it.', at: 1 });
     emit({ type: 'tool_call', toolCallId: 't1', title: 'Read file', data: { arguments: '{"path":"a.ts"}' }, at: 2 });
-    emit({ type: 'tool_result', toolCallId: 't1', status: 'success', data: 'file text', at: 3 });
+    emit({ type: 'tool_result', toolCallId: 't1', status: 'completed', data: 'file text', at: 3 });
     emit({ type: 'message', text: 'All done.', at: 4 });
     emit({ type: 'usage', data: { inputTokens: 12, outputTokens: 34 }, at: 5 });
     return {
@@ -490,7 +490,7 @@ describe('ChatIntake', () => {
 
     const backend = new FakeBackend(async (_input, emit) => {
       for (let index = 0; index < 205; index += 1) {
-        emit({ type: 'tool_result', toolCallId: `t${index}`, data: `ok ${index}`, at: index });
+        emit({ type: 'tool_result', toolCallId: `t${index}`, status: 'completed', data: `ok ${index}`, at: index });
       }
       emit({ type: 'message', text: 'Done.', at: 999 });
       return { status: 'success', summary: '', checks: [], prs: [], commits: [], sessionId: 'acp-s1' };

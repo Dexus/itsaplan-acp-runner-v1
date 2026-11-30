@@ -147,6 +147,26 @@ writes the `$schema` reference, so editors validate the file.
 }
 ```
 
+### What the agent can do on It's a Plan
+
+Enable MCP for the project (Settings, MCP Server; it is off by default). The agent of a
+queue run or a chat then gets that server and its own key at session start, so it can
+read the issue and answer with a comment. No `.mcp.json` is needed. It also gets the
+[variables of the official runner](https://github.com/croffasia/itsaplan/blob/main/packages/runner/README.md#the-environment).
+The agent must support MCP over HTTP, as Claude (newer than 2.1.323), Codex and OpenCode
+do. In `strict` mode the agent can only answer if the allow-list lets its calls through;
+Codex's MCP approvals carry no name, so there they are always denied. OpenCode runs MCP
+calls inside one `execute` tool: if its own config makes it ask for that, `workspace`
+denies it, and the agent cannot answer.
+
+> **OpenCode uses its free cloud model unless its config names another**, and falls back
+> to it without a word when that name is wrong (`GLM-5.4` instead of `glm-5.4`). Your code
+> then goes there. Name the model and allow only its provider, for the runner alone:
+>
+> ```json
+> "env": { "OPENCODE_CONFIG_CONTENT": "{\"model\":\"zai-coding-plan/glm-5.4\",\"small_model\":\"zai-coding-plan/glm-5.4\",\"enabled_providers\":[\"zai-coding-plan\"]}" }
+> ```
+
 ### Keys — one per agent, plus one optional personal token
 
 It's a Plan issues **one key per external agent** (shown once, at creation),
@@ -289,7 +309,8 @@ unmerged commits is never deleted.
 ## Permissions
 
 - `workspace` (default): agent edits/commands inside the worktree are
-  auto-approved. Anything resolving outside the worktree root — absolute
+  auto-approved, and so are calls to It's a Plan's own MCP server; those to other servers are denied
+  (as far as the agent reports them, see docs/security.md). Anything resolving outside the worktree root — absolute
   paths, `../` escapes, symlink targets — is denied. Command tokens the
   policy cannot resolve (`~`, `$`, backticks) are denied: the agent's shell
   would expand them to a path the confinement check never saw. Destructive
@@ -438,7 +459,7 @@ source; [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance
 ```sh
 bun ci
 bun run typecheck
-bun run test            # 591 tests incl. e2e with a fake ACP agent and server
+bun run test            # 662 tests incl. e2e with a fake ACP agent and server
 ```
 
 Layout and design notes: [docs/](docs/) — [Community vs Pro](docs/community-vs-pro.md),

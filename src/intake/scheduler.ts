@@ -30,6 +30,7 @@ import { OrcaWorkspaceProvider } from '../workspace/orca.js';
 import { headSha, statusPorcelain } from '../workspace/git.js';
 import type { EnsureResult } from '../workspace/worktree.js';
 import { AppError, isAbortError } from '../util/errors.js';
+import { redactValue } from '../util/redact.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import { sleep } from '../util/sleep.js';
 
@@ -997,7 +998,9 @@ export class Scheduler {
           onEvent: (event) => this.onEvent(runner, intake, task, run.id, event),
         });
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        // Redacted first: a key must not be cut in half. The board comments all of it.
+        const text = error instanceof Error ? error.message : String(error);
+        const message = (redactValue(text, this.secrets) as string).slice(0, 2_000);
         if (!runSignal.aborted) log.error('backend run failed', { error });
         outcome = {
           status: runSignal.aborted ? 'canceled' : 'failed',
@@ -1008,6 +1011,20 @@ export class Scheduler {
           error: message,
         };
       }
+
+      // Ahead of everything that stores, cuts or hands it on: the agent holds its key, and the
+      // ledger row ends up in the prompt of the next agent on this issue.
+      // Field by field: a config value can be a word like "error" or "success", which must not
+      // rewrite a key or the status.
+      const clean = <T>(value: T): T => redactValue(value, this.secrets) as T;
+      outcome = {
+        ...outcome,
+        summary: clean(outcome.summary),
+        checks: outcome.checks.map((check) => ({ ...check, name: clean(check.name), detail: clean(check.detail) })),
+        prs: outcome.prs.map((pr) => ({ ...pr, url: clean(pr.url), title: clean(pr.title) })),
+        commits: clean(outcome.commits),
+        ...(outcome.error === undefined ? {} : { error: clean(outcome.error) }),
+      };
 
       // An aborted run is canceled whatever the backend reported, and is never pushed.
       if (runSignal.aborted) {
@@ -1235,6 +1252,7 @@ export class Scheduler {
       agent,
       permissions: instance.permissions,
       timeoutMs: instance.execution.timeoutMs,
+      ...(agent.apiKey === undefined ? {} : { server: { url: instance.url, apiKey: agent.apiKey } }),
       logger: runner.logger,
       // Prior ledger runs AND the issue's server-side comments feed the
       // handoff pack, so a fresh machine still sees prior summaries.

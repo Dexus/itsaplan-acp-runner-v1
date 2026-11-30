@@ -3,6 +3,7 @@ import {
   ndJsonStream,
   RequestError,
   type ClientContext,
+  type McpServer,
   type PromptResponse,
   type RequestPermissionResponse,
 } from '@agentclientprotocol/sdk';
@@ -22,6 +23,8 @@ const DEFAULT_CANCEL_GRACE_MS = 5_000;
 /** Time the agent gets to exit on stdin EOF before SIGTERM, and its last output to arrive after a kill. */
 const SHUTDOWN_EOF_GRACE_MS = 2_000;
 
+export type HttpMcpServer = Extract<McpServer, { type: 'http' }>;
+
 export interface ConnectAcpOptions {
   command: string;
   args: string[];
@@ -35,6 +38,8 @@ export interface ConnectAcpOptions {
   logger?: Logger;
   /** Grace after cancel before the child is killed (default 5s). */
   cancelGraceMs?: number;
+  /** HTTP MCP servers for the session; left out for an agent that cannot use them. */
+  mcpServers?: HttpMcpServer[];
 }
 
 export interface AcpSessionInfo {
@@ -70,15 +75,13 @@ export interface AcpPromptOutcome {
   lastMessage: string;
 }
 
+/** In the protocol's unstable part; Claude, Codex and OpenCode all send it. */
+type PromptUsage = Partial<Record<'inputTokens' | 'outputTokens' | 'cachedReadTokens' | 'cachedWriteTokens', number>>;
+
 interface TurnResult {
   kind: 'completed' | 'cancelled' | 'timeout';
   response?: PromptResponse;
   error?: unknown;
-}
-
-function truncate(text: string, max: number): string {
-  const compact = text.trim();
-  return compact.length <= max ? compact : `${compact.slice(0, max)}…`;
 }
 
 function authMessage(options: ConnectAcpOptions, detail: string): string {
@@ -92,14 +95,14 @@ function mapProtocolError(error: unknown, options: ConnectAcpOptions): Error {
     if (error.code === AUTH_REQUIRED_CODE) {
       const data = error.data as { authMethods?: Array<{ name?: string }> } | undefined;
       const methods = data?.authMethods?.map((method) => method.name).filter(Boolean).join(', ');
-      return new AcpAuthRequiredError(authMessage(options, methods ?? truncate(error.message, 200)), {
+      return new AcpAuthRequiredError(authMessage(options, methods ?? error.message.trim()), {
         details: { loginHint: options.loginHint ?? null, authMethods: data?.authMethods ?? null },
       });
     }
     if (error.code === -32_800) {
-      return new AcpError(`the agent cancelled the request: ${truncate(error.message, 300)}`);
+      return new AcpError(`the agent cancelled the request: ${error.message.trim()}`);
     }
-    return new AcpError(`agent error ${error.code}: ${truncate(error.message, 300)}`, { details: { data: error.data } });
+    return new AcpError(`agent error ${error.code}: ${error.message.trim()}`, { details: { data: error.data } });
   }
   return new AcpError(`agent communication failed: ${(error as Error).message}`);
 }
@@ -118,12 +121,12 @@ function mapTerminalError(error: unknown, options: ConnectAcpOptions, spawned: S
     }
     if (exit && exit.code !== null && exit.code !== 0) {
       return new AcpCrashError(
-        `the agent process exited unexpectedly (code ${exit.code}): ${truncate(spawned.stderrTail(), 1_000)}`,
+        `the agent process exited unexpectedly (code ${exit.code}): ${spawned.stderrTail().trim()}`,
         { details: { code: exit.code, command: options.command } },
       );
     }
     if (exit && exit.signal !== null) {
-      return new AcpCrashError(`the agent process was terminated by ${exit.signal}: ${truncate(spawned.stderrTail(), 1_000)}`, {
+      return new AcpCrashError(`the agent process was terminated by ${exit.signal}: ${spawned.stderrTail().trim()}`, {
         details: { signal: exit.signal, command: options.command },
       });
     }
@@ -132,9 +135,20 @@ function mapTerminalError(error: unknown, options: ConnectAcpOptions, spawned: S
   })();
 }
 
-async function newSessionId(agent: ClientContext, cwd: string, options: ConnectAcpOptions): Promise<string> {
+/** With an option for the Claude adapter: without it the MCP headers, and the key in them, are on the CLI's command line. */
+function sessionServers(mcpServers: HttpMcpServer[]): { mcpServers: HttpMcpServer[]; _meta?: Record<string, unknown> } {
+  if (mcpServers.length === 0) return { mcpServers };
+  return { mcpServers, _meta: { claudeCode: { options: { mcpServersDelivery: 'initialize' } } } };
+}
+
+/** The server in the tool name `mcp__<server>__<tool>`, which the model cannot choose freely; a title it can. */
+function mcpServerOf(toolName: string | null | undefined): string | undefined {
+  return /^mcp__(.+?)__/.exec(toolName ?? '')?.[1];
+}
+
+async function newSessionId(agent: ClientContext, cwd: string, mcpServers: HttpMcpServer[], options: ConnectAcpOptions): Promise<string> {
   try {
-    const response = await agent.request('session/new', { cwd, mcpServers: [] });
+    const response = await agent.request('session/new', { cwd, ...sessionServers(mcpServers) });
     return response.sessionId;
   } catch (error) {
     throw mapProtocolError(error, options);
@@ -160,6 +174,7 @@ async function setupSession(
   spec: AcpPromptSpec,
   deadlineAt: number | null,
   cancelGraceMs: number,
+  replay: { active: boolean },
 ): Promise<SetupOutcome> {
   const logger = options.logger ?? silentLogger;
   return new Promise<SetupOutcome>((resolve, reject) => {
@@ -221,12 +236,18 @@ async function setupSession(
           });
         }
 
+        const mcpServers = capabilities.mcpCapabilities?.http === true ? (options.mcpServers ?? []) : [];
+        if (mcpServers.length < (options.mcpServers?.length ?? 0)) {
+          logger.warn("the agent takes no HTTP MCP server: it cannot reach It's a Plan through MCP");
+        }
+
         let sessionId: string;
         let loaded = false;
         let note: string | undefined;
         if (spec.priorSessionId && capabilities.loadSession === true) {
+          replay.active = true;
           try {
-            await agent.request('session/load', { sessionId: spec.priorSessionId, cwd: options.cwd, mcpServers: [] });
+            await agent.request('session/load', { sessionId: spec.priorSessionId, cwd: options.cwd, ...sessionServers(mcpServers) });
             sessionId = spec.priorSessionId;
             loaded = true;
             logger.info('loaded prior ACP session', { sessionId });
@@ -236,14 +257,16 @@ async function setupSession(
               sessionId: spec.priorSessionId,
               error: (error as Error).message,
             });
-            sessionId = await newSessionId(agent, options.cwd, options);
+            sessionId = await newSessionId(agent, options.cwd, mcpServers, options);
+          } finally {
+            replay.active = false;
           }
         } else {
           if (spec.priorSessionId) {
             note = 'the agent does not support session/load; started a new session';
             logger.info('agent lacks loadSession; starting a new session', { prior: spec.priorSessionId });
           }
-          sessionId = await newSessionId(agent, options.cwd, options);
+          sessionId = await newSessionId(agent, options.cwd, mcpServers, options);
         }
 
         if (settled) return; // lost the race to an abort or the deadline
@@ -268,6 +291,8 @@ async function runTurn(
   events: {
     queue: SessionUpdateQueue;
     messages: string[];
+    replay: { active: boolean };
+    contextSize: () => number | undefined;
   },
 ): Promise<AcpPromptOutcome> {
   // One budget covers the whole run: setup plus the prompt. A silent agent
@@ -277,7 +302,7 @@ async function runTurn(
     spec.timeoutMs !== undefined && spec.timeoutMs > 0 ? Date.now() + spec.timeoutMs : null;
   const cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
 
-  const setup = await setupSession(agent, spawned, options, spec, deadlineAt, cancelGraceMs);
+  const setup = await setupSession(agent, spawned, options, spec, deadlineAt, cancelGraceMs, events.replay);
   const { sessionId, loaded } = setup;
   const note = setup.note;
   if (note !== undefined) {
@@ -290,6 +315,15 @@ async function runTurn(
   const remaining = deadlineAt === null ? undefined : Math.max(0, deadlineAt - Date.now());
   const turn = await promptTurn(agent, spawned, options, spec, sessionId, remaining);
   await events.queue.drain(sessionId);
+
+  // The server's usage is what the last model call read, cache included, and what was
+  // written. Agents tell the first as the context size and the second only at the end.
+  const usage = (turn.response as { usage?: PromptUsage | null } | undefined)?.usage;
+  if (usage) {
+    const read = (usage.inputTokens ?? 0) + (usage.cachedReadTokens ?? 0) + (usage.cachedWriteTokens ?? 0);
+    const data = { inputTokens: events.contextSize() ?? read, outputTokens: usage.outputTokens ?? 0 };
+    spec.onEvent({ type: 'usage', data, at: Date.now() });
+  }
 
   if (turn.kind === 'timeout') {
     throw new AcpTimeoutError(`the agent did not finish within ${spec.timeoutMs}ms`, {
@@ -454,8 +488,19 @@ export async function connectAcp(options: ConnectAcpOptions, spec: AcpPromptSpec
   const queue = new SessionUpdateQueue();
   const messages: string[] = [];
 
+  // Codex asks for an MCP call with nothing but its id; the tool call before it names the server.
+  const mcpCalls = new Map<string, string>();
+  const replay = { active: false };
+  let contextSize: number | undefined;
   app.onNotification('session/update', (context) => {
     const { sessionId, update } = context.params;
+    // A resumed session replays its conversation first: none of that belongs to this answer.
+    if (replay.active) return;
+    if (update.sessionUpdate === 'usage_update') contextSize = update.used;
+    if (update.sessionUpdate === 'tool_call' && update._meta?.['is_mcp_tool_call'] === true) {
+      const server = (update.rawInput as { server?: unknown } | null | undefined)?.server;
+      if (typeof server === 'string') mcpCalls.set(JSON.stringify([sessionId, update.toolCallId]), server);
+    }
     // Serialize per session so events are emitted in arrival order.
     void queue.enqueue(sessionId, () => {
       const event = mapSessionUpdate(update);
@@ -481,6 +526,12 @@ export async function connectAcp(options: ConnectAcpOptions, spec: AcpPromptSpec
       kind: toolCall.kind ?? null,
       rawInput: toolCall.rawInput,
       locations: toolCall.locations ?? undefined,
+      mcpServer:
+        params._meta?.['is_mcp_tool_approval'] === true
+          ? (mcpCalls.get(JSON.stringify([params.sessionId, toolCall.toolCallId])) ??
+            // With several calls pending Codex cannot tell which one it asks for, and names the server here.
+            String((toolCall.rawInput as { serverName?: unknown } | null | undefined)?.serverName ?? 'unknown'))
+          : mcpServerOf(toolCall.name),
       options: params.options ?? [],
       signal: context.signal,
     });
@@ -488,7 +539,7 @@ export async function connectAcp(options: ConnectAcpOptions, spec: AcpPromptSpec
 
   let turn: Promise<AcpPromptOutcome> | undefined;
   try {
-    return await app.connectWith(stream, (agent) => (turn = runTurn(agent, spawned, options, spec, { queue, messages })));
+    return await app.connectWith(stream, (agent) => (turn = runTurn(agent, spawned, options, spec, { queue, messages, replay, contextSize: () => contextSize })));
   } catch (error) {
     // The connection closing under a killed agent can win against the turn,
     // which knows why it ended: a timeout and a cancel are reported as such.

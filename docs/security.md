@@ -28,6 +28,10 @@ touch, and (2) the credentials the runner itself holds.
 
 ## Agent containment (permission modes)
 
+The policy decides what the agent asks about, and nothing else. Which calls an agent
+asks about is its own setting: in Claude's `auto` mode and Codex's `agent` mode, the
+adapters' defaults, the agent's own reviewer decides many calls without asking.
+
 `permissions.mode`:
 
 - `workspace` (default) — auto-approve inside the worktree, deny outside:
@@ -63,6 +67,13 @@ touch, and (2) the credentials the runner itself holds.
     `sh`/`bash`/`zsh` `-c` string are analyzed as commands too, recursively. `rm -rf` is also denied whenever its target resolves
     outside the worktree root.
   - Tools with no verifiable target are denied ("unable to verify").
+  - MCP calls are allowed to one server only: It's a Plan's, which the runner hands to
+    the agent of a queue run or chat under a name that is random in every run. All
+    others are denied, whatever their title or arguments. The server is read from what
+    the adapter reports (the tool name for Claude, the preceding tool call for Codex);
+    an agent that reports an MCP call in no such way (OpenCode's `execute`) falls under
+    the other rules here, and so does a server's request to open a URL.
+    `ask` denies and allows the same before it prompts; `strict` goes by its lists only.
 - `strict` — only the allow-list runs; the deny-list wins over it, and the
   token rules above still deny unverifiable commands.
 - `ask` — same analysis, then a terminal prompt; non-interactive contexts
@@ -112,8 +123,11 @@ The agent child inherits only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`,
 `TERM`, `LANG`, `LC_*`, `TZ`, and `TMPDIR` from the operator's environment
 (plus `SYSTEMROOT`/`COMSPEC`-style basics on Windows). Everything else the
 operator's shell holds stays out of the child, so a spawned agent cannot
-`printenv` the machine's other secrets. The agent's own `env` config and the
-task variables the backend sets (`ITSAPLAN_*`) are merged in full on top.
+`printenv` the machine's other secrets. The agent's own `env` config is
+merged in full on top. The agent of a queue run or a chat also gets the variables of
+the official runner (`ITSAPLAN_URL`, `ITSAPLAN_API_KEY`, `ITSAPLAN_RUN_ID`, ...) and the
+MCP server of the instance: it holds its own agent key and acts with that agent's
+rights. Runs the server did not hand out (board, `exec`) and Orca workers get neither.
 
 The agent-written `.itsaplan/runs/<runId>.json` is rejected when it is a
 symlink, when its real path (parent directories included) resolves outside the

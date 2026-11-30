@@ -53,6 +53,21 @@
 - A JSON config syntax error reports the file path without `line/column`
   (Bun's JSON parser exposes no offset). The parser's message is still never
   echoed.
+- The agent of a queue run or a chat can reach It's a Plan: it gets the MCP server of
+  the instance (the project must have MCP enabled) and the `ITSAPLAN_*` variables of the
+  official runner, its own agent key included. `workspace` and `ask` mode allow MCP calls
+  to that server and deny those to any other (breaking: some were allowed before).
+  Claude Code must be newer than 2.1.323 (2.1.332 is tested): the key goes over stdin, not the command line.
+- A chat message reaches an ACP agent as it is, not wrapped in an issue handoff.
+- Results report usage as the server defines it: `inputTokens` is the context size,
+  `outputTokens` what the agent wrote in the answer (it was always 0). The agent's own
+  fields made the server refuse a chat result.
+- A resumed session's replayed conversation is no longer streamed and reported as the
+  new answer.
+- Tool names, ids and errors keep to the server's limits: one command of more than 200
+  characters made it refuse the events, and the run lost the rest of its transcript. A
+  transcript has one result per tool call, with the output the agent sent in pieces
+  (Codex results were empty), instead of every intermediate step.
 - `bun run build:adapters` compiles the Claude and Codex ACP adapters into single
   files, and each release has an archive of them with the binary. The compiled `itsaplan-acp` uses them from its own folder when the agent's
   CLI is found, so the `claude` and `codex` presets need no Node (unless the CLI is

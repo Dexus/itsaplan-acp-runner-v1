@@ -26,7 +26,7 @@ Bun only (1.4.3 or newer): nothing here runs on Node or pnpm, except that the `c
 
 ## MCP servers
 
-The project's own code uses no MCP servers (`src/acp/connection.ts` passes `mcpServers: []`). The agent-side servers listed in `.codex/config.toml` are pre-approved for this project, so they run without a per-call prompt. Do not add MCP servers to the repo without asking.
+The project's own code uses one MCP server: It's a Plan's, which the agent of a queue run or a chat gets at session start (`planMcpServer` in `src/backends/acp.ts`). The agent-side servers listed in `.codex/config.toml` are pre-approved for this project, so they run without a per-call prompt. Do not add MCP servers to the repo without asking.
 
 ## Changes announced to agents
 

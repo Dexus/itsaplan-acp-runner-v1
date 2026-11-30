@@ -147,6 +147,14 @@ describe('reportToBoard', () => {
     expect(body).toContain('[REDACTED]');
   });
 
+  it('comments the whole summary of the agent', async () => {
+    const server = await startServer({ columns: COLUMNS, issues: [{ id: 1, identifier: 'APP-1' }] });
+    const long = outcome();
+    long.summary = `start ${'x'.repeat(5_000)} end`;
+    await reportToBoard(contextFor(server), long);
+    expect(server.commentBodies(1)[0]).toContain(long.summary);
+  });
+
   it('moves the issue to the configured column on success and re-reads it', async () => {
     const server = await startServer({
       columns: COLUMNS,

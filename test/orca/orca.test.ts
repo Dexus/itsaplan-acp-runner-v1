@@ -466,7 +466,8 @@ describe('OrcaBackend.run', () => {
     expect(dispatched).toBeDefined();
     expect(events.some((event) => event.type === 'status' && JSON.stringify(event).includes('succeeded'))).toBe(true);
     expect(events.some((event) => event.type === 'tool_call' && JSON.stringify(event).includes('pnpm build'))).toBe(true);
-    expect(events.some((event) => event.type === 'tool_result')).toBe(true);
+    // The transcript sends the result only of a call that is over.
+    expect(events.find((event) => event.type === 'tool_result')).toMatchObject({ status: 'completed' });
     expect(events.some((event) => event.type === 'message' && JSON.stringify(event).includes('worker finished'))).toBe(true);
   });
 

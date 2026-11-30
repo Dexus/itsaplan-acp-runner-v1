@@ -337,6 +337,19 @@ describe('exec command (E2E with the fake agent)', () => {
     expect(text.stdout()).not.toContain('super-secret-token-42');
   });
 
+  it('stores an agent error redacted and no longer than a log can bear', async () => {
+    const secret = 'sekret-0123456789-abcdefghij-0123456789';
+    const env = await setupConfig({ FAKE_ACP_MODE: 'crash-telling', LEAKABLE_TOKEN: secret, FAKE_ACP_ECHO_ENV: 'LEAKABLE_TOKEN' });
+    const io = capture(env.stateDir);
+    expect(await main(['exec', '--issue', 'APP-1', '--config', env.configPath, '--json'], io.io)).toBe(1);
+    const ledger = new Ledger(path.join(env.stateDir, 'ledger.db'));
+    const [run] = ledger.listRuns({ limit: 1 });
+    ledger.close();
+    expect(run!.error).toContain('[REDACTED]');
+    expect(run!.error!.length).toBeLessThanOrEqual(2_000);
+    expect(JSON.stringify(run)).not.toContain('sekret-0');
+  });
+
   it('logs to the terminal, with configured secrets redacted', async () => {
     const env = await setupConfig({ LEAKABLE_TOKEN: 'super-secret-token-42' });
     const config = (await Bun.file(env.configPath).json()) as { instances: Array<{ workspace: { base: string } }> };

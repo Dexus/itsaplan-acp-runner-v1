@@ -122,12 +122,13 @@ describe('e2e run trace and worklog parity', () => {
     expect(args).toHaveLength(1);
     expect(args[0]!['delta']).toBe('{"command":"echo hello"}');
     expect(types).toContain('TOOL_CALL_END');
-    expect(types).toContain('TOOL_CALL_RESULT');
+    expect(types.filter((type) => type === 'TOOL_CALL_RESULT')).toHaveLength(1);
+    expect(server.refusals).toEqual([]);
     expect(types[types.length - 1]).toBe('RUN_FINISHED');
 
-    // The fake agent's usage_update (context tokens) lands in the result.
+    // Context size from the usage_update, output from the prompt's answer.
     const result = server.queueResults.get('run_210');
-    expect(result!['usage']).toEqual({ inputTokens: 1000, outputTokens: 0 });
+    expect(result!['usage']).toEqual({ inputTokens: 1000, outputTokens: 7 });
     expect(String(result!['output'])).toContain('Ran echo hello.');
     expect(server.worklogs.get(13)).toHaveLength(1);
   });

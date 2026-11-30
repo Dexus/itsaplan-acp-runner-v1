@@ -611,7 +611,7 @@ function emitTranscriptEvents(onEvent: (event: RunEvent) => void, lines: string[
     if (kind === 'tool_call') {
       onEvent({ type: 'tool_call', toolCallId: `orca:${dispatchId}:${index}`, title: line.trim(), at });
     } else if (kind === 'tool_result') {
-      onEvent({ type: 'tool_result', toolCallId: `orca:${dispatchId}:${index}`, status: 'done', data: line.trim(), at });
+      onEvent({ type: 'tool_result', toolCallId: `orca:${dispatchId}:${index}`, status: 'completed', data: line.trim(), at });
     } else {
       onEvent({ type: 'message', text: line, at });
     }

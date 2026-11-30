@@ -120,6 +120,25 @@ describe('connectAcp against the fake agent', () => {
     await fs.rm(cwd, { recursive: true, force: true });
   });
 
+  it('passes nothing on of the conversation a resumed session replays', async () => {
+    const cwd = await tempWorkspace();
+    const { outcome, events } = await runFakeAgent({ cwd, mode: 'ok', priorSessionId: 'fake-prior-9' });
+    expect(JSON.stringify(events)).not.toContain('OLD');
+    expect(outcome?.lastMessage).toContain('Fake agent working');
+    expect(outcome?.lastMessage).not.toContain('OLD');
+    await fs.rm(cwd, { recursive: true, force: true });
+  });
+
+  it("reports the context size the agent last told and the answer's output tokens", async () => {
+    const cwd = await tempWorkspace();
+    const { events } = await runFakeAgent({ cwd, mode: 'tool-calls', priorSessionId: 'fake-prior-9' });
+    expect(events.filter((event) => event.type === 'usage').at(-1)).toMatchObject({ data: { inputTokens: 1000, outputTokens: 7 } });
+    // Without one of its own the answer's tokens count, cache included: not the size the replay told.
+    const silent = await runFakeAgent({ cwd, mode: 'long-command', priorSessionId: 'fake-prior-9' });
+    expect(silent.events.filter((event) => event.type === 'usage').at(-1)).toMatchObject({ data: { inputTokens: 28, outputTokens: 7 } });
+    await fs.rm(cwd, { recursive: true, force: true });
+  });
+
   it('falls back to a new session when session/load fails', async () => {
     const cwd = await tempWorkspace();
     const logFile = path.join(cwd, 'requests.log');
