@@ -1,7 +1,7 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Fake ACP agent for tests. Dependency-free: speaks ACP v1 over newline
- * delimited JSON-RPC on stdio using only Node builtins.
+ * delimited JSON-RPC on stdio using only built-in modules.
  *
  * FAKE_ACP_MODE selects the behavior:
  *   ok (default)      message chunks, file edit, best-effort commit, result file
@@ -29,11 +29,10 @@
  *                         binding contract), instead of fake-sess-<n>
  */
 
-import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+// node:fs only for appendFileSync: Bun has no append API, and concurrent agents
+// append to one request log (a read-modify-write through Bun.write would lose lines).
+import { appendFileSync } from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
-import { randomUUID } from 'node:crypto';
 
 const MODE = process.env.FAKE_ACP_MODE ?? 'ok';
 
@@ -83,31 +82,28 @@ function requestPermission(sessionId, params) {
 }
 
 function git(cwd, args) {
-  return spawnSync(
-    'git',
-    [
-      '-c',
-      'user.name=Fake ACP Agent',
-      '-c',
-      'user.email=fake-agent@example.com',
-      '-c',
-      'commit.gpgsign=false',
-      ...args,
-    ],
-    {
-      cwd,
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        GIT_CONFIG_NOSYSTEM: '1',
-        GIT_CONFIG_GLOBAL: '/dev/null',
-        GIT_TERMINAL_PROMPT: '0',
+  try {
+    const result = Bun.spawnSync(
+      ['git', '-c', 'user.name=Fake ACP Agent', '-c', 'user.email=fake-agent@example.com', '-c', 'commit.gpgsign=false', ...args],
+      {
+        cwd,
+        env: {
+          ...process.env,
+          GIT_CONFIG_NOSYSTEM: '1',
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GIT_TERMINAL_PROMPT: '0',
+        },
       },
-    },
-  );
+    );
+    return { status: result.exitCode, stdout: result.stdout.toString() };
+  } catch (error) {
+    // Bun.spawnSync throws for a missing git; the callers read `status` and skip
+    // the commit instead of crashing with a different shape.
+    return { status: null, error, stdout: '' };
+  }
 }
 
-function doWork(sessionId, promptText) {
+async function doWork(sessionId, promptText) {
   const session = sessions.get(sessionId);
   const cwd = session?.cwd ?? process.cwd();
   messageChunk(sessionId, `Fake agent working in ${cwd}.\n`);
@@ -118,11 +114,12 @@ function doWork(sessionId, promptText) {
 
   // Edit a file in the worktree (best-effort).
   const filePath = path.join(cwd, 'fake-agent.txt');
-  writeFileSync(filePath, `fake agent output for ${identifier} at ${new Date().toISOString()}\n`);
+  await Bun.write(filePath, `fake agent output for ${identifier} at ${new Date().toISOString()}\n`);
 
-  // Commit it when the workspace is a git repo.
+  // Commit it when the workspace is a git repo (`.git` is a directory in a
+  // clone and a file in a worktree; Bun.file().exists() is false for directories).
   let sha = null;
-  if (existsSync(path.join(cwd, '.git'))) {
+  if (await Bun.file(path.join(cwd, '.git')).stat().then(() => true, () => false)) {
     git(cwd, ['add', 'fake-agent.txt']);
     const commit = git(cwd, ['commit', '-m', `fake agent change for ${identifier}`]);
     if (commit.status === 0) {
@@ -137,8 +134,7 @@ function doWork(sessionId, promptText) {
   if (runId && !process.env.FAKE_ACP_SKIP_RESULT) {
     const relative = `.itsaplan/runs/${runId}.json`;
     const absolute = path.join(cwd, relative);
-    mkdirSync(path.dirname(absolute), { recursive: true });
-    writeFileSync(
+    await Bun.write(
       absolute,
       `${JSON.stringify(
         {
@@ -151,6 +147,7 @@ function doWork(sessionId, promptText) {
         null,
         2,
       )}\n`,
+      { createPath: true },
     );
     messageChunk(sessionId, `Committed ${sha ?? 'nothing'} and wrote ${relative}.\n`);
     if (echo) messageChunk(sessionId, `Token in play: ${echo}\n`);
@@ -271,23 +268,40 @@ async function handlePrompt(id, params) {
         respond(id, { stopReason: 'end_turn' });
         return;
       }
-      doWork(sessionId, text);
+      await doWork(sessionId, text);
       notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tool-perm-1', status: 'completed' });
       respond(id, { stopReason: 'end_turn' });
       return;
     }
     default: {
       // ok and no-load behave the same once a session exists.
-      doWork(sessionId, text);
+      await doWork(sessionId, text);
       respond(id, { stopReason: 'end_turn' });
       return;
     }
   }
 }
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+/** Newline-delimited messages from stdin; `\r\n` line endings are accepted. */
+async function* lines(stream) {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let index;
+    while ((index = buffer.indexOf('\n')) !== -1) {
+      const line = buffer.slice(0, index);
+      buffer = buffer.slice(index + 1);
+      yield line.replace(/\r$/, '');
+    }
+  }
+  if (buffer.length > 0) yield buffer.replace(/\r$/, '');
+}
 
-rl.on('line', (line) => {
+function handleLine(line) {
   if (line.trim().length === 0) return;
   let message;
   try {
@@ -334,7 +348,7 @@ rl.on('line', (line) => {
       // secret and redacts from server-bound payloads.
       const sessionId =
         process.env.FAKE_ACP_SESSION_ID ??
-        (process.env.FAKE_ACP_SESSION_UUID === '1' ? randomUUID() : `fake-sess-${sessionCounter}`);
+        (process.env.FAKE_ACP_SESSION_UUID === '1' ? crypto.randomUUID() : `fake-sess-${sessionCounter}`);
       sessions.set(sessionId, { id: sessionId, cwd: params.cwd ?? process.cwd(), pendingCancel: null });
       respond(id, { sessionId });
       return;
@@ -373,8 +387,9 @@ rl.on('line', (line) => {
       return;
     }
   }
-});
+}
 
-rl.on('close', () => {
-  process.exit(0);
-});
+for await (const line of lines(Bun.stdin.stream())) handleLine(line);
+
+// stdin closed: no further message can arrive.
+process.exit(0);

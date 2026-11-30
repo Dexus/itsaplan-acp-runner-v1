@@ -92,7 +92,7 @@ describe('WorkspaceManager.ensure', () => {
     expect(first.path).toBe(await fs.realpath(path.join(root, 'test', 'APP', 'APP-1')));
     expect(await repo.git(['show-ref', '--verify', 'refs/heads/itsaplan/APP-1'])).toContain('refs/heads/itsaplan/APP-1');
     expect(await repo.git(['-C', first.path, 'rev-parse', '--abbrev-ref', 'HEAD'])).toBe('itsaplan/APP-1');
-    expect(await fs.readFile(path.join(first.path, 'README.md'), 'utf8')).toContain('temp repo');
+    expect(await Bun.file(path.join(first.path, 'README.md')).text()).toContain('temp repo');
 
     const second = await manager.ensure(ensureInput('APP-1'));
     expect(second.created).toBe(false);
@@ -148,13 +148,13 @@ describe('WorkspaceManager.ensure', () => {
     const { manager } = await fixture();
     const first = await manager.ensure(ensureInput('APP-5'));
     const dirtyFile = path.join(first.path, 'uncommitted.txt');
-    await fs.writeFile(dirtyFile, 'keep me\n', 'utf8');
+    await Bun.write(dirtyFile, 'keep me\n');
 
     const second = await manager.ensure(ensureInput('APP-5'));
     expect(second.path).toBe(first.path);
     expect(second.dirty).toBe(true);
     expect(second.statusPorcelain).toContain('uncommitted.txt');
-    expect(await fs.readFile(dirtyFile, 'utf8')).toBe('keep me\n');
+    expect(await Bun.file(dirtyFile).text()).toBe('keep me\n');
   });
 
   it('reports how far the branch is behind an advanced base', async () => {
@@ -202,6 +202,7 @@ describe('readWorkspaceStatus', () => {
   it('rejects stalled Git reads promptly with the caller abort instead of the Git timeout', async () => {
     const dir = await makeTempDir('itsaplan-abort-read-');
     cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+    // node:fs: the fake git must be executable, and Bun.write ignores `mode`.
     await fs.writeFile(path.join(dir, 'git'), '#!/bin/sh\nexec sleep 60\n', { mode: 0o700 });
     const controller = new AbortController();
     const reason = new DOMException('stop reading', 'AbortError');

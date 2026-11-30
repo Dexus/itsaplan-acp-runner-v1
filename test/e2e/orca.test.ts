@@ -19,7 +19,7 @@ interface OrcaState {
 
 async function readOrcaState(file: string): Promise<OrcaState> {
   try {
-    return JSON.parse(await fs.readFile(file, 'utf8')) as OrcaState;
+    return (await Bun.file(file).json()) as OrcaState;
   } catch {
     return {};
   }
@@ -51,9 +51,9 @@ describe('e2e orca providers', () => {
     server.queueResults.clear();
   });
 
-  async function orcaEnv(stateDir: string, orcaRoot: string): Promise<NodeJS.ProcessEnv> {
+  async function orcaEnv(stateDir: string, orcaRoot: string): Promise<Record<string, string | undefined>> {
     const stateFile = path.join(stateDir, 'fake-orca-state.json');
-    await fs.writeFile(stateFile, '{}', 'utf8');
+    await Bun.write(stateFile, '{}');
     return {
       ITSAPLAN_ORCA_BINARY: await materializeFakeOrca(stateDir),
       FAKE_ORCA_STATE: stateFile,
@@ -165,9 +165,9 @@ describe('e2e orca providers', () => {
     expect(spec).toContain('ITSAPLAN_RESULT: .itsaplan/runs/q-work-run_803~1.json');
 
     // The orca run registry pinned one orchestration run for the project.
-    const registry = JSON.parse(
-      await fs.readFile(path.join(harness.stateDir, 'orca', 'runs.json'), 'utf8'),
-    ) as { runs: Record<string, { runId: string }> };
+    const registry = (await Bun.file(path.join(harness.stateDir, 'orca', 'runs.json')).json()) as {
+      runs: Record<string, { runId: string }>;
+    };
     expect(registry.runs['work/APP']?.runId).toMatch(/^run_fake_/);
   });
 
@@ -180,7 +180,7 @@ describe('e2e orca providers', () => {
     });
     const orcaRoot = path.join(harness.stateDir, 'orca-worktrees');
     await precreateWorktree(orcaRoot, 'APP-1', 'itsaplan/APP-1');
-    const env: NodeJS.ProcessEnv = {
+    const env: Record<string, string | undefined> = {
       ...(await orcaEnv(harness.stateDir, orcaRoot)),
       FAKE_ORCA_SUFFIX: '1',
     };

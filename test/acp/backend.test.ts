@@ -72,7 +72,7 @@ describe('AcpBackend', () => {
     expect(events.some((event) => event.type === 'message')).toBe(true);
 
     const resultFile = path.join(f.repo.path, '.itsaplan', 'runs', 'run_backend1.json');
-    expect(JSON.parse(await fs.readFile(resultFile, 'utf8'))).toMatchObject({ status: 'success' });
+    expect(await Bun.file(resultFile).json()).toMatchObject({ status: 'success' });
     await f.repo.cleanup();
   });
 

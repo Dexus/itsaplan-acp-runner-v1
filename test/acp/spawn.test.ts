@@ -50,14 +50,14 @@ describe('spawnAcpAgent environment allowlist', () => {
     try {
       const agent = await spawnAcpAgent({
         command: process.execPath,
-        args: ['-e', 'require("node:fs").writeFileSync(process.argv[1], JSON.stringify(process.env))', envFile],
+        args: ['-e', 'await Bun.write(process.argv[1], JSON.stringify(process.env))', envFile],
         cwd: dir,
         env: { MY_AGENT_TOKEN: 'agent-env-token', ITSAPLAN_TASK_VAR: 'task-value' },
       });
       const exit = await agent.exit;
       expect(exit.code).toBe(0);
 
-      const childEnv = JSON.parse(await fs.readFile(envFile, 'utf8')) as Record<string, string>;
+      const childEnv = (await Bun.file(envFile).json()) as Record<string, string>;
       // The operator's planted secret never reaches the child.
       expect(childEnv).not.toHaveProperty('ITSAPLAN_TEST_PLANTED_SECRET');
       // The variables an agent needs are present.

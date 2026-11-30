@@ -29,7 +29,7 @@ describe('connectAcp against the fake agent', () => {
     expect(joinedMessages(events)).toContain('ITSAPLAN_RESULT');
 
     const resultFile = path.join(cwd, '.itsaplan', 'runs', 'run_test.json');
-    const parsed = JSON.parse(await fs.readFile(resultFile, 'utf8')) as { status: string; commits: string[] };
+    const parsed = (await Bun.file(resultFile).json()) as { status: string; commits: string[] };
     expect(parsed.status).toBe('success');
     await fs.rm(cwd, { recursive: true, force: true });
   });
@@ -159,12 +159,7 @@ describe('connectAcp against the fake agent', () => {
     expect(error).toBeUndefined();
     expect(outcome?.stopReason).toBe('end_turn');
     expect(joinedMessages(events)).toContain('Permission denied by the client');
-    let outsideExists = true;
-    try {
-      await fs.access(outside);
-    } catch {
-      outsideExists = false;
-    }
+    const outsideExists = await Bun.file(outside).exists();
     expect(outsideExists).toBe(false);
     await fs.rm(cwd, { recursive: true, force: true });
   });

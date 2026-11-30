@@ -12,7 +12,7 @@ interface AgentLogLine {
 
 async function readAgentLog(file: string): Promise<AgentLogLine[]> {
   try {
-    const text = await fs.readFile(file, 'utf8');
+    const text = await Bun.file(file).text();
     return text
       .split('\n')
       .filter((line) => line.trim().length > 0)

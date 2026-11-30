@@ -24,7 +24,7 @@ function capture(): { lines: string[]; writer: LineWriter } {
 }
 
 function read(p: string): Promise<string> {
-  return fs.readFile(p, 'utf8').catch(() => '');
+  return Bun.file(p).text().catch(() => '');
 }
 
 describe('rotating log file', () => {
@@ -39,14 +39,14 @@ describe('rotating log file', () => {
     }
     writer.close();
 
-    const active = await fs.readFile(filePath, 'utf8');
+    const active = await Bun.file(filePath).text();
     expect(active).toContain('line 19');
     for (let index = 1; index <= 4; index += 1) {
       const text = await read(`${filePath}.${index}`);
       expect(text.length).toBeGreaterThan(0);
     }
     expect(await read(`${filePath}.5`)).toBe('');
-    expect(await rejection(fs.stat(`${filePath}.5`))).toMatchObject({ code: 'ENOENT' });
+    expect(await rejection(Bun.file(`${filePath}.5`).stat())).toMatchObject({ code: 'ENOENT' });
   });
 
   it('redacts a known API key, bearer tokens, and ${VAR} placeholders from the file', async () => {

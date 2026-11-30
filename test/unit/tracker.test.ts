@@ -1,12 +1,6 @@
-import http, { type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'bun:test';
 import { rejection } from '../fixtures/assertions.js';
 import { ItsaplanApiError, TrackerClient, meUser } from '../../src/tracker/client.js';
-
-function listen(server: Server): Promise<number> {
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve((server.address() as AddressInfo).port)));
-}
 
 interface Call {
   url: string;
@@ -159,23 +153,29 @@ describe('TrackerClient', () => {
 describe('TrackerClient redirects', () => {
   it('does not send the API key to a redirect target on another origin', async () => {
     const leaked: Array<string | undefined> = [];
-    const other = http.createServer((req, res) => {
-      leaked.push(req.headers['x-api-key'] as string | undefined);
-      res.end('{}');
+    // Bun.serve listens on creation, so both ports are known up front.
+    const other = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(request) {
+        leaked.push(request.headers.get('x-api-key') ?? undefined);
+        return new Response('{}');
+      },
     });
-    const otherPort = await listen(other);
-    const origin = http.createServer((_req, res) => {
-      res.writeHead(302, { location: `http://127.0.0.1:${otherPort}/steal` });
-      res.end();
+    const origin = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch() {
+        return new Response(null, { status: 302, headers: { location: `http://127.0.0.1:${other.port}/steal` } });
+      },
     });
-    const originPort = await listen(origin);
     try {
-      const client = new TrackerClient({ baseUrl: `http://127.0.0.1:${originPort}`, apiKey: 'sk-planted-key' });
+      const client = new TrackerClient({ baseUrl: `http://127.0.0.1:${origin.port}`, apiKey: 'sk-planted-key' });
       expect(await rejection(client.get('/me'))).toMatchObject({ status: 302 });
       expect(leaked).toEqual([]);
     } finally {
-      origin.close();
-      other.close();
+      await origin.stop();
+      await other.stop();
     }
   });
 });

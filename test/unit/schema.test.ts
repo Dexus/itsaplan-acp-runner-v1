@@ -1,6 +1,5 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'bun:test';
 import { configTemplate, loadConfig, SCHEMA_URL } from '../../src/config/load.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
@@ -17,11 +16,11 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
 });
 
-const SCHEMA_FILE = fileURLToPath(new URL('../../schema/itsaplan-acp.schema.json', import.meta.url));
+const SCHEMA_FILE = path.join(import.meta.dir, '..', '..', 'schema', 'itsaplan-acp.schema.json');
 
 describe('config schema', () => {
   it('ships a valid JSON Schema describing the config', async () => {
-    const schema = JSON.parse(await fs.readFile(SCHEMA_FILE, 'utf8')) as Record<string, unknown>;
+    const schema = (await Bun.file(SCHEMA_FILE).json()) as Record<string, unknown>;
     expect(schema['type']).toBe('object');
     const properties = schema['properties'] as Record<string, unknown>;
     expect(Object.keys(properties)).toEqual(
@@ -52,7 +51,7 @@ describe('config schema', () => {
 
     const dir = await tempDir();
     const configPath = path.join(dir, 'itsaplan-acp.json');
-    await fs.writeFile(configPath, template, 'utf8');
+    await Bun.write(configPath, template);
 
     const config = await loadConfig(configPath, {
       cwd: dir,

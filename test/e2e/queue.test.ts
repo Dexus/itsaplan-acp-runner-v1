@@ -57,7 +57,7 @@ describe('e2e queue intake', () => {
 
     // The agent wrote its result file inside the worktree.
     const resultFile = path.join(run!.workspacePath!, '.itsaplan', 'runs', 'q-work-run_101~1.json');
-    expect(await fs.readFile(resultFile, 'utf8')).toContain('Fake agent completed work');
+    expect(await Bun.file(resultFile).text()).toContain('Fake agent completed work');
 
     // The branch was pushed to the bare remote without force.
     const bareHead = await runGit(remote.bare, ['rev-parse', '--verify', 'refs/heads/itsaplan/APP-1']);
@@ -107,10 +107,9 @@ describe('e2e queue intake', () => {
     expect(server.queueResults.get('1')!['status']).toBe('success');
     expect(server.chatResults.get('1')!['status']).toBe('success');
     expect(
-      await fs.readFile(
+      await Bun.file(
         path.join(harness.ledger.getRun('q-work-1~1')!.workspacePath!, '.itsaplan', 'runs', 'q-work-1~1.json'),
-        'utf8',
-      ),
+      ).text(),
     ).toContain('Fake agent completed work');
   });
 });

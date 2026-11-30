@@ -1,4 +1,3 @@
-import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,7 +23,7 @@ const GIT_IDENTITY = [
   'init.defaultBranch=main',
 ];
 
-function gitEnv(): NodeJS.ProcessEnv {
+function gitEnv(): Record<string, string | undefined> {
   return {
     ...process.env,
     GIT_CONFIG_NOSYSTEM: '1',
@@ -35,21 +34,17 @@ function gitEnv(): NodeJS.ProcessEnv {
   };
 }
 
-export function runGit(cwd: string, args: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      'git',
-      [...GIT_IDENTITY, ...args],
-      { cwd, encoding: 'utf8', env: gitEnv(), maxBuffer: 16 * 1024 * 1024 },
-      (error, stdout, stderr) => {
-        if (error) {
-          reject(new Error(`git ${args.join(' ')} failed: ${stderr || error.message}`));
-          return;
-        }
-        resolve(stdout.trim());
-      },
-    );
+/** Trimmed stdout; rejects on a non-zero exit (and when git cannot start). */
+export async function runGit(cwd: string, args: string[]): Promise<string> {
+  const result = Bun.spawnSync(['git', ...GIT_IDENTITY, ...args], {
+    cwd,
+    env: gitEnv(),
+    maxBuffer: 16 * 1024 * 1024,
   });
+  if (result.exitCode !== 0) {
+    throw new Error(`git ${args.join(' ')} failed: ${result.stderr.toString() || `exit ${result.exitCode}`}`);
+  }
+  return result.stdout.toString().trim();
 }
 
 export async function makeTempDir(prefix = 'itsaplan-test-'): Promise<string> {
@@ -60,7 +55,7 @@ export async function createTempRepo(prefix = 'itsaplan-repo-'): Promise<TempRep
   const repoPath = await makeTempDir(prefix);
   const git = (args: string[]): Promise<string> => runGit(repoPath, args);
   await git(['init', '-b', 'main']);
-  await fs.writeFile(path.join(repoPath, 'README.md'), '# temp repo\n', 'utf8');
+  await Bun.write(path.join(repoPath, 'README.md'), '# temp repo\n');
   await git(['add', '.']);
   await git(['commit', '-m', 'initial']);
 
@@ -70,12 +65,12 @@ export async function createTempRepo(prefix = 'itsaplan-repo-'): Promise<TempRep
     async write(relativePath, content) {
       const target = path.join(repoPath, relativePath);
       await fs.mkdir(path.dirname(target), { recursive: true });
-      await fs.writeFile(target, content, 'utf8');
+      await Bun.write(target, content);
     },
     async commit(relativePath, content, message) {
       const target = path.join(repoPath, relativePath);
       await fs.mkdir(path.dirname(target), { recursive: true });
-      await fs.writeFile(target, content, 'utf8');
+      await Bun.write(target, content);
       await git(['add', relativePath]);
       await git(['commit', '-m', message]);
       return git(['rev-parse', 'HEAD']);
@@ -88,7 +83,7 @@ export async function createTempRepo(prefix = 'itsaplan-repo-'): Promise<TempRep
 
 export async function writeJsonFile(filePath: string, value: unknown): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  await Bun.write(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 export interface TestConfigOptions {

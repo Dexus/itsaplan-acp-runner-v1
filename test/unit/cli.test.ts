@@ -25,7 +25,7 @@ interface Capture {
   stderr(): string;
 }
 
-function capture(cwd: string, env: NodeJS.ProcessEnv = {}): Capture {
+function capture(cwd: string, env: Record<string, string | undefined> = {}): Capture {
   let out = '';
   let err = '';
   const stdout = new Writable({
@@ -79,7 +79,7 @@ describe('CLI', () => {
     const first = capture(dir);
     expect(await main(['init'], first.io)).toBe(0);
     const file = path.join(dir, 'itsaplan-acp.json');
-    const text = await fs.readFile(file, 'utf8');
+    const text = await Bun.file(file).text();
     expect(text).toContain('"instances"');
     expect(text).toContain('itsaplan/{identifier}');
 
@@ -90,6 +90,21 @@ describe('CLI', () => {
     const forced = capture(dir);
     expect(await main(['init', '--force'], forced.io)).toBe(0);
     expect(forced.stdout()).toContain('overwrote');
+  });
+
+  it('init creates the config file with mode 0600', async () => {
+    const dir = await tempDir();
+    const file = path.join(dir, 'itsaplan-acp.json');
+    const mode = async (): Promise<number> => (await Bun.file(file).stat()).mode & 0o777;
+
+    expect(await main(['init'], capture(dir).io)).toBe(0);
+    expect(await mode()).toBe(0o600);
+
+    // An overwritten config is replaced, not rewritten in place: a looser
+    // mode on the old file must not survive `--force`.
+    await fs.chmod(file, 0o644);
+    expect(await main(['init', '--force'], capture(dir).io)).toBe(0);
+    expect(await mode()).toBe(0o600);
   });
 
   it('branch --print-path creates then reuses a worktree', async () => {
@@ -108,7 +123,7 @@ describe('CLI', () => {
     expect(firstCode).toBe(0);
     const firstPath = first.stdout().trim();
     expect(firstPath).toBe(await fs.realpath(path.join(dir, 'worktrees', 'test', 'APP', 'APP-1')));
-    expect((await fs.stat(firstPath)).isDirectory()).toBe(true);
+    expect((await Bun.file(firstPath).stat()).isDirectory()).toBe(true);
     expect(await repo.git(['show-ref', '--verify', 'refs/heads/itsaplan/APP-1'])).toContain('itsaplan/APP-1');
 
     const second = capture(dir);
@@ -262,7 +277,7 @@ describe('CLI', () => {
       chat: { enabled: false },
     };
     const configPath = path.join(dir, 'itsaplan-acp.json');
-    await fs.writeFile(configPath, JSON.stringify(raw), 'utf8');
+    await Bun.write(configPath, JSON.stringify(raw));
     const captureIo = capture(dir);
     const code = await main(['run', '--once', '--config', configPath, '--json'], captureIo.io);
     expect(code).toBe(0);

@@ -1,7 +1,6 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'bun:test';
 import {
   OrcaBackend,
@@ -39,7 +38,7 @@ interface FakeOrca {
   binDir: string;
   stateFile: string;
   /** Environment with the fake `bin` dir prepended to PATH. */
-  env(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
+  env(extra?: Record<string, string | undefined>): Record<string, string | undefined>;
   calls(): Promise<FakeCall[]>;
 }
 
@@ -49,22 +48,22 @@ async function makeTempDir(prefix: string): Promise<string> {
 
 async function writeJson(filePath: string, value: unknown): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
+  await Bun.write(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 /** Install the fake `orca` executable in a temp bin dir. */
-async function setupFakeOrca(baked: NodeJS.ProcessEnv = {}): Promise<FakeOrca> {
+async function setupFakeOrca(baked: Record<string, string | undefined> = {}): Promise<FakeOrca> {
   const dir = await makeTempDir('itsaplan-orca-');
   cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
   const binDir = path.join(dir, 'bin');
   await fs.mkdir(binDir, { recursive: true });
-  const source = fileURLToPath(new URL('./fake-orca.mjs', import.meta.url));
+  const source = path.join(import.meta.dir, 'fake-orca.mjs');
   const binary = path.join(binDir, 'orca');
-  await fs.copyFile(source, binary);
+  await Bun.write(binary, Bun.file(source));
   await fs.chmod(binary, 0o755);
   const logFile = path.join(dir, 'calls.log');
   const stateFile = path.join(dir, 'state.json');
-  const baseEnv: NodeJS.ProcessEnv = {
+  const baseEnv: Record<string, string | undefined> = {
     ...process.env,
     PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
     FAKE_ORCA_LOG: logFile,
@@ -76,10 +75,10 @@ async function setupFakeOrca(baked: NodeJS.ProcessEnv = {}): Promise<FakeOrca> {
     dir,
     binDir,
     stateFile,
-    env: (extra: NodeJS.ProcessEnv = {}) => ({ ...baseEnv, ...extra }),
+    env: (extra: Record<string, string | undefined> = {}) => ({ ...baseEnv, ...extra }),
     calls: async () => {
       try {
-        const text = await fs.readFile(logFile, 'utf8');
+        const text = await Bun.file(logFile).text();
         return text
           .split('\n')
           .filter((line) => line.trim().length > 0)
@@ -108,7 +107,7 @@ function workspaceAt(dir: string): Workspace {
   return { path: dir, branch: 'itsaplan/APP-1', base: 'main', created: false, pushed: false };
 }
 
-function backendOptions(fake: FakeOrca, extra: Partial<OrcaBackendOptions> = {}, fakeEnv: NodeJS.ProcessEnv = {}): OrcaBackendOptions {
+function backendOptions(fake: FakeOrca, extra: Partial<OrcaBackendOptions> = {}, fakeEnv: Record<string, string | undefined> = {}): OrcaBackendOptions {
   return {
     agent: 'claude',
     stateDir: path.join(fake.dir, 'state'),
@@ -602,9 +601,9 @@ describe('OrcaBackend.run', () => {
     expect(taskCreates).toHaveLength(2);
     expect(taskCreates.every((call) => call.argv.includes('--run') && call.argv.includes('run_fake_1'))).toBe(true);
 
-    const registry = JSON.parse(
-      await fs.readFile(path.join(fake.dir, 'state', 'orca', 'runs.json'), 'utf8'),
-    ) as { runs: Record<string, { runId: string }> };
+    const registry = (await Bun.file(path.join(fake.dir, 'state', 'orca', 'runs.json')).json()) as {
+      runs: Record<string, { runId: string }>;
+    };
     expect(registry.runs['test/APP']?.runId).toBe('run_fake_1');
   });
 

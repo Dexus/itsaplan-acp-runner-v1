@@ -217,7 +217,7 @@ describe('loadConfig', () => {
     const dir = await tempDir();
     const file = path.join(dir, 'config.json');
     // The trailing comma sits right after an inline key: the syntax error sits next to the secret.
-    await fs.writeFile(file, '{\n  "apiKey": "sk-live-secret-abc123",\n  ]\n}\n', 'utf8');
+    await Bun.write(file, '{\n  "apiKey": "sk-live-secret-abc123",\n  ]\n}\n');
     const error = await loadConfig(file, { env: {} }).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toBe(`failed to parse config file: ${file}`);

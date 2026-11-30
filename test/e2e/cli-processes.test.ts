@@ -1,6 +1,3 @@
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
-import { pathToFileURL } from 'node:url';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
@@ -18,19 +15,18 @@ import {
 const CLI = path.resolve('src/cli.ts');
 
 interface Child {
-  process: ReturnType<typeof spawn>;
+  process: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
   exited: Promise<number>;
 }
 
-function spawnCliProcess(args: string[], env: NodeJS.ProcessEnv = {}): Child {
-  const child = spawn(process.execPath, [CLI, ...args], {
+function spawnCliProcess(args: string[], env: Record<string, string | undefined> = {}): Child {
+  const child = Bun.spawn([process.execPath, CLI, ...args], {
     env: { ...process.env, ...env },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
   });
-  const exited = new Promise<number>((resolve) => {
-    child.on('exit', (code) => resolve(code ?? -1));
-  });
-  return { process: child, exited };
+  return { process: child, exited: child.exited };
 }
 
 describe('e2e CLI process lifecycle', () => {
@@ -58,32 +54,43 @@ describe('e2e CLI process lifecycle', () => {
 
   it('refuses a second process while a legacy writer is paused before completing lock contents', async () => {
     const dir = await fs.mkdtemp(path.join(remote.root, 'lock-race-'));
-    const lockModule = pathToFileURL(path.resolve('src/workspace/lock.ts')).href;
-    const writer = spawn(process.execPath, ['--input-type=module', '-e', `
-      import { open } from 'node:fs/promises';
-      import { once } from 'node:events';
-      import { StateLock } from ${JSON.stringify(lockModule)};
-      const file = await open(${JSON.stringify(path.join(dir, 'runner.lock'))}, 'wx');
-      process.send('created');
-      await once(process, 'message');
-      await file.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
-      await file.close();
-      const lock = new StateLock(${JSON.stringify(dir)});
-      await lock.acquire();
-      await lock.release();
-      process.disconnect();
-    `], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
-    const exited = once(writer, 'exit');
+    const lockModule = path.resolve('src/workspace/lock.ts');
+    let announce: (message: unknown) => void = () => {};
+    const created = new Promise<unknown>((resolve) => {
+      announce = resolve;
+    });
+    // The legacy writer creates the lock file with an exclusive `wx` open
+    // (node:fs: Bun has no exclusive-create API), then waits for our message.
+    const writer = Bun.spawn({
+      cmd: [process.execPath, '-e', `
+        import { open } from 'node:fs/promises';
+        import { StateLock } from ${JSON.stringify(lockModule)};
+        const file = await open(${JSON.stringify(path.join(dir, 'runner.lock'))}, 'wx');
+        process.send('created');
+        await new Promise((resolve) => process.on('message', resolve));
+        await file.writeFile(JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+        await file.close();
+        const lock = new StateLock(${JSON.stringify(dir)});
+        await lock.acquire();
+        await lock.release();
+        process.disconnect();
+      `],
+      stdin: 'ignore',
+      stdout: 'pipe',
+      stderr: 'pipe',
+      ipc: (message) => announce(message),
+    });
+    const exited = writer.exited;
     try {
-      await once(writer, 'message');
-      const contender = spawn(process.execPath, ['--input-type=module', '-e', `
+      await created;
+      const contender = Bun.spawn([process.execPath, '-e', `
         import { StateLock } from ${JSON.stringify(lockModule)};
         try { await new StateLock(${JSON.stringify(dir)}).acquire(); process.exitCode = 1; }
         catch (error) { if (error.code !== 'locked') throw error; }
       `]);
-      expect((await once(contender, 'exit'))[0]).toBe(0);
+      expect(await contender.exited).toBe(0);
       writer.send('finish');
-      expect((await exited)[0]).toBe(0);
+      expect(await exited).toBe(0);
     } finally {
       if (writer.exitCode === null) writer.kill('SIGKILL');
       await exited;
@@ -113,7 +120,8 @@ describe('e2e CLI process lifecycle', () => {
       );
       expect(running).toBeDefined();
       const worktreePath = running!.workspacePath!;
-      await waitFor(() => fs.stat(worktreePath).then(() => true, () => false), 30_000, 100);
+      // The worktree is a directory and Bun.file(dir).exists() is false: stat it.
+      await waitFor(() => Bun.file(worktreePath).stat().then(() => true, () => false), 30_000, 100);
       // The killed process holds a live issue lease.
       expect(ledger.leases.get('issue:work/APP:1')?.runId).toBe('q-work-run_601~1');
 

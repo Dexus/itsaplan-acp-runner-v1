@@ -1,8 +1,6 @@
-import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { parseConfig } from '../../src/config/load.js';
 import type { InstanceConfig } from '../../src/config/schema.js';
 import { Ledger } from '../../src/ledger/db.js';
@@ -10,15 +8,15 @@ import { Scheduler, type SchedulerSummary } from '../../src/intake/scheduler.js'
 import { silentLogger } from '../../src/util/log.js';
 import { runGit } from '../fixtures/tmp-repo.js';
 
-export const fakeAgentPath = fileURLToPath(new URL('../fixtures/fake-acp-agent.mjs', import.meta.url));
-export const fakeOrcaSource = fileURLToPath(new URL('../orca/fake-orca.mjs', import.meta.url));
+export const fakeAgentPath = path.join(import.meta.dir, '..', 'fixtures', 'fake-acp-agent.mjs');
+export const fakeOrcaSource = path.join(import.meta.dir, '..', 'orca', 'fake-orca.mjs');
 
 /** Copy the fake orca CLI to an executable `orca` binary path for $PATH-free use. */
 export async function materializeFakeOrca(stateDir: string): Promise<string> {
   const binDir = path.join(stateDir, 'bin');
   await fs.mkdir(binDir, { recursive: true });
   const binary = path.join(binDir, 'orca');
-  await fs.copyFile(fakeOrcaSource, binary);
+  await Bun.write(binary, Bun.file(fakeOrcaSource));
   await fs.chmod(binary, 0o755);
   return binary;
 }
@@ -40,7 +38,7 @@ export async function makeRemoteRepo(prefix = 'itsaplan-e2e-remote-'): Promise<R
   await runGit(root, ['init', '--bare', '-b', 'main', bare]);
   // Cloning an empty bare warns but succeeds; seed main and push once.
   await runGit(root, ['clone', bare, clone]);
-  await fs.writeFile(path.join(clone, 'README.md'), '# e2e\n', 'utf8');
+  await Bun.write(path.join(clone, 'README.md'), '# e2e\n');
   await runGit(clone, ['add', '.']);
   await runGit(clone, ['commit', '-m', 'initial']);
   await runGit(clone, ['push', '-u', 'origin', 'main']);
@@ -86,7 +84,7 @@ export interface HarnessOptions {
   agents?: HarnessAgentOptions[];
   concurrency?: number;
   agentPreset?: 'claude' | 'codex';
-  /** ACP agent script run via the Node binary (defaults to the fake agent). */
+  /** ACP agent script run via the Bun binary (defaults to the fake agent). */
   agentScript?: string;
   agentEnv?: Record<string, string>;
   boardIntervalMs?: number;
@@ -111,10 +109,10 @@ export interface Harness {
   buildScheduler(options?: {
     once?: boolean;
     heartbeatIntervalMs?: number;
-    env?: NodeJS.ProcessEnv;
+    env?: Record<string, string | undefined>;
     sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   }): Scheduler;
-  runOnce(options?: { heartbeatIntervalMs?: number; env?: NodeJS.ProcessEnv }): Promise<SchedulerSummary>;
+  runOnce(options?: { heartbeatIntervalMs?: number; env?: Record<string, string | undefined> }): Promise<SchedulerSummary>;
   configPath(dir?: string): Promise<string>;
   cleanup(): Promise<void>;
 }
@@ -155,8 +153,8 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
           : {
               agent: {
                 preset: options.agentPreset ?? 'claude',
-                // The fake agent is a Node script: run it through process.execPath
-                // (the fixture is not committed with the executable bit).
+                // The fake agent is not committed with the executable bit:
+                // run it through process.execPath (the Bun binary).
                 command: process.execPath,
                 args: [options.agentScript ?? fakeAgentPath],
                 model: null,
@@ -233,7 +231,7 @@ export async function buildHarness(options: HarnessOptions): Promise<Harness> {
     },
     async configPath(dir = stateDir) {
       const file = path.join(dir, 'itsaplan-acp.json');
-      await fs.writeFile(file, JSON.stringify(raw, null, 2), 'utf8');
+      await Bun.write(file, JSON.stringify(raw, null, 2));
       return file;
     },
     async cleanup() {
@@ -271,27 +269,19 @@ export async function gitLog(repo: string, ref: string, limit = 20): Promise<str
 /** Spawn the CLI from source (`src/cli.ts`); throws when it exits non-zero. */
 export function spawnCli(
   args: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv; expectFailure?: boolean } = {},
-): Promise<{ stdout: string; stderr: string; code: number | null }> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      process.execPath,
-      [path.resolve('src/cli.ts'), ...args],
-      {
-        cwd: options.cwd ?? process.cwd(),
-        env: { ...process.env, ...(options.env ?? {}) },
-        maxBuffer: 16 * 1024 * 1024,
-      },
-      (error, stdout, stderr) => {
-        if (error && error.code === undefined) {
-          reject(error);
-          return;
-        }
-        const code = typeof error?.code === 'number' ? error.code : 0;
-        resolve({ stdout, stderr, code });
-      },
-    );
+  options: { cwd?: string; env?: Record<string, string | undefined>; expectFailure?: boolean } = {},
+): Promise<{ stdout: string; stderr: string; code: number }> {
+  const proc = Bun.spawn([process.execPath, path.resolve('src/cli.ts'), ...args], {
+    cwd: options.cwd ?? process.cwd(),
+    env: { ...process.env, ...(options.env ?? {}) },
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    maxBuffer: 16 * 1024 * 1024,
   });
+  return Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]).then(
+    ([stdout, stderr, code]) => ({ stdout, stderr, code }),
+  );
 }
 
 /** Wait until `probe` resolves truthy, rejecting after `timeoutMs`. */

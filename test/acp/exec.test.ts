@@ -21,7 +21,7 @@ interface Capture {
   stderr(): string;
 }
 
-function capture(cwd: string, env: NodeJS.ProcessEnv = {}): Capture {
+function capture(cwd: string, env: Record<string, string | undefined> = {}): Capture {
   let out = '';
   let err = '';
   const stdout = new Writable({
@@ -87,7 +87,7 @@ async function setupConfig(agentEnv: Record<string, string>): Promise<TestEnv> {
   };
   const configPath = path.join(stateDir, 'itsaplan-acp.json');
   await fs.mkdir(path.dirname(configPath), { recursive: true });
-  await fs.writeFile(configPath, JSON.stringify(config, null, 2), 'utf8');
+  await Bun.write(configPath, JSON.stringify(config, null, 2));
   cleanups.push(() => repo.cleanup());
   cleanups.push(() => fs.rm(stateDir, { recursive: true, force: true }));
   return { repo, stateDir, worktreeRoot, configPath };
@@ -143,13 +143,13 @@ describe('exec command (E2E with the fake agent)', () => {
     // The workspace was created and the agent edited and committed a file.
     const worktree = run.worktree;
     expect(worktree.startsWith(await fs.realpath(env.worktreeRoot))).toBe(true);
-    const edited = await fs.readFile(path.join(worktree, 'fake-agent.txt'), 'utf8');
+    const edited = await Bun.file(path.join(worktree, 'fake-agent.txt')).text();
     expect(edited).toContain('fake agent output for APP-1');
     expect(run.commits.length).toBe(1);
 
     // The result file exists inside the worktree.
     const resultFile = path.join(worktree, '.itsaplan', 'runs', `${run.id}.json`);
-    expect(JSON.parse(await fs.readFile(resultFile, 'utf8'))).toMatchObject({ status: 'success' });
+    expect(await Bun.file(resultFile).json()).toMatchObject({ status: 'success' });
 
     // The ledger run is persisted with the outcome and the ACP session.
     const ledger = new Ledger(path.join(env.stateDir, 'ledger.db'));
@@ -269,9 +269,9 @@ describe('exec command (E2E with the fake agent)', () => {
     await fs.mkdir(env.worktreeRoot);
     const alias = path.join(env.stateDir, 'worktree-alias');
     await fs.symlink(env.worktreeRoot, alias, 'dir');
-    const config = JSON.parse(await fs.readFile(env.configPath, 'utf8'));
+    const config = await Bun.file(env.configPath).json();
     config.instances[0].workspace.root = alias;
-    await fs.writeFile(env.configPath, JSON.stringify(config));
+    await Bun.write(env.configPath, JSON.stringify(config));
     const branch = capture(env.stateDir);
     expect(await main(['branch', 'APP-1', '--print-path', '--config', env.configPath], branch.io)).toBe(0);
     const real = await fs.realpath(branch.stdout().trim());
@@ -370,11 +370,11 @@ describe('exec issue identity and push', () => {
 
   it('pushes the branch under workspace.push, as the scheduler does', async () => {
     const env = await setupConfig({});
-    const config = JSON.parse(await fs.readFile(env.configPath, 'utf8')) as {
+    const config = (await Bun.file(env.configPath).json()) as {
       instances: Array<{ workspace: { push: string } }>;
     };
     config.instances[0]!.workspace.push = 'always';
-    await fs.writeFile(env.configPath, JSON.stringify(config, null, 2), 'utf8');
+    await Bun.write(env.configPath, JSON.stringify(config, null, 2));
     const push = vi
       .spyOn(WorkspaceManager.prototype, 'push')
       .mockImplementation(async (workspace) => ({ ...workspace, pushed: false }));

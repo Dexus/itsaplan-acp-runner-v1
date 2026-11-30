@@ -4,9 +4,10 @@ import { resolveOnPath, resolvePreset, agentFromOverride, type AcpPreset } from 
 import type { AgentConfig } from '../../src/config/schema.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
 
-async function makeBin(name: string): Promise<{ dir: string; path: string; env: NodeJS.ProcessEnv }> {
+async function makeBin(name: string): Promise<{ dir: string; path: string; env: Record<string, string | undefined> }> {
   const dir = await makeTempDir('itsaplan-path-');
   const file = `${dir}/${name}`;
+  // node:fs: the file must be executable, and Bun.write ignores `mode`.
   await fs.writeFile(file, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   return { dir, path: file, env: { PATH: dir } };
 }

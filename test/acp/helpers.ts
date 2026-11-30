@@ -1,6 +1,4 @@
-import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { RunEvent } from '../../src/backends/types.js';
 import {
   connectAcp,
@@ -12,7 +10,7 @@ import type { RequestPermissionResponse } from '@agentclientprotocol/sdk';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
 
 /** Path to the dependency-free fake ACP agent fixture. */
-export const FAKE_AGENT = fileURLToPath(new URL('../fixtures/fake-acp-agent.mjs', import.meta.url));
+export const FAKE_AGENT = path.join(import.meta.dir, '..', 'fixtures', 'fake-acp-agent.mjs');
 
 /** The fake agent's session ids look like `fake-sess-<n>`. */
 export const FAKE_SESSION_ID = /^fake-sess-\d+$/;
@@ -80,7 +78,7 @@ export async function runFakeAgent(options: FakeRunOptions): Promise<FakeRunResu
 /** Read the request log the fake agent appends to when FAKE_ACP_LOG is set. */
 export async function readRequestLog(file: string): Promise<Array<Record<string, unknown>>> {
   try {
-    const text = await fs.readFile(file, 'utf8');
+    const text = await Bun.file(file).text();
     return text
       .split('\n')
       .filter((line) => line.length > 0)

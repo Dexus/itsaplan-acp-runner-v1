@@ -20,7 +20,7 @@ interface Capture {
   stderr(): string;
 }
 
-function capture(cwd: string, env: NodeJS.ProcessEnv = {}): Capture {
+function capture(cwd: string, env: Record<string, string | undefined> = {}): Capture {
   let out = '';
   let err = '';
   const stdout = new Writable({
@@ -134,12 +134,12 @@ describe('gc', () => {
     const mergedPath = await addWorktree(repo, root, 'itsaplan/APP-1', 'APP-1');
     // unmerged: branch carries an extra commit
     const unmergedPath = await addWorktree(repo, root, 'itsaplan/APP-2', 'APP-2');
-    await fs.writeFile(path.join(unmergedPath, 'extra.txt'), 'work\n');
+    await Bun.write(path.join(unmergedPath, 'extra.txt'), 'work\n');
     await runGit(unmergedPath, ['add', '.']);
     await runGit(unmergedPath, ['commit', '-m', 'APP-2 extra work']);
     // dirty: uncommitted change
     const dirtyPath = await addWorktree(repo, root, 'itsaplan/APP-3', 'APP-3');
-    await fs.writeFile(path.join(dirtyPath, 'dirty.txt'), 'uncommitted\n');
+    await Bun.write(path.join(dirtyPath, 'dirty.txt'), 'uncommitted\n');
 
     const ledger = new Ledger(path.join(stateDir, 'ledger.db'));
     cleanups.push(() => Promise.resolve(ledger.close()));
@@ -187,24 +187,25 @@ describe('gc', () => {
     expect(result['branchesKeptUnmerged']).toBe(1);
 
     // merged worktree gone, its branch deleted
-    expect(await rejection(fs.stat(mergedPath))).toMatchObject({ code: 'ENOENT' });
+    expect(await rejection(Bun.file(mergedPath).stat())).toMatchObject({ code: 'ENOENT' });
     expect(await runGit(repo.path, ['show-ref', '--verify', '--quiet', 'refs/heads/itsaplan/APP-1']).then(
       () => true,
       () => false,
     )).toBe(false);
     // unmerged worktree gone, its branch kept with the commit intact
-    expect(await rejection(fs.stat(unmergedPath))).toMatchObject({ code: 'ENOENT' });
+    expect(await rejection(Bun.file(unmergedPath).stat())).toMatchObject({ code: 'ENOENT' });
     expect(await runGit(repo.path, ['show-ref', '--verify', '--quiet', 'refs/heads/itsaplan/APP-2']).then(
       () => true,
       () => false,
     )).toBe(true);
     expect(await runGit(repo.path, ['rev-list', '--count', 'main..itsaplan/APP-2'])).toBe('1');
     // dirty worktree kept with its content, pointer intact
-    expect(await fs.stat(path.join(dirtyPath, 'dirty.txt')).then(() => true)).toBe(true);
+    expect(await Bun.file(path.join(dirtyPath, 'dirty.txt')).exists()).toBe(true);
     expect(ledger.getIssue(`${REF}:1`)?.worktreePath).toBeNull();
     expect(ledger.getIssue(`${REF}:3`)?.worktreePath).toBe(await fs.realpath(dirtyPath));
-    // outside-root worktree untouched
-    expect(await fs.stat(outsidePath).then(() => true)).toBe(true);
+    // outside-root worktree untouched. A directory: Bun.file(dir).exists() is
+    // false on Bun 1.4.5, so stat it instead.
+    expect(await Bun.file(outsidePath).stat().then(() => true)).toBe(true);
     expect(ledger.getIssue(`${REF}:4`)?.worktreePath).toBe(await fs.realpath(outsidePath));
 
     // the JSON result carries the dirty diff and the kept-branch detail
@@ -266,8 +267,9 @@ describe('gc', () => {
     // Both leased worktrees are skipped: kept on disk, pointers intact.
     expect(result['leasedWorktrees']).toBe(2);
     expect(result['removedWorktrees']).toBe(0);
-    expect(await fs.stat(leasedPath).then(() => true)).toBe(true);
-    expect(await fs.stat(worktreeLeasedPath).then(() => true)).toBe(true);
+    // Worktrees are directories: Bun.file(dir).exists() is false on Bun 1.4.5, so stat them.
+    expect(await Bun.file(leasedPath).stat().then(() => true)).toBe(true);
+    expect(await Bun.file(worktreeLeasedPath).stat().then(() => true)).toBe(true);
     expect(ledger.getIssue(`${REF}:1`)?.worktreePath).toBe(leasedPath);
     expect(ledger.getIssue(`${REF}:2`)?.worktreePath).toBe(worktreeAlias);
     // The branches survive too.
@@ -286,8 +288,8 @@ describe('gc', () => {
     await main(['gc', '--force', '--config', configPath, '--json'], second.io);
     const secondResult = (JSON.parse(second.stdout()) as { result: Record<string, number> }).result!;
     expect(secondResult['removedWorktrees']).toBe(2);
-    expect(await rejection(fs.stat(leasedPath))).toMatchObject({ code: 'ENOENT' });
-    expect(await rejection(fs.stat(worktreeLeasedPath))).toMatchObject({ code: 'ENOENT' });
+    expect(await rejection(Bun.file(leasedPath).stat())).toMatchObject({ code: 'ENOENT' });
+    expect(await rejection(Bun.file(worktreeLeasedPath).stat())).toMatchObject({ code: 'ENOENT' });
   });
 
   it('--force refuses to remove a worktree with gitignored files and prints them', async () => {
@@ -301,7 +303,7 @@ describe('gc', () => {
     const configPath = await writeTestConfig(base, { stateDir, worktreeRoot: root, repo: repo.path });
 
     const ignoredPath = await addWorktree(repo, root, 'itsaplan/APP-1', 'APP-1');
-    await fs.writeFile(path.join(ignoredPath, 'ignored.txt'), 'precious local state\n');
+    await Bun.write(path.join(ignoredPath, 'ignored.txt'), 'precious local state\n');
 
     const ledger = new Ledger(path.join(stateDir, 'ledger.db'));
     cleanups.push(() => Promise.resolve(ledger.close()));
@@ -321,7 +323,7 @@ describe('gc', () => {
     // `git worktree remove` would delete ignored.txt; gc refuses.
     expect(result['ignoredWorktrees']).toBe(1);
     expect(result['removedWorktrees']).toBe(0);
-    expect(await fs.readFile(path.join(ignoredPath, 'ignored.txt'), 'utf8')).toContain('precious local state');
+    expect(await Bun.file(path.join(ignoredPath, 'ignored.txt')).text()).toContain('precious local state');
     expect(ledger.getIssue(`${REF}:1`)?.worktreePath).toBe(await fs.realpath(ignoredPath));
     expect(result['ignoredDetails']).toEqual(
       expect.arrayContaining([expect.stringContaining('ignored files kept'), expect.stringContaining('ignored.txt')]),

@@ -1,11 +1,10 @@
 import { vi } from 'bun:test';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import type { ServerResponse } from 'node:http';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { Scheduler } from '../../src/intake/scheduler.js';
 import { WorkspaceManager } from '../../src/workspace/worktree.js';
-import { FakeItsaplanServer, type BoardIssueSpec, type RecordedRequest } from './server.js';
+import { FakeItsaplanServer, type BoardIssueSpec, type FakeResponse, type RecordedRequest } from './server.js';
 import { isProcessAlive } from '../../src/workspace/lock.js';
 import * as git from '../../src/workspace/git.js';
 import { buildHarness, makeRemoteRepo, waitFor, type Harness, type RemoteRepo } from './harness.js';
@@ -45,14 +44,15 @@ describe('e2e shutdown semantics', () => {
 
   it('aborts a stalled worklog and drains every lease before returning', async () => {
     harness = await buildHarness({ remote, serverUrl: server.baseUrl, enable: { queue: true } });
-    const router = server as unknown as { route(path: string, request: RecordedRequest, response: ServerResponse): Promise<void> };
+    const router = server as unknown as { route(path: string, request: RecordedRequest, response: FakeResponse): Promise<void> };
     const route = router.route.bind(server);
-    let worklog: ServerResponse | undefined;
+    let worklog: FakeResponse | undefined;
     let closed = false;
     vi.spyOn(router, 'route').mockImplementation(async (url, request, response) => {
       if (url.endsWith('/worklogs')) {
         worklog = response;
-        response.on('close', () => { closed = true; });
+        // The client goes away (its claim signal is aborted) before any answer.
+        request.signal.addEventListener('abort', () => { closed = true; });
         return;
       }
       await route(url, request, response);
@@ -60,7 +60,7 @@ describe('e2e shutdown semantics', () => {
     server.enqueueRun({ id: 'stalled-worklog', issueId: 81, issueIdentifier: 'APP-81' });
     const scheduler = harness.buildScheduler({ once: false });
     const done = scheduler.run();
-    let deadline: NodeJS.Timeout | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
       await waitFor(() => worklog !== undefined);
       expect(harness.ledger.leases.list()).toHaveLength(2);
@@ -89,9 +89,9 @@ describe('e2e shutdown semantics', () => {
     server.enqueueRun({ id: 'stalled-git', issueId: 82, issueIdentifier: 'APP-82' });
     const scheduler = harness.buildScheduler({ once: false });
     const done = scheduler.run();
-    let deadline: NodeJS.Timeout | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
-      const pid = await waitFor(() => fs.readFile(pidFile, 'utf8').then(Number, () => null));
+      const pid = await waitFor(() => Bun.file(pidFile).text().then(Number, () => null));
       expect(isProcessAlive(pid!)).toBe(true);
       scheduler.stop();
       await Promise.race([done, new Promise((_, reject) => {
@@ -101,7 +101,7 @@ describe('e2e shutdown semantics', () => {
       await waitFor(() => !isProcessAlive(pid!));
     } finally {
       clearTimeout(deadline);
-      await fs.unlink(hook);
+      if (await Bun.file(hook).exists()) await Bun.file(hook).delete();
       scheduler.stop();
       await done;
     }
@@ -149,7 +149,7 @@ describe('e2e shutdown semantics', () => {
     server.enqueueRun({ id: 'stalled-commits', issueId: 84, issueIdentifier: 'APP-84' });
     const scheduler = harness.buildScheduler({ once: false });
     const done = scheduler.run();
-    let deadline: NodeJS.Timeout | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
       await waitFor(() => reading);
       scheduler.stop();

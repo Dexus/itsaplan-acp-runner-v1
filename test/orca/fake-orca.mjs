@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 /**
  * Fake `orca` CLI for tests. Records every invocation (argv + stdin) to
  * $FAKE_ORCA_LOG as JSON lines and keeps state in $FAKE_ORCA_STATE.
@@ -11,7 +11,8 @@
  *   FAKE_ORCA_TRANSCRIPT  JSON array of transcript lines for worker-read
  *   FAKE_ORCA_ROOT        base directory for created worktrees
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+// node:fs only for mkdirSync and appendFileSync (Bun has no append API).
+import { appendFileSync, mkdirSync } from 'node:fs';
 
 const argv = process.argv.slice(2);
 const logFile = process.env.FAKE_ORCA_LOG;
@@ -28,22 +29,11 @@ function flagValue(name) {
   return argv[index + 1];
 }
 
-function readStdin() {
-  return new Promise((resolve) => {
-    let data = '';
-    process.stdin.setEncoding('utf8');
-    process.stdin.on('data', (chunk) => {
-      data += chunk;
-    });
-    process.stdin.on('end', () => resolve(data));
-    process.stdin.on('error', () => resolve(data));
-  });
-}
-
 let state = {};
-if (stateFile && existsSync(stateFile)) {
+// A missing or unparsable state file starts from an empty state.
+if (stateFile) {
   try {
-    state = JSON.parse(readFileSync(stateFile, 'utf8'));
+    state = JSON.parse(await Bun.file(stateFile).text());
   } catch {
     state = {};
   }
@@ -55,8 +45,8 @@ state.runSeq ??= 0;
 state.taskSeq ??= 0;
 state.dispatchSeq ??= 0;
 
-function saveState() {
-  if (stateFile) writeFileSync(stateFile, JSON.stringify(state));
+async function saveState() {
+  if (stateFile) await Bun.write(stateFile, JSON.stringify(state));
 }
 
 function emit(value, exitCode = 0) {
@@ -68,7 +58,7 @@ function emitError(code, message, exitCode = 1) {
   emit({ ok: false, error: { code, message } }, exitCode);
 }
 
-const stdin = await readStdin();
+const stdin = await Bun.stdin.text();
 if (logFile) appendFileSync(logFile, `${JSON.stringify({ argv, stdin })}\n`);
 
 try {
@@ -251,5 +241,5 @@ try {
     emitError('unimplemented_command', `fake orca cannot handle: ${argv.join(' ')}`);
   }
 } finally {
-  saveState();
+  await saveState();
 }

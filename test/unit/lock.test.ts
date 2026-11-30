@@ -21,7 +21,7 @@ async function stateDir(): Promise<string> {
 describe('StateLock', () => {
   it('explains how to recover an unreadable lock', async () => {
     const lock = new StateLock(await stateDir());
-    await fs.writeFile(lock.path, '');
+    await Bun.write(lock.path, '');
     expect(await thrown(lock.acquire())).toThrow(
       `runner lock at ${lock.path} is unreadable; if no runner is active, delete the file and start again`,
     );
@@ -30,17 +30,17 @@ describe('StateLock', () => {
   it.each(['', '{"pid":', 'null'])('does not reclaim an unreadable lock (%j), even when old', async (contents) => {
     const dir = await stateDir();
     const file = path.join(dir, 'runner.lock');
-    await fs.writeFile(file, contents);
+    await Bun.write(file, contents);
     await fs.utimes(file, new Date(0), new Date(0));
     expect(await rejection(new StateLock(dir).acquire())).toBeInstanceOf(LockError);
-    expect(await fs.readFile(file, 'utf8')).toBe(contents);
+    expect(await Bun.file(file).text()).toBe(contents);
   });
 
   it('publishes complete contents with an exclusive hard link and removes the temporary file', async () => {
     const dir = await stateDir();
     const link = fs.link.bind(fs);
     const publish = vi.spyOn(fs, 'link').mockImplementation(async (from, to) => {
-      expect(JSON.parse(await fs.readFile(from, 'utf8')).pid).toBe(process.pid);
+      expect(JSON.parse(await Bun.file(from as string).text()).pid).toBe(process.pid);
       await link(from, to);
     });
     const lock = new StateLock(dir);
@@ -78,10 +78,9 @@ describe('StateLock', () => {
     const dir = await stateDir();
     const file = path.join(dir, 'runner.lock');
     await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(
+    await Bun.write(
       file,
       `${JSON.stringify({ pid: process.ppid, startedAt: new Date().toISOString(), host: 'test', version: 1 })}\n`,
-      'utf8',
     );
     const lock = new StateLock(dir);
     const acquisition = lock.acquire();
@@ -93,10 +92,9 @@ describe('StateLock', () => {
     const dir = await stateDir();
     const file = path.join(dir, 'runner.lock');
     await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(
+    await Bun.write(
       file,
       `${JSON.stringify({ pid: 2_147_483_647, startedAt: new Date().toISOString(), host: 'gone', version: 1 })}\n`,
-      'utf8',
     );
     const lock = new StateLock(dir);
     const info = await lock.acquire();
@@ -108,10 +106,9 @@ describe('StateLock', () => {
     const dir = await stateDir();
     const file = path.join(dir, 'runner.lock');
     await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(
+    await Bun.write(
       file,
       `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), host: 'test', version: 1 })}\n`,
-      'utf8',
     );
     const old = new Date(Date.now() - 10_000);
     await fs.utimes(file, old, old);
@@ -126,7 +123,7 @@ describe('StateLock', () => {
     const file = path.join(dir, 'runner.lock');
     await fs.mkdir(dir, { recursive: true });
     // A live process that is not us holds the lock; age alone must not steal.
-    await fs.writeFile(
+    await Bun.write(
       file,
       `${JSON.stringify({
         pid: process.ppid,
@@ -134,7 +131,6 @@ describe('StateLock', () => {
         host: process.env.HOSTNAME ?? 'localhost',
         version: 1,
       })}\n`,
-      'utf8',
     );
     const old = new Date(Date.now() - 60_000);
     await fs.utimes(file, old, old);
@@ -147,7 +143,7 @@ describe('StateLock', () => {
     const dir = await stateDir();
     const file = path.join(dir, 'runner.lock');
     await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(
+    await Bun.write(
       file,
       `${JSON.stringify({
         pid: 2_147_483_647,
@@ -155,7 +151,6 @@ describe('StateLock', () => {
         host: process.env.HOSTNAME ?? 'localhost',
         version: 1,
       })}\n`,
-      'utf8',
     );
     const old = new Date(Date.now() - 60_000);
     await fs.utimes(file, old, old);

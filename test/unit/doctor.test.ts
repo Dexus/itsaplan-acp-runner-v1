@@ -22,7 +22,7 @@ interface Capture {
   stderr(): string;
 }
 
-function capture(cwd: string, env: NodeJS.ProcessEnv = {}): Capture {
+function capture(cwd: string, env: Record<string, string | undefined> = {}): Capture {
   let out = '';
   let err = '';
   const stdout = new Writable({
@@ -124,7 +124,7 @@ describe('doctor hardening checks', () => {
       url: server.url,
       apiKey: server.apiKey,
     });
-    const raw = JSON.parse(await fs.readFile(configPath, 'utf8')) as Record<string, unknown>;
+    const raw = (await Bun.file(configPath).json()) as Record<string, unknown>;
     const instance = (raw['instances'] as Array<Record<string, unknown>>)[0]!;
     instance['machine'] = 'local-box';
     (instance['intake'] as Record<string, unknown>) = {
@@ -132,7 +132,7 @@ describe('doctor hardening checks', () => {
       board: { enabled: true, columns: ['Todo'], labels: [], intervalMs: 30000 },
       chat: { enabled: false },
     };
-    await fs.writeFile(configPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+    await Bun.write(configPath, `${JSON.stringify(raw, null, 2)}\n`);
 
     const envelope = await runDoctor(configPath);
     const boardCheck = checksOf(envelope).find((check) => check.name === 'board-machines:test');
@@ -168,7 +168,7 @@ describe('doctor hardening checks', () => {
       url: cleanServer.url,
       apiKey: cleanServer.apiKey,
     });
-    const cleanRaw = JSON.parse(await fs.readFile(cleanConfig, 'utf8')) as Record<string, unknown>;
+    const cleanRaw = (await Bun.file(cleanConfig).json()) as Record<string, unknown>;
     const cleanInstance = (cleanRaw['instances'] as Array<Record<string, unknown>>)[0]!;
     cleanInstance['machine'] = 'local-box';
     (cleanInstance['intake'] as Record<string, unknown>) = {
@@ -176,7 +176,7 @@ describe('doctor hardening checks', () => {
       board: { enabled: true, columns: ['Todo'], labels: [], intervalMs: 30000 },
       chat: { enabled: false },
     };
-    await fs.writeFile(cleanConfig, `${JSON.stringify(cleanRaw, null, 2)}\n`, 'utf8');
+    await Bun.write(cleanConfig, `${JSON.stringify(cleanRaw, null, 2)}\n`);
     const cleanEnvelope = await runDoctor(cleanConfig);
     const cleanCheck = checksOf(cleanEnvelope).find((check) => check.name === 'board-machines:test');
     expect(cleanCheck?.status).toBe('pass');
@@ -199,14 +199,14 @@ describe('doctor hardening checks', () => {
         url: server.url,
         apiKey: server.apiKey,
       });
-      const raw = JSON.parse(await fs.readFile(configPath, 'utf8')) as Record<string, unknown>;
+      const raw = (await Bun.file(configPath).json()) as Record<string, unknown>;
       const instance = (raw['instances'] as Array<Record<string, unknown>>)[0]!;
       (instance['intake'] as Record<string, unknown>) = {
         queue: { enabled: false, concurrency: 1 },
         board: { enabled: true, columns, labels: [], intervalMs: 30000 },
         chat: { enabled: false },
       };
-      await fs.writeFile(configPath, `${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+      await Bun.write(configPath, `${JSON.stringify(raw, null, 2)}\n`);
       return configPath;
     }
 

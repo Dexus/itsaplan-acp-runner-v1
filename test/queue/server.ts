@@ -1,9 +1,5 @@
-import http from 'node:http';
-import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Socket } from 'node:net';
-
 /**
- * Local `node:http` fake It's a Plan queue server. Tests script each route
+ * Local `Bun.serve` fake It's a Plan queue server. Tests script each route
  * with `on(path, handler)` and inspect `requests` afterwards. Not a shared
  * fixture: this helper lives inside `test/queue/` and is only used there.
  */
@@ -12,15 +8,32 @@ export interface RecordedRequest {
   method: string;
   url: string;
   path: string;
-  headers: IncomingMessage['headers'];
+  /** Lowercased header names, as `request.headers['x-api-key']`. */
+  headers: Record<string, string>;
   body: string;
   json(): unknown;
+  /** Aborts when the client goes away before the answer was sent. */
+  signal: AbortSignal;
 }
 
-export type RequestHandler = (request: RecordedRequest, response: ServerResponse) => void | Promise<void>;
+/**
+ * The answer a handler writes (`respondJson`, or `setHeader` and `end`).
+ * Bun.serve sends it as one Response once `end()` is called.
+ */
+export interface FakeResponse {
+  statusCode: number;
+  /** True once `end()` was called. */
+  readonly writableEnded: boolean;
+  setHeader(name: string, value: string): void;
+  end(body?: string): void;
+  /** `close`: the client went away, or the answer was ended. */
+  on(event: 'close', listener: () => void): void;
+}
+
+export type RequestHandler = (request: RecordedRequest, response: FakeResponse) => void | Promise<void>;
 
 export function respondJson(
-  response: ServerResponse,
+  response: FakeResponse,
   status: number,
   body: unknown,
   headers: Record<string, string> = {},
@@ -35,22 +48,59 @@ export function respondJson(
   response.end(JSON.stringify(body));
 }
 
+/** Collects one answer; `done` settles when it is ended or the client leaves. */
+class ResponseSink implements FakeResponse {
+  statusCode = 200;
+  writableEnded = false;
+  private readonly headers = new Headers();
+  private body = '';
+  private readonly closeListeners: Array<() => void> = [];
+  private send: (response: Response) => void = () => {};
+  /** What the `fetch` handler returns. */
+  readonly done: Promise<Response>;
+
+  constructor(signal: AbortSignal) {
+    this.done = new Promise((resolve) => {
+      this.send = resolve;
+    });
+    signal.addEventListener('abort', () => this.close(), { once: true });
+  }
+
+  setHeader(name: string, value: string): void {
+    this.headers.set(name, value);
+  }
+
+  end(body = ''): void {
+    this.body = body;
+    this.writableEnded = true;
+    this.close();
+  }
+
+  on(_event: 'close', listener: () => void): void {
+    this.closeListeners.push(listener);
+  }
+
+  private close(): void {
+    for (const listener of this.closeListeners.splice(0)) listener();
+    this.send(new Response(this.body === '' ? null : this.body, { status: this.statusCode, headers: this.headers }));
+  }
+}
+
 export class FakeQueueServer {
   private readonly handlers = new Map<string, RequestHandler>();
-  private readonly sockets = new Set<Socket>();
-  private readonly server: http.Server;
+  private readonly server: Bun.Server<undefined>;
   readonly requests: RecordedRequest[] = [];
   baseUrl = '';
 
   constructor() {
-    this.server = http.createServer((request, response) => {
-      void this.dispatch(request, response);
-    });
-    this.server.on('connection', (socket) => {
-      this.sockets.add(socket);
-      socket.on('close', () => {
-        this.sockets.delete(socket);
-      });
+    this.server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch: (request) => {
+        const response = new ResponseSink(request.signal);
+        void this.dispatch(request, response);
+        return response.done;
+      },
     });
   }
 
@@ -69,39 +119,24 @@ export class FakeQueueServer {
   }
 
   async start(): Promise<void> {
-    await new Promise<void>((resolve, reject) => {
-      this.server.once('error', reject);
-      this.server.listen(0, '127.0.0.1', () => {
-        resolve();
-      });
-    });
-    const address = this.server.address();
-    if (address === null || typeof address === 'string') throw new Error('expected a TCP address');
-    this.baseUrl = `http://127.0.0.1:${address.port}`;
+    this.baseUrl = `http://127.0.0.1:${this.server.port}`;
   }
 
   async stop(): Promise<void> {
-    for (const socket of this.sockets) socket.destroy();
-    await new Promise<void>((resolve, reject) => {
-      this.server.close((error) => {
-        if (error) reject(error);
-        else resolve();
-      });
-    });
+    await this.server.stop();
   }
 
-  private async dispatch(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    const chunks: Buffer[] = [];
-    for await (const chunk of request) chunks.push(chunk as Buffer);
-    const body = Buffer.concat(chunks).toString('utf8');
-    const url = request.url ?? '/';
-    const path = url.split('?')[0] ?? '/';
+  private async dispatch(request: Request, response: ResponseSink): Promise<void> {
+    const body = await request.text();
+    const url = new URL(request.url);
+    const path = url.pathname;
     const record: RecordedRequest = {
-      method: request.method ?? '',
-      url,
+      method: request.method,
+      url: `${path}${url.search}`,
       path,
-      headers: request.headers,
+      headers: Object.fromEntries(request.headers),
       body,
+      signal: request.signal,
       json: () => (body.trim() === '' ? undefined : (JSON.parse(body) as unknown)),
     };
     this.requests.push(record);
@@ -113,10 +148,8 @@ export class FakeQueueServer {
     try {
       await handler(record, response);
     } catch (error) {
-      if (!response.headersSent) {
+      if (!response.writableEnded) {
         respondJson(response, 500, { error: String(error) });
-      } else {
-        response.destroy();
       }
     }
   }

@@ -1,8 +1,5 @@
-import http from 'node:http';
-import type { AddressInfo } from 'node:net';
-
 /**
- * Local fake It's a Plan server (node:http) for board intake and reporting
+ * Local fake It's a Plan server (Bun.serve) for board intake and reporting
  * tests. No shared fixture: this server lives in test/board and only serves
  * the routes the board modules use.
  */
@@ -43,7 +40,8 @@ export interface RecordedRequest {
   /** Full request URL, including the query string. */
   url: string;
   body?: unknown;
-  headers: http.IncomingHttpHeaders;
+  /** Lowercased header names, as `request.headers['x-api-key']`. */
+  headers: Record<string, string>;
 }
 
 export interface FakeItsaplanServer {
@@ -84,7 +82,7 @@ function tryJson(text: string): unknown {
   }
 }
 
-export function startFakeServer(options: FakeServerOptions): Promise<FakeItsaplanServer> {
+export async function startFakeServer(options: FakeServerOptions): Promise<FakeItsaplanServer> {
   const project = options.project ?? 'APP';
   const apiKey = options.apiKey ?? 'test-board-key';
   const issues: FakeIssue[] = [...(options.issues ?? [])];
@@ -95,59 +93,52 @@ export function startFakeServer(options: FakeServerOptions): Promise<FakeItsapla
   const boardBehavior = options.boardBehavior ?? 'ok';
   let nextCommentId = 1;
 
-  const server = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => chunks.push(chunk));
-    req.on('end', () => {
-      const text = Buffer.concat(chunks).toString('utf8');
+  const server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(req) {
+      const text = await req.text();
       const body = text.length > 0 ? tryJson(text) : undefined;
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const url = new URL(req.url);
+      const headers = Object.fromEntries(req.headers);
       requests.push({
-        method: req.method ?? 'GET',
+        method: req.method,
         path: url.pathname,
-        url: req.url ?? '/',
+        url: `${url.pathname}${url.search}`,
         body,
-        headers: req.headers,
+        headers,
       });
 
-      const respond = (status: number, payload: unknown): void => {
-        res.writeHead(status, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(payload));
-      };
+      const respond = (status: number, payload: unknown): Response =>
+        new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
 
-      if (req.headers['x-api-key'] !== apiKey) {
-        respond(401, { error: 'invalid api key' });
-        return;
+      if (headers['x-api-key'] !== apiKey) {
+        return respond(401, { error: 'invalid api key' });
       }
 
       if (req.method === 'GET' && url.pathname === `/projects/${project}`) {
-        respond(200, {
+        return respond(200, {
           id: 1,
           key: project,
           name: `Project ${project}`,
           columns: options.columns,
           labels: options.labels ?? [],
         });
-        return;
       }
 
       if (req.method === 'GET' && url.pathname === `/projects/${project}/issues/board`) {
         if (boardBehavior === 'fail') {
-          respond(500, { code: 'internal', message: 'board exploded' });
-          return;
+          return respond(500, { code: 'internal', message: 'board exploded' });
         }
         if (boardBehavior === 'malformed') {
-          respond(200, { columns: [] });
-          return;
+          return respond(200, { columns: [] });
         }
-        respond(200, { issues });
-        return;
+        return respond(200, { issues });
       }
 
       if (req.method === 'GET' && url.pathname === `/projects/${project}/issues`) {
         const limit = Number(url.searchParams.get('limit') ?? '0');
-        respond(200, { issues: limit > 0 ? listIssues.slice(0, limit) : listIssues });
-        return;
+        return respond(200, { issues: limit > 0 ? listIssues.slice(0, limit) : listIssues });
       }
 
       const issueMatch = url.pathname.match(/^\/issues\/(\d+)(\/comments)?$/);
@@ -157,8 +148,7 @@ export function startFakeServer(options: FakeServerOptions): Promise<FakeItsapla
         const issue = issues.find((candidate) => candidate.id === issueId);
 
         if (wantsComments && req.method === 'GET') {
-          respond(200, { comments: comments.get(issueId) ?? [] });
-          return;
+          return respond(200, { comments: comments.get(issueId) ?? [] });
         }
         if (wantsComments && req.method === 'POST') {
           const bodyText = isRecordBody(body) && typeof body.body === 'string' ? body.body : '';
@@ -170,58 +160,44 @@ export function startFakeServer(options: FakeServerOptions): Promise<FakeItsapla
             comments.set(issueId, list);
           }
           list.push(comment);
-          respond(201, comment);
-          return;
+          return respond(201, comment);
         }
         if (!wantsComments && req.method === 'GET') {
           if (issue === undefined) {
-            respond(404, { code: 'not_found', message: 'no such issue' });
-            return;
+            return respond(404, { code: 'not_found', message: 'no such issue' });
           }
-          respond(200, issue);
-          return;
+          return respond(200, issue);
         }
         if (!wantsComments && req.method === 'PATCH') {
           if (issue === undefined) {
-            respond(404, { code: 'not_found', message: 'no such issue' });
-            return;
+            return respond(404, { code: 'not_found', message: 'no such issue' });
           }
           patches.push({ issueId, body });
           if (isRecordBody(body) && body.columnId !== undefined) {
             issue.columnId = body.columnId as FakeIssue['columnId'];
           }
-          respond(200, issue);
-          return;
+          return respond(200, issue);
         }
       }
 
-      respond(404, { code: 'not_found', message: `no route ${req.method} ${url.pathname}` });
-    });
+      return respond(404, { code: 'not_found', message: `no route ${req.method} ${url.pathname}` });
+    },
   });
 
-  return new Promise<FakeItsaplanServer>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address() as AddressInfo;
-      resolve({
-        url: `http://127.0.0.1:${address.port}`,
-        apiKey,
-        requests,
-        issues,
-        patches,
-        comments,
-        commentBodies(issueId: number): string[] {
-          return (comments.get(issueId) ?? []).map((comment) => comment.body);
-        },
-        stop(): Promise<void> {
-          server.closeAllConnections();
-          return new Promise<void>((done) => {
-            server.close(() => done());
-          });
-        },
-      });
-    });
-  });
+  return {
+    url: `http://127.0.0.1:${server.port}`,
+    apiKey,
+    requests,
+    issues,
+    patches,
+    comments,
+    commentBodies(issueId: number): string[] {
+      return (comments.get(issueId) ?? []).map((comment) => comment.body);
+    },
+    stop(): Promise<void> {
+      return server.stop();
+    },
+  };
 }
 
 function isRecordBody(value: unknown): value is Record<string, unknown> {
