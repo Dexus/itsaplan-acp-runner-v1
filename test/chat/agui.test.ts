@@ -315,6 +315,114 @@ describe('AgUiStream', () => {
     expect(argsOf(allEvents(script))).toEqual(['{"token":"[R]"}']);
   });
 
+  describe('a call whose arguments are still coming', () => {
+    const call = (id: string, rawInput: unknown, title = 'Terminal'): RunEvent =>
+      ({ type: 'tool_call', toolCallId: id, title, status: 'pending', data: { rawInput }, at: 1 });
+    const grow = (id: string, rawInput: unknown, extra: { status?: string; title?: string } = {}): RunEvent =>
+      ({ type: 'tool_result', toolCallId: id, ...extra, data: { rawInput }, at: 1 });
+    /** Name and arguments of each call, in the order sent. */
+    const calls = (script: SendScript) =>
+      allEvents(script).flatMap((event) =>
+        event.type === 'TOOL_CALL_START' ? [event.toolCallName] : event.type === 'TOOL_CALL_ARGS' ? [event.delta] : [],
+      );
+
+    it('Claude: is sent with the whole of them, not the first piece', async () => {
+      const { stream, script } = makeStream();
+      stream.push(call('t', {}));
+      stream.push(grow('t', { command: 'ls' }));
+      stream.push(grow('t', { command: 'ls -la /tmp' }, { title: 'ls -la /tmp' }));
+      stream.push({ type: 'tool_result', toolCallId: 't', data: { _meta: { claudeCode: {} } }, at: 1 });
+      await stream.flush();
+      expect(calls(script)).toEqual([]);
+      stream.push({ type: 'tool_result', toolCallId: 't', status: 'completed', data: { rawOutput: 'files' }, at: 1 });
+      await stream.flush();
+      expect(calls(script)).toEqual(['ls -la /tmp', '{"command":"ls -la /tmp"}']);
+      expect(eventTypes(allEvents(script)).slice(-4)).toEqual(['TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT']);
+      expect(resultsOf(allEvents(script)).map((event) => event.content)).toEqual(['files']);
+    });
+
+    it('OpenCode: is sent when it runs, two at once without mixing them up', async () => {
+      const { stream, script } = makeStream();
+      stream.push(call('a', { cwd: '/w' }, 'shell'));
+      stream.push(call('b', {}, 'read'));
+      stream.push(grow('a', { command: 'git status', workdir: '/w' }, { status: 'in_progress', title: 'git status' }));
+      stream.push(grow('b', { path: 'README.md' }, { status: 'in_progress' }));
+      await stream.flush();
+      expect(calls(script)).toEqual(['git status', '{"command":"git status","workdir":"/w"}', 'read', '{"path":"README.md"}']);
+    });
+
+    it.each(['completed', 'failed'])('is sent before its own result when it %s at once', async (status) => {
+      const { stream, script } = makeStream();
+      stream.push(call('t', { command: 'ls' }));
+      stream.push({ type: 'tool_result', toolCallId: 't', status, data: { rawOutput: 'out' }, at: 1 });
+      await stream.flush();
+      expect(eventTypes(allEvents(script)).slice(-4)).toEqual(['TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END', 'TOOL_CALL_RESULT']);
+    });
+
+    it.each<[string, RunEvent]>([
+      ['the call again, without input', { type: 'tool_call', toolCallId: 't', status: 'in_progress', at: 1 }],
+      ['an end with null', grow('t', null, { status: 'completed' })],
+      ['an end with an empty input', grow('t', {}, { status: 'completed' })],
+      ['a step with an empty input', grow('t', {})],
+    ])('keeps the arguments it has: %s', async (_name, event) => {
+      const { stream, script } = makeStream();
+      stream.push(call('t', { command: 'ls' }, 'ls'));
+      stream.push(event);
+      stream.finish('success');
+      await stream.flush();
+      expect(calls(script)).toEqual(['ls', '{"command":"ls"}']);
+    });
+
+    it('waits on when the usage is only a rate limit, which can come at any time', async () => {
+      const { stream, script } = makeStream();
+      stream.push(call('t', { file_path: '/a' }, 'Write'));
+      stream.push({ type: 'usage', data: { used: 1, _meta: { '_claude/rateLimit': { status: 'allowed' } } }, at: 1 });
+      stream.push(grow('t', { file_path: '/a', content: 'b' }, { status: 'completed' }));
+      await stream.flush();
+      expect(calls(script)).toEqual(['Write', '{"file_path":"/a","content":"b"}']);
+    });
+
+    it('Codex: is sent at once, it comes complete', async () => {
+      const { stream, script } = makeStream();
+      stream.push({ type: 'tool_call', toolCallId: 't', title: 'ls', status: 'in_progress', data: { rawInput: { command: 'ls' } }, at: 1 });
+      await stream.flush();
+      expect(calls(script)).toEqual(['ls', '{"command":"ls"}']);
+    });
+
+    it('Claude: is sent while it runs, when usage says that the model has written it all', async () => {
+      const { stream, script } = makeStream();
+      stream.push(call('t', {}));
+      stream.push(grow('t', { command: 'sleep' }));
+      // As long as it takes: a file or a long command took up to 19 s on a real server.
+      await Bun.sleep(5);
+      await stream.flush();
+      expect(calls(script)).toEqual([]);
+      stream.push(grow('t', { command: 'sleep 600' }, { title: 'sleep 600' }));
+      stream.push({ type: 'usage', data: { used: 1, size: 2 }, at: 1 });
+      await stream.flush();
+      expect(calls(script)).toEqual(['sleep 600', '{"command":"sleep 600"}']);
+      stream.push(grow('t', { command: 'other' }, { status: 'completed' }));
+      stream.finish('success');
+      await stream.flush();
+      expect(calls(script)).toHaveLength(2);
+    });
+
+    it.each<[string, (stream: AgUiStream) => void, string]>([
+      ['text follows', (stream) => stream.push({ type: 'message', text: 'Done.', at: 1 }), 'TEXT_MESSAGE_START'],
+      ['the run ends', (stream) => stream.finish('canceled'), 'RUN_FINISHED'],
+      ['the run fails', (stream) => stream.finish('failed', 'no'), 'RUN_ERROR'],
+      ['the agent breaks', (stream) => stream.push({ type: 'error', text: 'no', at: 1 }), 'RUN_ERROR'],
+    ])('is sent before what comes next when %s', async (_name, next, type) => {
+      const { stream, script } = makeStream();
+      stream.push(call('t', { command: 'ls' }));
+      next(stream);
+      await stream.flush();
+      const types = eventTypes(allEvents(script));
+      expect(types.indexOf('TOOL_CALL_END')).toBeGreaterThan(0);
+      expect(types.indexOf('TOOL_CALL_END')).toBeLessThan(types.indexOf(type));
+    });
+  });
+
   it('sends what a call had put out when the run ends before it', async () => {
     const { stream, script } = makeStream();
     stream.push({ type: 'tool_call', toolCallId: 't', title: 'ls', at: 1 });

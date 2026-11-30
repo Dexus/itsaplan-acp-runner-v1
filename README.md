@@ -459,7 +459,7 @@ source; [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance
 ```sh
 bun ci
 bun run typecheck
-bun run test            # 666 tests incl. e2e with a fake ACP agent and server
+bun run test            # 687 tests incl. e2e with a fake ACP agent and server
 ```
 
 Layout and design notes: [docs/](docs/) — [Community vs Pro](docs/community-vs-pro.md),

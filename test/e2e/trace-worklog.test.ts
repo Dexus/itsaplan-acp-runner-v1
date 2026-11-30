@@ -123,6 +123,10 @@ describe('e2e run trace and worklog parity', () => {
     expect(args[0]!['delta']).toBe('{"command":"echo hello"}');
     expect(types).toContain('TOOL_CALL_END');
     expect(types.filter((type) => type === 'TOOL_CALL_RESULT')).toHaveLength(1);
+    const toolResult = batches
+      .flatMap((batch: Record<string, unknown>) => batch['events'] as Array<Record<string, unknown>>)
+      .find((event) => event['type'] === 'TOOL_CALL_RESULT');
+    expect(toolResult!['content']).toBe('hello\n');
     expect(server.refusals).toEqual([]);
     expect(types[types.length - 1]).toBe('RUN_FINISHED');
 

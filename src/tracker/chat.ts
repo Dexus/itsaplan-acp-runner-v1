@@ -369,6 +369,7 @@ export class ChatIntake implements Intake {
     if (event.type === 'usage') {
       // The server refuses a result whose usage has any other shape.
       state.lastUsage = usageTotalsFrom(event.data) ?? state.lastUsage;
+      state.stream?.push(event); // never the first thing of a stream
       return;
     }
     if (event.type === 'error') {

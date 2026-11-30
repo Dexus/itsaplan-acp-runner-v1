@@ -242,9 +242,11 @@ async function handlePrompt(id, params) {
         title: 'Bash command: echo hello',
         kind: 'execute',
         status: 'pending',
-        rawInput: { command: 'echo hello' },
+        rawInput: {},
       });
-      notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tool-1', status: 'in_progress' });
+      // As real agents do: the arguments come after the call.
+      notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tool-1', rawInput: { command: 'echo' } });
+      notify(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tool-1', status: 'in_progress', rawInput: { command: 'echo hello' } });
       notify(sessionId, {
         sessionUpdate: 'tool_call_update',
         toolCallId: 'tool-1',

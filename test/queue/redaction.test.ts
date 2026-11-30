@@ -187,4 +187,25 @@ describe('QueueIntake server-bound redaction', () => {
     expect(args).toContain(expected);
     if (typeof rawInput !== 'string') JSON.parse(args);
   });
+
+  it('sends a held call on usage, with the arguments it had then', async () => {
+    const intake = makeIntake(server, []);
+    const task = await claim(intake);
+    await intake.progress(task, { type: 'tool_call', toolCallId: 'h1', title: 'Terminal', status: 'pending', data: { rawInput: {} }, at: 1 });
+    await intake.progress(task, { type: 'tool_result', toolCallId: 'h1', data: { rawInput: { command: 'sleep 600' } }, at: 1 });
+    await intake.progress(task, { type: 'usage', data: { used: 1, size: 2 }, at: 1 });
+    await intake.progress(task, { type: 'tool_result', toolCallId: 'h1', status: 'completed', data: { rawInput: { command: 'later' } }, at: 1 });
+    await intake.report(task, { status: 'success', summary: 'done', checks: [], prs: [], commits: [] });
+    const sent = server.requests.filter((request) => request.path === '/agent-runs/123/events').map((request) => request.body).join('');
+    expect(sent).toContain('sleep 600');
+    expect(sent).not.toContain('later');
+  });
+
+  it('opens no stream for usage alone', async () => {
+    const intake = makeIntake(server, []);
+    const task = await claim(intake);
+    await intake.progress(task, { type: 'usage', data: { used: 1, size: 2 }, at: 1 });
+    const state = (intake as unknown as { runs: Map<string, { stream: unknown }> }).runs.get(task.runId);
+    expect(state?.stream ?? null).toBeNull();
+  });
 });

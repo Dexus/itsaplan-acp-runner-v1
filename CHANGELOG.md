@@ -68,6 +68,9 @@
   characters made it refuse the events, and the run lost the rest of its transcript. A
   transcript has one result per tool call, with the output the agent sent in pieces
   (Codex results were empty), instead of every intermediate step.
+- A tool call is in the transcript with its arguments. Agents announce a call before
+  they have them, so it waits until it runs or ends, or until the agent says it is done writing. A
+  file that is written shows its path as well as its content.
 - The stored outcome of a run (`run` and `exec`) is redacted: it is part of the next
   agent's prompt on that issue. Rows stored before stay as they are.
 - `bun run build:adapters` compiles the Claude and Codex ACP adapters into single

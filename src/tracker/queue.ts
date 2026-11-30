@@ -439,6 +439,7 @@ export class QueueIntake implements Intake {
       case 'usage': {
         const usage = usageTotalsFrom(event.data);
         if (usage !== null) state.lastUsage = usage;
+        state.stream?.push(event); // never the first thing of a stream
         return;
       }
       case 'error': {

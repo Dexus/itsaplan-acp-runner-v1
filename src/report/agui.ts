@@ -164,7 +164,6 @@ function rawInputText(raw: unknown, redact: Redact): string {
   const record = asRecord(raw);
   if (record === null) return '';
   const content = record['content'];
-  if (typeof content === 'string') return redact(content);
   if (Array.isArray(content)) {
     const text = content.map(contentItemText).filter((item) => item !== '').join('\n');
     if (text !== '') return redact(text);
@@ -223,6 +222,18 @@ function toolCallName(event: ToolEvent): string {
     if (name !== undefined) return name;
   }
   return 'tool';
+}
+
+/** A held call with what a later step says of it; what the step leaves empty still holds. */
+function mergedCall(held: ToolEvent | undefined, event: ToolEvent): ToolEvent {
+  if (held === undefined) return event;
+  const rawInput = asRecord(event.data)?.['rawInput'];
+  const empty = rawInput === undefined || rawInput === null || JSON.stringify(rawInput) === '{}';
+  return {
+    ...held,
+    ...(event.title === undefined ? {} : { title: event.title }),
+    ...(empty ? {} : { data: { ...asRecord(held.data), rawInput } }),
+  };
 }
 
 /** The next piece of a command's output, as Codex sends it. */
@@ -306,6 +317,8 @@ export class AgUiStream {
   private readonly finishedTools = new Set<string>();
   /** Output of the calls that are not over yet. */
   private readonly toolOutputs = new Map<string, string>();
+  /** Calls that were announced and not sent yet, with what is known of them so far. */
+  private readonly heldCalls = new Map<string, ToolEvent>();
   /** Calls whose output came in pieces. */
   private readonly streamedTools = new Set<string>();
   private readonly redact: Redact;
@@ -366,8 +379,12 @@ export class AgUiStream {
       case 'status':
         this.onStatus(event);
         break;
-      case 'plan':
       case 'usage':
+        // Claude tells its usage when the model is done, and nothing else says that of the arguments.
+        // (A rate limit comes in the same shape, and at any time.)
+        if (asRecord(asRecord(event.data)?.['_meta'])?.['_claude/rateLimit'] === undefined) this.sendHeldCalls();
+        break;
+      case 'plan':
         break;
     }
     this.afterChange();
@@ -382,6 +399,7 @@ export class AgUiStream {
    */
   finish(status: 'success' | 'failed' | 'canceled', errorMessage?: string, finalText?: string): void {
     if (this.closed || this.finished) return;
+    this.sendHeldCalls();
     for (const [toolCallId, output] of this.toolOutputs) this.sendToolResult(toolCallId, output);
     this.toolOutputs.clear();
     if (status === 'failed' && !this.errored) {
@@ -444,6 +462,7 @@ export class AgUiStream {
 
   private appendText(text: string): void {
     if (text === '') return;
+    this.sendHeldCalls();
     if (this.openMessageId === null) {
       this.messageSeq += 1;
       this.openMessageId = `${this.runId}:m${this.messageSeq}`;
@@ -474,6 +493,23 @@ export class AgUiStream {
   private onToolCall(event: ToolEvent): void {
     const toolCallId = clampText(this.redact(String(event.toolCallId)), AGUI_MAX_NAME_CHARS);
     if (this.seenTools.has(toolCallId)) return; // status updates never repeat START/END
+    // Agents announce a call before its arguments are there, and some add them piece by piece.
+    const call = mergedCall(this.heldCalls.get(toolCallId), event);
+    if (event.status === 'pending') {
+      this.heldCalls.set(toolCallId, call);
+      return;
+    }
+    this.heldCalls.delete(toolCallId);
+    this.sendToolCall(toolCallId, call);
+  }
+
+  private sendHeldCalls(): void {
+    const held = [...this.heldCalls];
+    this.heldCalls.clear();
+    for (const [toolCallId, event] of held) this.sendToolCall(toolCallId, event);
+  }
+
+  private sendToolCall(toolCallId: string, event: ToolEvent): void {
     this.seenTools.add(toolCallId);
     this.closeMessage();
     const parentMessageId = this.lastMessageId ?? `${this.runId}:root`;
@@ -495,6 +531,16 @@ export class AgUiStream {
   private onToolResult(event: ToolEvent): void {
     const toolCallId = clampText(this.redact(String(event.toolCallId)), AGUI_MAX_NAME_CHARS);
     if (this.finishedTools.has(toolCallId)) return;
+    const held = this.heldCalls.get(toolCallId);
+    if (held !== undefined) {
+      const call = mergedCall(held, event);
+      if (event.status !== undefined && event.status !== 'pending') {
+        this.heldCalls.delete(toolCallId);
+        this.sendToolCall(toolCallId, call);
+      } else {
+        this.heldCalls.set(toolCallId, call);
+      }
+    }
     // Agents report every step of a call, and what a step does not repeat still holds.
     const before = this.toolOutputs.get(toolCallId);
     const delta = terminalDelta(event);
@@ -524,6 +570,7 @@ export class AgUiStream {
 
   private onError(message: string): void {
     if (this.errored) return;
+    this.sendHeldCalls();
     this.closeMessage();
     this.queue.push({ type: 'RUN_ERROR', message: clampText(message, AGUI_MAX_ERROR_MESSAGE_CHARS) });
     this.errored = true;
