@@ -146,6 +146,22 @@ describe('resolvePreset', () => {
     expect(Object.entries(dependencies).map(([name, version]) => `${name}@${version}`)).toEqual(pins);
   });
 
+  it.each([
+    ['claude-agent-acp', 'CLAUDE_CODE_EXECUTABLE'],
+    ['codex-acp', 'CODEX_PATH'],
+  ])('never starts the shipped %s without %s', async (name, variable) => {
+    // A copy without node_modules: an entry that does not stop first fails on the import instead.
+    const dir = await makeTempDir('itsaplan-adapter-');
+    await Bun.write(`${dir}/${name}.mjs`, Bun.file(`${import.meta.dir}/../../adapters/${name}.mjs`));
+    for (const value of [undefined, '']) {
+      const { exitCode, stderr } = Bun.spawnSync([process.execPath, `${dir}/${name}.mjs`], { env: { ...process.env, [variable]: value } });
+      expect(stderr.toString()).toStartWith(`${name}: set ${variable}`);
+      expect(exitCode).toBe(1);
+    }
+    expect(await Bun.file(`${import.meta.dir}/../../scripts/build-adapters.ts`).text()).toContain('`${name}.mjs`');
+    await fs.rm(dir, { recursive: true });
+  });
+
   it('keeps the shipped adapters out of the npm package', async () => {
     const { files } = await Bun.file(`${import.meta.dir}/../../package.json`).json();
     expect(files).toEqual(expect.arrayContaining(['!dist/claude-agent-acp*', '!dist/codex-acp*']));

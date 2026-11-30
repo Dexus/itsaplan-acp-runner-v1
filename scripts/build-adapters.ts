@@ -29,7 +29,7 @@ for (const name of ['claude-agent-acp', 'codex-acp']) {
   bun(
     [
       'build', '--compile', '--no-compile-autoload-dotenv', '--no-compile-autoload-bunfig', '--minify',
-      path.join(source, 'dist', 'index.js'),
+      `${name}.mjs`,
       ...(target === undefined ? [] : [`--target=bun-${target}`]),
       '--outfile', path.join(outDir, `${name}${suffix}`),
     ],

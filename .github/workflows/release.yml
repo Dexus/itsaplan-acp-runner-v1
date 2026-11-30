@@ -55,6 +55,17 @@ jobs:
       - name: Compile the Claude and Codex adapters
         run: bun run build:adapters ${{ matrix.target }}
 
+      - name: Smoke the adapters on their own platform
+        if: matrix.target == 'linux-x64'
+        run: |
+          cd "$(mktemp -d)"
+          for a in "claude-agent-acp CLAUDE_CODE_EXECUTABLE" "codex-acp CODEX_PATH"; do
+            set -- $a
+            out=$(timeout 20 "$GITHUB_WORKSPACE/dist/bin/linux-x64/$1" 2>&1 </dev/null) && exit 1
+            echo "$out"
+            case "$out" in "$1: set $2"*) ;; *) exit 1 ;; esac
+          done
+
       - name: Smoke the built binary on its own platform
         if: matrix.target == 'linux-x64'
         run: |

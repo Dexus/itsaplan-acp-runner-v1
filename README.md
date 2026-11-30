@@ -398,8 +398,7 @@ in that folder is used only when `claude` or `codex` is on the agent's `PATH`, o
 through npm as a script can still need Node itself.
 
 A compiled adapter anywhere else on `PATH`, or used from source or the npm package, is
-not given the CLI: set the variable in `agent.env`. Without it, `codex-acp` looks for
-Codex in the worktree's `node_modules` and can start itself without end.
+not given the CLI and exits at once: set the variable in `agent.env`.
 
 Each release has an `itsaplan-acp-<os>-<arch>.tar.gz` with the binary and both
 adapters: unpack it and leave the files together. The npm package does not contain
@@ -439,7 +438,7 @@ source; [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance
 ```sh
 bun ci
 bun run typecheck
-bun run test            # 589 tests incl. e2e with a fake ACP agent and server
+bun run test            # 591 tests incl. e2e with a fake ACP agent and server
 ```
 
 Layout and design notes: [docs/](docs/) — [Community vs Pro](docs/community-vs-pro.md),
