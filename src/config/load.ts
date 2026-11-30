@@ -2,7 +2,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { readTextFile } from '../util/atomic.js';
 import { ConfigError } from '../util/errors.js';
-import { currentDir } from '../util/paths.js';
 import {
   DEFAULT_BASE_BRANCH,
   DEFAULT_BOARD_INTERVAL_MS,
@@ -77,7 +76,7 @@ function fail(jsonPath: string, message: string): never {
 
 /** Resolve the config file using the documented discovery order. */
 export async function findConfigFile(explicitPath?: string, options: LoadConfigOptions = {}): Promise<ConfigLocation | null> {
-  const cwd = options.cwd ?? currentDir();
+  const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? Bun.env;
   const home = options.home ?? os.homedir();
   const candidates: Array<{ value: string | undefined; source: ConfigLocation['source'] }> = [

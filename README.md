@@ -15,20 +15,25 @@ agent, or another machine — sees the first run's commits.
 
 ## Install
 
-Requirements: Node.js >= 24 (built-in `node:sqlite`) and `git` on `PATH`.
+Requirements: Bun 1.4 or newer and `git` on `PATH`.
 The [single-file Bun binaries](#single-file-binary-bun) need nothing else.
 
 ```sh
 # from source
 git clone https://github.com/Dexus/itsaplan-acp-runner-v1.git
 cd itsapan-acp-runner
-pnpm install
-pnpm build          # tsc -> dist/
-node dist/cli.js --help
+bun install
+bun run build
+bun dist/cli.js --help
+bun src/cli.ts --help     # runs straight from the source too
 
-# or install the published package (Node >= 24)
-npm i -g itsaplan-acp-runner
+# or install the published package (needs Bun on PATH)
+bun add -g itsaplan-acp-runner
 ```
+
+The published npm package requires Bun: install it with
+`bun add -g itsaplan-acp-runner`, or with `npm i -g itsaplan-acp-runner` while
+Bun is on `PATH`. Node no longer runs it.
 
 ## Quickstart
 
@@ -335,14 +340,14 @@ always prints one envelope: `{ "ok": true, "result": … }` or
 
 ## Single-file binary (Bun)
 
-Node stays the dev/test runtime; Bun is the distribution runtime (the same
-source, including `node:sqlite`, runs under both — no runtime
-`package.json`, no native addons).
+Bun is the dev/test runtime and the distribution runtime: the same source
+runs as `bun src/cli.ts`, as the bundle in the npm package, and compiled
+into one file (no runtime `package.json`, no native addons).
 
 ```sh
-pnpm build:bun        # host binary -> dist/itsaplan-acp
-pnpm build:bun:all    # all five targets -> dist/bin/<os>-<arch>/
-pnpm smoke:bun        # compile + smoke --help, doctor --json, branch, no-config envelope
+bun run build:bun        # host binary -> dist/itsaplan-acp
+bun run build:bun:all    # all five targets -> dist/bin/<os>-<arch>/
+bun run smoke:bun        # compile + smoke --help, doctor --json, branch, no-config envelope
 ```
 
 Targets: `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`,
@@ -378,8 +383,9 @@ are 85–105 MB and never committed.
 ## Development
 
 ```sh
-pnpm install
-pnpm build && pnpm typecheck && pnpm test   # 270+ tests incl. e2e with a fake ACP agent and server
+bun ci
+bun run typecheck
+bun run test            # 438 tests incl. e2e with a fake ACP agent and server
 ```
 
 Layout and design notes: [docs/](docs/) — [Community vs Pro](docs/community-vs-pro.md),

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Runtime moved to Bun (breaking)
+
+- `itsaplan-acp` now runs on Bun 1.4 or newer. Node and pnpm are no longer
+  supported for `dist/cli.js` and the npm package: install it with
+  `bun add -g itsaplan-acp-runner`, or with `npm i -g` while Bun is on `PATH`.
+- The package ships one bundle, `dist/cli.js`, without `.d.ts` files.
+- Tests run on `bun:test` (`bun run test`); the typecheck is `bun check`
+  (`bun run typecheck`).
+- A JSON config syntax error reports the file path without `line/column`
+  (Bun's JSON parser exposes no offset). The parser's message is still never
+  echoed.
+
 ### Runtime correctness wave from the second audits
 
 - Publish complete state locks atomically; unreadable locks are never reclaimed

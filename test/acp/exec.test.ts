@@ -1,7 +1,6 @@
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'bun:test';
 import { main, type CliIo } from '../../src/cli.js';
 import { Ledger } from '../../src/ledger/db.js';
@@ -24,18 +23,16 @@ interface Capture {
 function capture(cwd: string, env: Record<string, string | undefined> = {}): Capture {
   let out = '';
   let err = '';
-  const stdout = new Writable({
-    write(chunk, _encoding, callback): void {
-      out += chunk.toString();
-      callback();
+  const stdout = {
+    write(text: string): void {
+      out += text;
     },
-  });
-  const stderr = new Writable({
-    write(chunk, _encoding, callback): void {
-      err += chunk.toString();
-      callback();
+  };
+  const stderr = {
+    write(text: string): void {
+      err += text;
     },
-  });
+  };
   return { io: { stdout, stderr, cwd, env }, stdout: () => out, stderr: () => err };
 }
 

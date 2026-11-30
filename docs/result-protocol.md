@@ -18,7 +18,7 @@ legacy ids without an attempt suffix remain readable by `cancel` and `logs`.
 {
   "status": "success",
   "summary": "what changed and why",
-  "checks": [{ "name": "tests", "status": "pass", "detail": "pnpm test" }],
+  "checks": [{ "name": "tests", "status": "pass", "detail": "bun run test" }],
   "prs": [{ "url": "https://github.com/org/repo/pull/9", "title": "Fix login" }],
   "commits": ["<sha>"]
 }

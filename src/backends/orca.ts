@@ -239,6 +239,8 @@ export class OrcaCli {
 
   private async exec(args: string[], options: OrcaCallOptions): Promise<RawExecution> {
     this.signal?.throwIfAborted();
+    const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+    const started = Date.now();
     let raw: RawCommandResult;
     try {
       raw = await runRaw(this.binary, args, {
@@ -247,7 +249,7 @@ export class OrcaCli {
         // Always close stdin: a child that reads stdin would otherwise block
         // forever. The child may exit before reading.
         stdin: new Blob([options.input ?? '']),
-        timeoutMs: options.timeoutMs ?? this.timeoutMs,
+        timeoutMs,
         maxBuffer: this.maxBuffer,
         signal: this.signal,
       });
@@ -259,10 +261,12 @@ export class OrcaCli {
     const stderr = raw.stderr;
     const exitCode = raw.exitCode;
     if (exitCode !== null) return { stdout, stderr, exitCode };
-    // A signal ended the process. The timer and maxBuffer kill with
-    // `killSignal` (SIGTERM); an aborted run is SIGKILLed, which leaves no
-    // exit code either and is reported as a spawn failure, as before.
-    const timedOut = raw.signal === 'SIGTERM';
+    // A signal ended the process. Bun's timer kills with `killSignal`
+    // (SIGTERM) once the deadline has passed; Bun exposes no flag for it, so
+    // the clock decides. A SIGTERM that arrives earlier comes from outside
+    // (or from maxBuffer, which uses the same signal), and an aborted run is
+    // SIGKILLed: both are spawn failures, as before.
+    const timedOut = raw.signal === 'SIGTERM' && Date.now() - started >= timeoutMs;
     return {
       stdout,
       stderr,

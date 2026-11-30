@@ -11,6 +11,7 @@ import path from 'node:path';
 const root = path.resolve(import.meta.dir, '..');
 const outdir = path.join(root, 'dist');
 const outfile = path.join(outdir, 'cli.js');
+const SHEBANG = '#!/usr/bin/env bun';
 
 // throw: false hands a failed bundle back as { success: false, logs }.
 const bundle = await Bun.build({
@@ -26,11 +27,11 @@ if (!bundle.success) {
   process.exit(1);
 }
 
-// bun build writes `#!/usr/bin/env node` on line 1, before `// @bun`; the bin runs under Bun only.
+// `bun build` copies the shebang of the entry file to line 1, before `// @bun`;
+// the bin runs under Bun only, so the bundle must start with the Bun shebang.
 const code = await Bun.file(outfile).text();
-if (!code.startsWith('#!')) {
-  console.error(`${outfile}: line 1 is not a shebang, found "${code.split('\n', 1)[0] ?? ''}"`);
+if (!code.startsWith(SHEBANG)) {
+  console.error(`${outfile}: line 1 is not "${SHEBANG}", found "${code.split('\n', 1)[0] ?? ''}"`);
   process.exit(1);
 }
-await Bun.write(outfile, code.replace(/^#!.*\n/, '#!/usr/bin/env bun\n'));
 chmodSync(outfile, 0o755);

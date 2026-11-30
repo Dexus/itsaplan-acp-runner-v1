@@ -1,6 +1,5 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'bun:test';
 import { main, type CliIo } from '../../src/cli.js';
 import { TrackerClient } from '../../src/tracker/client.js';
@@ -25,18 +24,16 @@ interface Capture {
 function capture(cwd: string, env: Record<string, string | undefined> = {}): Capture {
   let out = '';
   let err = '';
-  const stdout = new Writable({
-    write(chunk, _encoding, callback) {
-      out += chunk.toString();
-      callback();
+  const stdout = {
+    write(text: string): void {
+      out += text;
     },
-  });
-  const stderr = new Writable({
-    write(chunk, _encoding, callback) {
-      err += chunk.toString();
-      callback();
+  };
+  const stderr = {
+    write(text: string): void {
+      err += text;
     },
-  });
+  };
   return { io: { stdout, stderr, cwd, env }, stdout: () => out, stderr: () => err };
 }
 

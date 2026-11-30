@@ -1,4 +1,4 @@
-#!/usr/bin/env node
+#!/usr/bin/env bun
 import path from 'node:path';
 import { loadConfigWithSource } from './config/load.js';
 import { configSecrets, type Config } from './config/schema.js';
@@ -20,7 +20,6 @@ import {
   type LineWriter,
 } from './util/log.js';
 import os from 'node:os';
-import { currentDir } from './util/paths.js';
 import { redactSecretValues, redactValue } from './util/redact.js';
 import { BIN_NAME, VERSION } from './version.js';
 
@@ -48,7 +47,7 @@ export function defaultIo(): CliIo {
   return {
     stdout: { write: (text: string): void => void Bun.stdout.write(text) },
     stderr,
-    cwd: currentDir(),
+    cwd: process.cwd(),
     env: Bun.env,
   };
 }

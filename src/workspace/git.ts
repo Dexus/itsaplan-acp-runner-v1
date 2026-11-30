@@ -36,7 +36,7 @@ const DEFAULT_MAX_BUFFER = 32 * 1024 * 1024;
 
 function gitEnv(extra?: Record<string, string | undefined>): Record<string, string | undefined> {
   return {
-    ...process.env,
+    ...Bun.env,
     GIT_TERMINAL_PROMPT: '0',
     GIT_OPTIONAL_LOCKS: '0',
     ...extra,
@@ -48,7 +48,7 @@ export async function gitTry(args: string[], options: GitOptions = {}): Promise<
   options.signal?.throwIfAborted();
   // Bun.spawn resolves executables through the parent's PATH, not `env.PATH`;
   // resolve git ourselves against the caller's PATH.
-  const gitPath = Bun.which('git', { PATH: options.env?.PATH ?? process.env.PATH });
+  const gitPath = Bun.which('git', { PATH: options.env?.PATH ?? Bun.env.PATH });
   if (gitPath === null) {
     return { stdout: '', stderr: 'spawn git ENOENT', code: 1 };
   }
