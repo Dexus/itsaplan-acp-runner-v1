@@ -68,6 +68,8 @@
   characters made it refuse the events, and the run lost the rest of its transcript. A
   transcript has one result per tool call, with the output the agent sent in pieces
   (Codex results were empty), instead of every intermediate step.
+- The stored outcome of a run (`run` and `exec`) is redacted: it is part of the next
+  agent's prompt on that issue. Rows stored before stay as they are.
 - `bun run build:adapters` compiles the Claude and Codex ACP adapters into single
   files, and each release has an archive of them with the binary. The compiled `itsaplan-acp` uses them from its own folder when the agent's
   CLI is found, so the `claude` and `codex` presets need no Node (unless the CLI is

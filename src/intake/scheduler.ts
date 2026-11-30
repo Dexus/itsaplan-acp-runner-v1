@@ -30,7 +30,7 @@ import { OrcaWorkspaceProvider } from '../workspace/orca.js';
 import { headSha, statusPorcelain } from '../workspace/git.js';
 import type { EnsureResult } from '../workspace/worktree.js';
 import { AppError, isAbortError } from '../util/errors.js';
-import { redactValue } from '../util/redact.js';
+import { redactOutcome, redactValue } from '../util/redact.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import { sleep } from '../util/sleep.js';
 
@@ -1012,19 +1012,8 @@ export class Scheduler {
         };
       }
 
-      // Ahead of everything that stores, cuts or hands it on: the agent holds its key, and the
-      // ledger row ends up in the prompt of the next agent on this issue.
-      // Field by field: a config value can be a word like "error" or "success", which must not
-      // rewrite a key or the status.
-      const clean = <T>(value: T): T => redactValue(value, this.secrets) as T;
-      outcome = {
-        ...outcome,
-        summary: clean(outcome.summary),
-        checks: outcome.checks.map((check) => ({ ...check, name: clean(check.name), detail: clean(check.detail) })),
-        prs: outcome.prs.map((pr) => ({ ...pr, url: clean(pr.url), title: clean(pr.title) })),
-        commits: clean(outcome.commits),
-        ...(outcome.error === undefined ? {} : { error: clean(outcome.error) }),
-      };
+      // Ahead of everything that stores, cuts or hands it on.
+      outcome = redactOutcome(outcome, this.secrets);
 
       // An aborted run is canceled whatever the backend reported, and is never pushed.
       if (runSignal.aborted) {

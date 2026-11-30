@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import { redactValue, StreamTextRedactor } from '../../src/util/redact.js';
+import type { RunOutcome } from '../../src/backends/types.js';
+import { redactOutcome, redactValue, StreamTextRedactor } from '../../src/util/redact.js';
 
 function streamed(chunks: string[], secrets: string[]): string {
   const redactor = new StreamTextRedactor(secrets);
@@ -51,5 +52,30 @@ describe('redactValue', () => {
     expect(out.x).toEqual({ a: 1 });
     expect(out.y).toEqual({ a: 1 });
     expect(() => JSON.stringify(out)).not.toThrow();
+  });
+});
+
+describe('redactOutcome', () => {
+  const outcome = (secret: string): RunOutcome => ({
+    status: 'success',
+    summary: `summary ${secret}`,
+    checks: [{ name: `name ${secret}`, status: 'pass', detail: `detail ${secret}` }, { name: 'plain', status: 'fail' }],
+    prs: [{ url: `https://example.com/${secret}`, title: `title ${secret}` }],
+    commits: [`commit ${secret}`],
+    error: `error ${secret}`,
+    sessionId: `session-${secret}`,
+  });
+
+  it('redacts every text of an outcome and nothing that identifies it', () => {
+    expect(redactOutcome(outcome('sekret-123'), ['sekret-123'])).toEqual({ ...outcome('[REDACTED]'), sessionId: 'session-sekret-123' });
+  });
+
+  it('leaves keys and statuses alone when a secret is one of their words', () => {
+    const words = ['status', 'success', 'pass', 'fail', 'summary', 'checks', 'name', 'detail', 'prs', 'url', 'title', 'commits', 'error', 'sessionId'];
+    const { status, checks, prs, commits } = redactOutcome(outcome('x'), words);
+    expect(status).toBe('success');
+    expect(checks.map((check) => check.status)).toEqual(['pass', 'fail']);
+    expect(Object.keys(prs[0]!)).toEqual(['url', 'title']);
+    expect(commits).toHaveLength(1);
   });
 });

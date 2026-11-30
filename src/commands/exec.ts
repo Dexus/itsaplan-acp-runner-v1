@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { configSecrets, expandHome, identifierIssueRef, projectRef, type AgentConfig, type InstanceConfig } from '../config/schema.js';
-import { redactSecrets, StreamTextRedactor } from '../util/redact.js';
+import { redactOutcome, redactSecrets, StreamTextRedactor } from '../util/redact.js';
 import { AcpSessionStore } from '../acp/sessions.js';
 import { agentFromOverride, resolvePreset } from '../acp/presets.js';
 import { localRunId, newRunId } from '../ledger/runs.js';
@@ -269,6 +269,7 @@ async function execCommand(args: string[], context: CommandContext): Promise<Com
 
   if (printEvents) context.stderr.write('\n');
 
+  outcome = redactOutcome(outcome, secrets);
   ledger.updateRun(run.id, {
     status: outcome.status,
     endedAt: Date.now(),

@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'bun:test';
 import { main, type CliIo } from '../../src/cli.js';
+import { ledgerHandoff } from '../../src/backends/acp.js';
+import type { RunOutcome, RunTask } from '../../src/backends/types.js';
 import { Ledger } from '../../src/ledger/db.js';
 import { WorkspaceManager } from '../../src/workspace/worktree.js';
 import { createTempRepo, makeTempDir, type TempRepo } from '../fixtures/tmp-repo.js';
@@ -335,6 +337,23 @@ describe('exec command (E2E with the fake agent)', () => {
     const text = capture(env.stateDir);
     await main(['exec', '--issue', 'APP-2', '--config', env.configPath], text.io);
     expect(text.stdout()).not.toContain('super-secret-token-42');
+  });
+
+  it.each(['sekret-0123456789-abcdefghij-0123456789', 'success'])('stores the outcome of a finished run redacted, its status and fields intact: %s', async (value) => {
+    const env = await setupConfig({ LEAKABLE_TOKEN: value, FAKE_ACP_ECHO_ENV: 'LEAKABLE_TOKEN' });
+    const io = capture(env.stateDir);
+    expect(await main(['exec', '--issue', 'APP-1', '--config', env.configPath], io.io)).toBe(0);
+    const ledger = new Ledger(path.join(env.stateDir, 'ledger.db'));
+    const [run] = ledger.listRuns({ limit: 1 });
+    // What the next agent on this issue is given.
+    const [handedOn] = ledgerHandoff(ledger, run!.issueRef).priorRuns!({} as RunTask);
+    ledger.close();
+    const stored = JSON.parse(run!.resultJson!) as RunOutcome;
+    expect(run!.status).toBe('success');
+    expect(stored).toMatchObject({ status: 'success', checks: [{ name: 'fake-check', status: 'pass' }], commits: [expect.any(String)], sessionId: expect.stringMatching(/^fake-sess-/) });
+    expect(stored.summary).toContain('Used [REDACTED].');
+    expect(stored.summary).not.toContain(value);
+    expect(JSON.parse(handedOn!.resultJson!).summary).toBe(stored.summary);
   });
 
   it('stores an agent error redacted and no longer than a log can bear', async () => {

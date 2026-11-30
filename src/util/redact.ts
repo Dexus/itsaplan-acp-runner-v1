@@ -4,6 +4,8 @@
  * replaced before a line reaches the logger or an error message.
  */
 
+import type { RunOutcome } from '../backends/types.js';
+
 export const REDACTED = '[REDACTED]';
 
 const GENERIC_PATTERNS: Array<[RegExp, string]> = [
@@ -165,4 +167,21 @@ export class StreamTextRedactor {
     this.pending = '';
     return out;
   }
+}
+
+/**
+ * A run's outcome without secrets: its ledger row ends up in the prompt of the next agent
+ * on the issue. Field by field, because a config value can be a word like "error" or
+ * "success", which must not rewrite a key or the status.
+ */
+export function redactOutcome(outcome: RunOutcome, secrets: string[]): RunOutcome {
+  const clean = <T>(value: T): T => redactValue(value, secrets) as T;
+  return {
+    ...outcome,
+    summary: clean(outcome.summary),
+    checks: outcome.checks.map((check) => ({ ...check, name: clean(check.name), detail: clean(check.detail) })),
+    prs: outcome.prs.map((pr) => ({ ...pr, url: clean(pr.url), title: clean(pr.title) })),
+    commits: clean(outcome.commits),
+    ...(outcome.error === undefined ? {} : { error: clean(outcome.error) }),
+  };
 }
