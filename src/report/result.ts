@@ -1,5 +1,6 @@
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import path from 'node:path';
+import { removeFile } from '../util/atomic.js';
 import { AppError } from '../util/errors.js';
 import { pathContains } from '../util/paths.js';
 import type { PullRequestRef, RunCheck } from '../backends/types.js';
@@ -10,6 +11,10 @@ const CHECK_STATUSES: readonly RunCheck['status'][] = ['pass', 'fail', 'skip'];
 
 /** A result file larger than this is rejected without being read. */
 export const RESULT_FILE_MAX_BYTES = 1024 * 1024;
+
+// Decoded the way the former utf8 string conversion did: a leading byte-order
+// mark is kept (`ignoreBOM`), so such a file still fails to parse instead of being accepted.
+const utf8 = new TextDecoder('utf-8', { ignoreBOM: true });
 
 function fail(message: string): never {
   throw new AppError(message, { code: 'result_file', exitCode: 1 });
@@ -119,7 +124,7 @@ export async function readResultFile(filePath: string, worktreeRoot: string): Pr
       fail(`result file is not a regular file: ${filePath}`);
     }
     // Read one byte past the cap so an oversized file is detected, not truncated.
-    const buffer = Buffer.alloc(RESULT_FILE_MAX_BYTES + 1);
+    const buffer = new Uint8Array(RESULT_FILE_MAX_BYTES + 1);
     let total = 0;
     for (;;) {
       const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
@@ -129,7 +134,7 @@ export async function readResultFile(filePath: string, worktreeRoot: string): Pr
         fail(`result file is larger than 1 MiB: ${filePath}`);
       }
     }
-    return parseResultFile(buffer.subarray(0, total).toString('utf8'));
+    return parseResultFile(utf8.decode(buffer.subarray(0, total)));
   } finally {
     await handle.close();
   }
@@ -143,5 +148,5 @@ export async function readResultFile(filePath: string, worktreeRoot: string): Pr
 export async function removeResultFile(worktreeRoot: string, filePath: string): Promise<void> {
   const realDir = await fs.realpath(path.dirname(filePath)).catch(() => null);
   if (realDir === null || !pathContains(await fs.realpath(worktreeRoot), realDir)) return;
-  await fs.rm(filePath, { force: true });
+  await removeFile(filePath);
 }

@@ -13,6 +13,7 @@ import { redactSecrets, redactValue, StreamTextRedactor } from '../util/redact.j
 import { abortAwareSleep } from '../util/sleep.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import { ItsaplanApiError, TrackerClient } from './client.js';
+import type { FetchLike } from './types.js';
 
 /**
  * Chat intake (phase 5). Claims chat messages from
@@ -73,7 +74,7 @@ export class MemoryChatSessionStore implements ChatSessionStore {
 
 export interface ChatIntakeOptions {
   /** Injectable for tests; defaults to global fetch. */
-  fetch?: typeof fetch;
+  fetch?: FetchLike;
   claimTimeoutMs?: number;
   retry?: ChatRetryPolicy;
   /**

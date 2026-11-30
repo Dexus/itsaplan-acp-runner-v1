@@ -15,6 +15,7 @@ export type {
   CommandContext,
   CommandDefinition,
   CommandResult,
+  TextWriter,
 } from './context.js';
 export { requireConfig, requireInstance, requireLedger } from './context.js';
 

@@ -137,7 +137,7 @@ async function sweepWorktreeRecords(
 
       let exists = true;
       try {
-        const stat = await fs.stat(issue.worktreePath);
+        const stat = await Bun.file(issue.worktreePath).stat();
         exists = stat.isDirectory();
       } catch {
         exists = false;

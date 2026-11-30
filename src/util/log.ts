@@ -1,3 +1,5 @@
+// node:fs on purpose for the rotating log writer: its appends and rotation are
+// synchronous so nothing is lost on exit, and `appendFileSync` creates the file 0600.
 import { appendFileSync, existsSync, renameSync, rmSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,12 +28,19 @@ export interface Logger {
 }
 
 /**
- * Minimal writer the logger needs. `process.stderr` and the rotating file
- * writer both satisfy it; tests can pass any object with a `write` method.
+ * Minimal writer the logger needs. The `Bun.stderr` adapter and the rotating
+ * file writer both satisfy it; tests can pass any object with a `write` method.
  */
 export interface LineWriter {
   write(line: string): boolean | void;
 }
+
+/** `Bun.stderr` behind `LineWriter`: its `write` returns a non-boolean, so the result is dropped. */
+const stderrWriter: LineWriter = {
+  write: (line: string): void => void Bun.stderr.write(line),
+};
+
+const utf8 = new TextEncoder();
 
 export interface LoggerOptions {
   level?: LogLevel;
@@ -81,7 +90,7 @@ function serializeFields(fields: LogFields, redact: Redactor): Record<string, un
 export function createLogger(options: LoggerOptions = {}): Logger {
   const level = options.level ?? 'info';
   const json = options.json ?? false;
-  const stream = options.stream ?? process.stderr;
+  const stream = options.stream ?? stderrWriter;
   const timestamps = options.timestamps ?? true;
   const machine = options.machine ?? os.hostname();
   const redact = createRedactor(options.secrets ?? []);
@@ -195,7 +204,7 @@ export function createRotatingFileWriter(options: RotatingFileWriterOptions): Ro
   return {
     filePath,
     write(line: string): void {
-      const size = Buffer.byteLength(line, 'utf8');
+      const size = utf8.encode(line).length;
       if (bytes > 0 && bytes + size > maxBytes) rotate();
       try {
         appendFileSync(filePath, line, { mode });

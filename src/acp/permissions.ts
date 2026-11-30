@@ -1,6 +1,5 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { createInterface } from 'node:readline';
 import type { PermissionsConfig, PermissionMode } from '../config/schema.js';
 import { silentLogger, type Logger } from '../util/log.js';
 import { pathContains } from '../util/paths.js';
@@ -36,7 +35,7 @@ export interface PermissionHandlerOptions {
   /** When aborted, every pending and future request answers `cancelled`. */
   signal?: AbortSignal;
   /** Streams for `ask` mode prompting; defaults to the process terminal. */
-  streams?: { stdin: NodeJS.ReadableStream; stderr: NodeJS.WritableStream };
+  streams?: { stdin: ReadableStream<Uint8Array>; stderr: { write(text: string): unknown } };
   /** Force the interactive path in tests (ask mode only). */
   interactive?: boolean;
 }
@@ -653,22 +652,20 @@ export function createPermissionHandler(
   };
 
   const promptUser = async (request: PermissionRequest): Promise<PermissionDecision> => {
-    const streams = options.streams ?? { stdin: process.stdin, stderr: process.stderr };
-    const interactive = options.interactive ?? Boolean((streams.stdin as { isTTY?: boolean }).isTTY);
+    // `Bun.stdin` has no `isTTY`, so the terminal check stays on `process.stdin`.
+    const streams = options.streams ?? { stdin: Bun.stdin.stream(), stderr: Bun.stderr };
+    const interactive = options.interactive ?? process.stdin.isTTY === true;
     if (!interactive) {
       return { outcome: 'deny', reason: 'ask mode: non-interactive, defaulting to deny' };
     }
     streams.stderr.write(`\n[permission] ${summarize(request)}\n  allow? [y/N] `);
-    const answer = await new Promise<string>((resolve) => {
-      const interface_ = createInterface({ input: streams.stdin as NodeJS.ReadableStream });
-      interface_.once('line', (line: string) => {
-        // Resolve before closing: `close()` runs the close handler
-        // synchronously, and that fallback resolve must not win.
-        resolve(line.trim().toLowerCase());
-        interface_.close();
-      });
-      interface_.once('close', () => resolve(''));
-    });
+    // One read is one line on a terminal. `Bun.stdin.stream()` is a single
+    // shared stream, so the lock is released again for the next prompt. A
+    // closed stdin reads `undefined`, which denies like an empty answer.
+    const reader = streams.stdin.getReader();
+    const { value } = await reader.read();
+    reader.releaseLock();
+    const answer = (value === undefined ? '' : new TextDecoder().decode(value)).trim().toLowerCase();
     if (answer === 'y' || answer === 'yes') {
       return { outcome: 'allow', reason: 'approved by user', optionId: allowOption(request) };
     }

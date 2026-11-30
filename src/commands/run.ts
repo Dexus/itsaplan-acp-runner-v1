@@ -94,7 +94,7 @@ async function runCommand(args: string[], context: CommandContext): Promise<Comm
     context.stderr.write('\nforcing exit\n');
     process.exit(130);
   };
-  const onFirstSignal = (signal: NodeJS.Signals): void => {
+  const onFirstSignal = (signal: string): void => {
     onSignal(signal);
     process.once('SIGINT', forceExit);
     process.once('SIGTERM', forceExit);

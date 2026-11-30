@@ -1,10 +1,15 @@
 #!/usr/bin/env node
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { loadConfigWithSource } from './config/load.js';
 import { configSecrets, type Config } from './config/schema.js';
 import { Ledger } from './ledger/db.js';
-import { commandHelp, findCommand, generalHelp, type CommandContext } from './commands/index.js';
+import {
+  commandHelp,
+  findCommand,
+  generalHelp,
+  type CommandContext,
+  type TextWriter,
+} from './commands/index.js';
 import { AppError, UsageError, toAppError, toErrorEnvelope } from './util/errors.js';
 import { ensureDir } from './util/atomic.js';
 import {
@@ -15,6 +20,7 @@ import {
   type LineWriter,
 } from './util/log.js';
 import os from 'node:os';
+import { currentDir } from './util/paths.js';
 import { redactSecretValues, redactValue } from './util/redact.js';
 import { BIN_NAME, VERSION } from './version.js';
 
@@ -27,22 +33,27 @@ export interface GlobalOptions {
 }
 
 export interface CliIo {
-  stdout: NodeJS.WritableStream;
-  stderr: NodeJS.WritableStream;
+  stdout: TextWriter;
+  stderr: TextWriter;
   cwd: string;
-  env: NodeJS.ProcessEnv;
+  env: Record<string, string | undefined>;
 }
 
 export function defaultIo(): CliIo {
+  // `exec` reads `isTTY` off the stderr writer to stream agent events on a terminal.
+  const stderr: TextWriter & { isTTY?: boolean } = {
+    write: (text: string): void => void Bun.stderr.write(text),
+    isTTY: process.stderr.isTTY,
+  };
   return {
-    stdout: process.stdout,
-    stderr: process.stderr,
-    cwd: process.cwd(),
-    env: process.env,
+    stdout: { write: (text: string): void => void Bun.stdout.write(text) },
+    stderr,
+    cwd: currentDir(),
+    env: Bun.env,
   };
 }
 
-function write(stream: NodeJS.WritableStream, text: string): void {
+function write(stream: TextWriter, text: string): void {
   stream.write(text.endsWith('\n') ? text : `${text}\n`);
 }
 
@@ -117,7 +128,8 @@ async function buildContext(
   // Every log line goes to the console and to a size-based rotating file in
   // the state dir (5 files, 0600, redacted). The file sink is best-effort:
   // an unwritable state dir never breaks the command.
-  const writers: LineWriter[] = [io.stderr];
+  // The tee ignores write results, so the stderr writer is adapted to `LineWriter`.
+  const writers: LineWriter[] = [{ write: (line: string): void => void io.stderr.write(line) }];
   let closeLog = (): void => {};
   if (config) {
     try {
@@ -184,7 +196,7 @@ function fail(error: unknown, json: boolean, io: CliIo, secrets: string[] = []):
  * CLI entry point. Returns the exit code instead of calling process.exit so
  * tests can invoke it with captured streams.
  */
-export async function main(argv: string[] = process.argv.slice(2), io: CliIo = defaultIo()): Promise<number> {
+export async function main(argv: string[] = Bun.argv.slice(2), io: CliIo = defaultIo()): Promise<number> {
   let globals: GlobalOptions;
   try {
     globals = parseGlobalArgs(argv);
@@ -269,26 +281,14 @@ export async function main(argv: string[] = process.argv.slice(2), io: CliIo = d
   }
 }
 
-function isEntryPoint(): boolean {
-  const meta = import.meta as ImportMeta & { main?: boolean };
-  if (meta.main === true) return true;
-  const entry = process.argv[1];
-  if (!entry) return false;
-  try {
-    return path.resolve(entry) === fileURLToPath(import.meta.url);
-  } catch {
-    return false;
-  }
-}
-
-if (isEntryPoint()) {
+if (import.meta.main) {
   main()
     .then((code) => {
       process.exitCode = code;
     })
     .catch((error: unknown) => {
       const appError = error instanceof AppError ? error : toAppError(error);
-      process.stderr.write(`error: ${appError.message}\n`);
+      void Bun.stderr.write(`error: ${appError.message}\n`);
       process.exitCode = appError.exitCode;
     });
 }

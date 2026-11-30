@@ -1,8 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { AppError } from '../util/errors.js';
-import { ensureDir } from '../util/atomic.js';
+import { ensureDir, readTextFile } from '../util/atomic.js';
 
 export interface LockInfo {
   pid: number;
@@ -23,7 +22,7 @@ export function isProcessAlive(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
+    return (error as { code?: string }).code === 'EPERM';
   }
 }
 
@@ -47,7 +46,7 @@ export class StateLock {
   async read(): Promise<LockInfo | null> {
     let text: string;
     try {
-      text = await fs.readFile(this.path, 'utf8');
+      text = await readTextFile(this.path);
     } catch {
       return null;
     }
@@ -67,7 +66,8 @@ export class StateLock {
 
   private async ageMs(): Promise<number | null> {
     try {
-      const stat = await fs.stat(this.path);
+      // Throws for a missing lock file just like `fs.stat`; the catch answers "unknown age".
+      const stat = await Bun.file(this.path).stat();
       return Date.now() - stat.mtimeMs;
     } catch {
       return null;
@@ -82,7 +82,7 @@ export class StateLock {
     // The PID is alive. On this host it is the owner: never steal its lock,
     // however old. On a foreign host it cannot be verified as the owner, so
     // only the age fallback may reclaim the lock.
-    if (info.host === (process.env.HOSTNAME ?? 'localhost')) return false;
+    if (info.host === (Bun.env['HOSTNAME'] ?? 'localhost')) return false;
     const age = await this.ageMs();
     return age === null || age > this.staleAfterMs;
   }
@@ -92,12 +92,14 @@ export class StateLock {
     const info: LockInfo = {
       pid: process.pid,
       startedAt: new Date().toISOString(),
-      host: process.env.HOSTNAME ?? 'localhost',
+      host: Bun.env['HOSTNAME'] ?? 'localhost',
       version: 1,
     };
 
-    const temporary = `${this.path}.${randomUUID()}.tmp`;
+    const temporary = `${this.path}.${crypto.randomUUID()}.tmp`;
     try {
+      // node:fs on purpose: Bun has no exclusive-create (the lock must never
+      // replace another owner's) and no hard-link API.
       await fs.writeFile(temporary, `${JSON.stringify(info, null, 2)}\n`, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
@@ -106,7 +108,7 @@ export class StateLock {
           this.held = true;
           return info;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+          if ((error as { code?: string }).code !== 'EEXIST') throw error;
           const existing = await this.read();
           if (existing?.pid === process.pid) {
             this.held = true;
@@ -114,7 +116,7 @@ export class StateLock {
           }
           if (await this.isStale(existing)) {
             try {
-              await fs.unlink(this.path);
+              await Bun.file(this.path).delete();
             } catch {
               // Another process may have removed it first.
             }
@@ -130,7 +132,7 @@ export class StateLock {
       }
       throw new LockError(`could not acquire runner lock at ${this.path}`, { path: this.path });
     } finally {
-      await fs.unlink(temporary).catch(() => {});
+      await Bun.file(temporary).delete().catch(() => {});
     }
   }
 
@@ -141,7 +143,7 @@ export class StateLock {
       return;
     }
     try {
-      await fs.unlink(this.path);
+      await Bun.file(this.path).delete();
     } catch {
       // Already gone.
     }

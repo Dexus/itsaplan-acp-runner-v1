@@ -1,4 +1,3 @@
-import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { probeAcp } from '../acp/connection.js';
@@ -24,21 +23,21 @@ export interface DoctorCheck {
 /** How many board issues doctor scans for foreign machine markers. */
 const BOARD_MACHINE_SCAN_LIMIT = 10;
 
-function runtimeInfo(): { name: 'bun' | 'node'; version: string; major: number } {
-  const bun = (globalThis as { Bun?: { version?: string } }).Bun;
-  if (bun) {
-    return { name: 'bun', version: bun.version ?? 'unknown', major: 0 };
-  }
-  const version = process.versions.node;
-  const major = Number(version.split('.')[0] ?? 0);
-  return { name: 'node', version, major };
+/** The runtime check: this CLI only runs on Bun, 1.4.0 or newer. */
+function runtimeCheck(): DoctorCheck {
+  const supported = Bun.semver.satisfies(Bun.version, '>=1.4.0');
+  return {
+    name: 'runtime',
+    status: supported ? 'pass' : 'fail',
+    detail: supported ? `bun ${Bun.version}` : `bun ${Bun.version} (need >= 1.4.0)`,
+  };
 }
 
 async function writableCheck(dir: string): Promise<void> {
   await ensureDir(dir);
   const file = path.join(dir, `.doctor-${process.pid}-${Date.now()}.tmp`);
-  await fs.writeFile(file, 'ok', 'utf8');
-  await fs.unlink(file);
+  await Bun.write(file, 'ok');
+  await Bun.file(file).delete();
 }
 
 async function checkProbe(name: string, probe: () => Promise<unknown>, checks: DoctorCheck[]): Promise<void> {
@@ -77,7 +76,7 @@ function formatMode(mode: number): string {
 /** Warn when the state dir is readable by group/others (expected 0700). */
 async function checkStateDirPermissions(dir: string, checks: DoctorCheck[]): Promise<void> {
   try {
-    const stat = await fs.stat(dir);
+    const stat = await Bun.file(dir).stat();
     const mode = stat.mode & 0o777;
     if ((mode & 0o077) !== 0) {
       checks.push({
@@ -97,7 +96,7 @@ async function checkStateDirPermissions(dir: string, checks: DoctorCheck[]): Pro
 async function checkConfigPermissions(configPath: string | null, checks: DoctorCheck[]): Promise<void> {
   if (configPath === null) return;
   try {
-    const stat = await fs.stat(configPath);
+    const stat = await Bun.file(configPath).stat();
     const mode = stat.mode & 0o777;
     if ((mode & 0o077) !== 0) {
       checks.push({
@@ -205,15 +204,7 @@ async function doctorCommand(args: string[], context: CommandContext): Promise<C
     throw new UsageError(`unexpected argument "${parsed.positionals[0]}"`);
   }
 
-  const checks: DoctorCheck[] = [];
-  const runtime = runtimeInfo();
-  if (runtime.name === 'bun') {
-    checks.push({ name: 'runtime', status: 'pass', detail: `bun ${runtime.version}` });
-  } else if (runtime.major >= 24) {
-    checks.push({ name: 'runtime', status: 'pass', detail: `node ${runtime.version}` });
-  } else {
-    checks.push({ name: 'runtime', status: 'fail', detail: `node ${runtime.version} (need >= 24)` });
-  }
+  const checks: DoctorCheck[] = [runtimeCheck()];
 
   try {
     const result = await runCommand('git', ['--version'], { timeoutMs: 10_000 });
@@ -241,7 +232,7 @@ async function doctorCommand(args: string[], context: CommandContext): Promise<C
     for (const instance of context.config.instances) {
       const repoCheck = `repo:${instance.name}`;
       try {
-        const stat = await fs.stat(instance.repo);
+        const stat = await Bun.file(instance.repo).stat();
         if (!stat.isDirectory()) throw new Error(`not a directory: ${instance.repo}`);
         if (!(await isInsideWorkTree(instance.repo))) throw new Error(`not a git repository: ${instance.repo}`);
         checks.push({ name: repoCheck, status: 'pass', detail: instance.repo });
@@ -310,7 +301,7 @@ async function doctorCommand(args: string[], context: CommandContext): Promise<C
   return {
     result: {
       ok: success,
-      runtime: `${runtime.name} ${runtime.version}`,
+      runtime: `bun ${Bun.version}`,
       machine,
       configPath: context.configPath,
       checks,

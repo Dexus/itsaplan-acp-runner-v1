@@ -1,6 +1,7 @@
 import { isAbortError } from '../util/errors.js';
 import { redactSecrets } from '../util/redact.js';
 import type {
+  FetchLike,
   TrackerBoard,
   TrackerClientOptions,
   TrackerComment,
@@ -108,7 +109,7 @@ export class TrackerClient {
   readonly baseUrl: string;
   private readonly apiKey: string;
   private readonly timeoutMs: number;
-  private readonly fetchImpl: typeof fetch;
+  private readonly fetchImpl: FetchLike;
 
   constructor(options: TrackerClientOptions) {
     this.baseUrl = trimBaseUrl(options.baseUrl);
@@ -116,7 +117,7 @@ export class TrackerClient {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TRACKER_TIMEOUT_MS;
     this.fetchImpl = options.fetch ?? globalThis.fetch;
     if (typeof this.fetchImpl !== 'function') {
-      throw new Error('global fetch is not available; Node >= 24 is required');
+      throw new Error('global fetch is not available; Bun >= 1.4 is required');
     }
   }
 

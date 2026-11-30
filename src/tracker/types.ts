@@ -86,12 +86,18 @@ export interface TrackerRunTrace {
   events: TrackerTraceEvent[];
 }
 
+/**
+ * Plain callable `fetch`. The bun-types `fetch` also carries a `preconnect`
+ * member that wrappers and test doubles do not have; nothing here calls it.
+ */
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
 export interface TrackerClientOptions {
   baseUrl: string;
   apiKey: string;
   timeoutMs?: number;
   /** Injectable for tests; defaults to global fetch. */
-  fetch?: typeof fetch;
+  fetch?: FetchLike;
 }
 
 export interface TrackerRequestOptions {

@@ -8,6 +8,7 @@ import { silentLogger, type Logger } from '../util/log.js';
 import { redactSecrets, redactValue, StreamTextRedactor } from '../util/redact.js';
 import { abortAwareSleep } from '../util/sleep.js';
 import { ItsaplanApiError, TrackerClient } from './client.js';
+import type { FetchLike } from './types.js';
 
 /**
  * Queue intake (phase 3). Claims external-agent runs from
@@ -50,7 +51,7 @@ export interface QueueRetryPolicy {
 
 export interface QueueIntakeOptions {
   /** Injectable for tests; defaults to global fetch. */
-  fetch?: typeof fetch;
+  fetch?: FetchLike;
   claimTimeoutMs?: number;
   retry?: QueueRetryPolicy;
   /** Trace batch flush window; default 500ms. */
@@ -218,11 +219,11 @@ function retryAfterToMs(value: string, now: number): number | null {
  * loop reads the hint from here. The map is pruned on every response.
  */
 function wrapRetryAfterFetch(
-  fetchImpl: typeof fetch,
+  fetchImpl: FetchLike,
   store: Map<string, number>,
   now: () => number,
-): typeof fetch {
-  const wrapped = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+): FetchLike {
+  const wrapped: FetchLike = async (input, init) => {
     const response = await fetchImpl(input, init);
     const url = fetchInputUrl(input);
     if (url !== null) {
@@ -232,7 +233,7 @@ function wrapRetryAfterFetch(
       else store.set(url, ms);
     }
     return response;
-  }) as typeof fetch;
+  };
   return wrapped;
 }
 

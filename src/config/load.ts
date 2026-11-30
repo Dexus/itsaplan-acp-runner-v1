@@ -1,7 +1,8 @@
-import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { readTextFile } from '../util/atomic.js';
 import { ConfigError } from '../util/errors.js';
+import { currentDir } from '../util/paths.js';
 import {
   DEFAULT_BASE_BRANCH,
   DEFAULT_BOARD_INTERVAL_MS,
@@ -48,7 +49,7 @@ export const SCHEMA_URL = 'https://raw.githubusercontent.com/Dexus/itsaplan-acp-
 
 export interface LoadConfigOptions {
   cwd?: string;
-  env?: NodeJS.ProcessEnv;
+  env?: Record<string, string | undefined>;
   home?: string;
 }
 
@@ -76,8 +77,8 @@ function fail(jsonPath: string, message: string): never {
 
 /** Resolve the config file using the documented discovery order. */
 export async function findConfigFile(explicitPath?: string, options: LoadConfigOptions = {}): Promise<ConfigLocation | null> {
-  const cwd = options.cwd ?? process.cwd();
-  const env = options.env ?? process.env;
+  const cwd = options.cwd ?? currentDir();
+  const env = options.env ?? Bun.env;
   const home = options.home ?? os.homedir();
   const candidates: Array<{ value: string | undefined; source: ConfigLocation['source'] }> = [
     { value: explicitPath, source: 'flag' },
@@ -90,7 +91,8 @@ export async function findConfigFile(explicitPath?: string, options: LoadConfigO
     if (!candidate.value) continue;
     const resolved = path.resolve(cwd, expandHome(candidate.value, home));
     try {
-      const stat = await fs.stat(resolved);
+      // Throws for a missing file just like `fs.stat`.
+      const stat = await Bun.file(resolved).stat();
       if (stat.isFile()) return { path: resolved, source: candidate.source };
     } catch {
       if (candidate.source === 'flag' || candidate.source === 'env') {
@@ -105,7 +107,11 @@ export async function findConfigFile(explicitPath?: string, options: LoadConfigO
 }
 
 /** Interpolate `${VAR}` in every string value. */
-export function interpolateConfig(value: unknown, env: NodeJS.ProcessEnv = process.env, jsonPath = '$'): unknown {
+export function interpolateConfig(
+  value: unknown,
+  env: Record<string, string | undefined> = Bun.env,
+  jsonPath = '$',
+): unknown {
   if (typeof value === 'string') {
     return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name: string) => {
       const resolved = env[name];
@@ -542,7 +548,7 @@ export async function loadConfig(configPath?: string, options: LoadConfigOptions
 }
 
 export async function loadConfigWithSource(configPath?: string, options: LoadConfigOptions = {}): Promise<LoadedConfig> {
-  const env = options.env ?? process.env;
+  const env = options.env ?? Bun.env;
   const home = options.home ?? os.homedir();
   const location = await findConfigFile(configPath, { ...options, env, home });
   if (!location) {
@@ -554,7 +560,7 @@ export async function loadConfigWithSource(configPath?: string, options: LoadCon
 
   let text: string;
   try {
-    text = await fs.readFile(location.path, 'utf8');
+    text = await readTextFile(location.path);
   } catch (error) {
     throw new ConfigError(`failed to read config file: ${location.path}`, { cause: error });
   }

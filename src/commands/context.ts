@@ -3,6 +3,14 @@ import type { Ledger } from '../ledger/db.js';
 import type { Logger } from '../util/log.js';
 import { UsageError } from '../util/errors.js';
 
+/**
+ * Minimal text sink for command output: the `Bun.stdout` / `Bun.stderr`
+ * adapters and the test collectors both satisfy it.
+ */
+export interface TextWriter {
+  write(text: string): unknown;
+}
+
 export interface CommandContext {
   /** Null for commands that do not require a config (init) or when doctor could not load one. */
   config: Config | null;
@@ -12,9 +20,9 @@ export interface CommandContext {
   ledger: Ledger | null;
   json: boolean;
   cwd: string;
-  stdout: NodeJS.WritableStream;
-  stderr: NodeJS.WritableStream;
-  env: NodeJS.ProcessEnv;
+  stdout: TextWriter;
+  stderr: TextWriter;
+  env: Record<string, string | undefined>;
 }
 
 export interface CommandResult {

@@ -1,4 +1,3 @@
-import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -21,6 +20,7 @@ import { ItsaplanApiError, TrackerClient, meUser } from '../tracker/client.js';
 import { createQueueIntake, QUEUE_CLAIM_TIMEOUT_MS } from '../tracker/queue.js';
 import { createBoardIntake } from '../tracker/board.js';
 import { createChatIntake, CHAT_CLAIM_TIMEOUT_MS } from '../tracker/chat.js';
+import type { FetchLike } from '../tracker/types.js';
 import type { Intake, IntakeFactoryContext } from './types.js';
 import { worklogEntry } from '../report/worklog.js';
 import { removeResultFile } from '../report/result.js';
@@ -59,14 +59,14 @@ export interface SchedulerOptions {
   /** One claim-and-run pass per enabled intake, then return. */
   once?: boolean;
   logger?: Logger;
-  env?: NodeJS.ProcessEnv;
+  env?: Record<string, string | undefined>;
   /** State dir (config `stateDir`); used for the Orca run registry. */
   stateDir?: string;
   /** Injectable clock for tests. */
   now?: () => number;
   /** Injectable sleep for tests; must wake on abort is not required. */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  fetch?: typeof fetch;
+  fetch?: FetchLike;
   heartbeatIntervalMs?: number;
   cancelPollMs?: number;
   leaseRenewMs?: number;
@@ -228,11 +228,11 @@ export class Scheduler {
   private readonly instances: InstanceConfig[];
   private readonly once: boolean;
   private readonly logger: Logger;
-  private readonly env: NodeJS.ProcessEnv;
+  private readonly env: Record<string, string | undefined>;
   private readonly stateDir: string | undefined;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
-  private readonly fetchImpl: typeof fetch | undefined;
+  private readonly fetchImpl: FetchLike | undefined;
   private readonly heartbeatIntervalMs: number;
   private readonly cancelPollMs: number;
   private readonly leaseRenewMs: number;
@@ -247,7 +247,7 @@ export class Scheduler {
   private claimController = new AbortController();
   private runController = new AbortController();
   private readonly drainController = new AbortController();
-  private drainTimer: NodeJS.Timeout | undefined;
+  private drainTimer: ReturnType<typeof setTimeout> | undefined;
   private stopped = false;
 
   constructor(options: SchedulerOptions) {
@@ -255,16 +255,16 @@ export class Scheduler {
     this.instances = options.instances;
     this.once = options.once ?? false;
     this.logger = options.logger ?? silentLogger;
-    this.env = options.env ?? process.env;
+    this.env = options.env ?? Bun.env;
     this.stateDir = options.stateDir;
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? sleep;
     // Include requests already in flight when shutdown starts, including reports.
-    // The wrapper only has to be callable; bun-types' `fetch` type also declares a `preconnect` member.
-    this.fetchImpl = ((input, init) => (options.fetch ?? globalThis.fetch)(input, {
-      ...init,
-      signal: AbortSignal.any([this.drainController.signal, ...(init?.signal ? [init.signal] : [])]),
-    })) as typeof fetch;
+    this.fetchImpl = (input, init) =>
+      (options.fetch ?? globalThis.fetch)(input, {
+        ...init,
+        signal: AbortSignal.any([this.drainController.signal, ...(init?.signal ? [init.signal] : [])]),
+      });
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     this.cancelPollMs = options.cancelPollMs ?? DEFAULT_CANCEL_POLL_MS;
     this.leaseRenewMs = options.leaseRenewMs ?? DEFAULT_LEASE_RENEW_MS;
@@ -311,7 +311,7 @@ export class Scheduler {
     // Delegation identities: each agent's user id via /me with its queue key.
     // Board eligibility and per-issue agent matching read the live map.
     await Promise.all(runners.map((runner) => this.resolveIdentities(runner)));
-    let identityTimer: NodeJS.Timeout | undefined;
+    let identityTimer: ReturnType<typeof setTimeout> | undefined;
     if (!this.once) {
       identityTimer = setInterval(() => {
         void Promise.all(runners.map((runner) => this.resolveIdentities(runner))).catch(() => {});
@@ -1324,7 +1324,7 @@ export class Scheduler {
         let resultPath: string | undefined;
         if (workspace) {
           const candidate = path.join(workspace.path, resultFilePath(task.runId));
-          if (await fs.stat(candidate).then(() => true, () => false)) resultPath = resultFilePath(task.runId);
+          if (await Bun.file(candidate).exists()) resultPath = resultFilePath(task.runId);
         }
         await progressive.report(task, outcome, {
           ...(workspace?.branch ? { branch: workspace.branch } : {}),

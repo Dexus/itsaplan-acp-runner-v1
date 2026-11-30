@@ -1,4 +1,3 @@
-import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { CONFIG_ENV_VAR, configTemplate } from '../config/load.js';
 import { writeFileAtomic } from '../util/atomic.js';
@@ -19,13 +18,9 @@ async function initCommand(args: string[], context: CommandContext): Promise<Com
     ? path.resolve(context.cwd, configured)
     : path.join(context.cwd, 'itsaplan-acp.json');
 
-  let exists = false;
-  try {
-    await fs.access(target);
-    exists = true;
-  } catch {
-    exists = false;
-  }
+  // `Bun.file().exists()` answers false for a directory, and a directory at the
+  // config path must still count as taken. `stat()` throws for a missing path.
+  const exists = await Bun.file(target).stat().then(() => true, () => false);
   if (exists && !force) {
     throw new AppError(`refusing to overwrite ${target} (use --force)`, {
       code: 'exists',

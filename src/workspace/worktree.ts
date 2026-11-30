@@ -1,6 +1,5 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
 import {
   apiIssueRef,
   identifierIssueRef,
@@ -168,7 +167,7 @@ export class WorkspaceManager {
   private async validateRepo(): Promise<void> {
     let stat;
     try {
-      stat = await fs.stat(this.repo);
+      stat = await Bun.file(this.repo).stat();
     } catch {
       throw new WorkspaceError(`repository does not exist: ${this.repo}`, { repo: this.repo });
     }
@@ -192,7 +191,7 @@ export class WorkspaceManager {
 
   private async acquireIssueLease(issueId: string, leaseOwner?: string): Promise<{ resource: string; runId: string }> {
     const resource = `issue:${issueId}`;
-    const runId = leaseOwner ?? `ensure:${process.pid}:${randomUUID()}`;
+    const runId = leaseOwner ?? `ensure:${process.pid}:${crypto.randomUUID()}`;
     const deadline = Date.now() + this.leaseWaitMs;
     for (;;) {
       this.gitOptions.signal?.throwIfAborted();
@@ -210,7 +209,7 @@ export class WorkspaceManager {
     if (!issue?.worktreePath) return null;
     const candidate = issue.worktreePath;
     try {
-      const stat = await fs.stat(candidate);
+      const stat = await Bun.file(candidate).stat();
       if (!stat.isDirectory()) return null;
     } catch {
       return null;
@@ -343,7 +342,7 @@ export class WorkspaceManager {
 
   private async assertPathFree(candidate: string): Promise<void> {
     try {
-      const stat = await fs.stat(candidate);
+      const stat = await Bun.file(candidate).stat();
       if (stat.isDirectory()) {
         throw new WorkspaceError(
           `worktree path already exists but is not a registered git worktree: ${candidate}; refusing to touch it`,
@@ -353,7 +352,7 @@ export class WorkspaceManager {
       throw new WorkspaceError(`worktree path is occupied by a file: ${candidate}`, { path: candidate });
     } catch (error) {
       if (error instanceof WorkspaceError) throw error;
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      if ((error as { code?: string }).code === 'ENOENT') return;
       throw error;
     }
   }

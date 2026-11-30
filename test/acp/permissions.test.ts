@@ -10,7 +10,6 @@ import {
   type PermissionRequest,
 } from '../../src/acp/permissions.js';
 import { makeTempDir } from '../fixtures/tmp-repo.js';
-import { Readable, Writable } from 'node:stream';
 
 function request(overrides: Partial<PermissionRequest>): PermissionRequest {
   return {
@@ -79,7 +78,7 @@ describe('workspace permission mode', () => {
   it('denies targets that escape through a symlink inside the worktree', async () => {
     const root = await makeTempDir('itsaplan-perm-');
     const outsideDir = await makeTempDir('itsaplan-perm-outside-');
-    await fs.writeFile(path.join(outsideDir, 'secret.txt'), 'secret\n');
+    await Bun.write(path.join(outsideDir, 'secret.txt'), 'secret\n');
     // The link lives inside the worktree but points outside it.
     await fs.symlink(outsideDir, path.join(root, 'link-out'));
 
@@ -322,19 +321,26 @@ describe('strict permission mode', () => {
 describe('ask permission mode', () => {
   const ask: PermissionsConfig = { mode: 'ask', allow: [], deny: [] };
 
-  function fakeTerminal(input: string[]): { stdin: NodeJS.ReadableStream; stderr: NodeJS.WritableStream; written: () => string } {
+  function fakeTerminal(input: string[]): {
+    stdin: ReadableStream<Uint8Array>;
+    stderr: { write(text: string): unknown };
+    written: () => string;
+  } {
     let out = '';
-    const stdin = new Readable({ read(): void {} });
-    for (const line of input) stdin.push(`${line}\n`);
-    stdin.push(null);
+    const encoder = new TextEncoder();
+    const stdin = new ReadableStream<Uint8Array>({
+      start(controller): void {
+        for (const line of input) controller.enqueue(encoder.encode(`${line}\n`));
+        controller.close();
+      },
+    });
     return {
       stdin,
-      stderr: new Writable({
-        write(chunk, _encoding, callback): void {
-          out += chunk.toString();
-          callback();
+      stderr: {
+        write(text: string): void {
+          out += text;
         },
-      }),
+      },
       written: () => out,
     };
   }

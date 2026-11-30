@@ -254,7 +254,7 @@ export class AgUiStream {
   private queue: AgUiEvent[] = [];
   private failed: AgUiBatch | null = null;
   private pumpPromise: Promise<void> | null = null;
-  private timer: NodeJS.Timeout | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
 
   private sessionId: string | null;
   private reportSession: boolean;
