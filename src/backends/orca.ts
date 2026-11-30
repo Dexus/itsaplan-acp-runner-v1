@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { writeJsonAtomic } from '../util/atomic.js';
+import { readTextFile, writeJsonAtomic } from '../util/atomic.js';
 import { DEFAULT_STATE_DIR, DEFAULT_TIMEOUT_MS, expandHome } from '../config/schema.js';
 import { AppError } from '../util/errors.js';
 import { commandFailure, runRaw, spawnFailure, type RawCommandResult } from '../util/exec.js';
@@ -257,15 +257,17 @@ export class OrcaCli {
       // Bun.spawn reports a binary it cannot start by throwing.
       return { stdout: '', stderr: '', exitCode: null, failure: 'spawn', failureMessage: spawnFailure(this.binary, error) };
     }
+    // An aborted call (our SIGKILL) reports the abort, not a wrong label.
+    this.signal?.throwIfAborted();
     const stdout = raw.stdout;
     const stderr = raw.stderr;
     const exitCode = raw.exitCode;
     if (exitCode !== null) return { stdout, stderr, exitCode };
     // A signal ended the process. Bun's timer kills with `killSignal`
     // (SIGTERM) once the deadline has passed; Bun exposes no flag for it, so
-    // the clock decides. A SIGTERM that arrives earlier comes from outside
-    // (or from maxBuffer, which uses the same signal), and an aborted run is
-    // SIGKILLed: both are spawn failures, as before.
+    // the clock decides. A SIGTERM that arrives before the deadline comes
+    // from outside or from maxBuffer (the same signal); both are spawn
+    // failures, as before.
     const timedOut = raw.signal === 'SIGTERM' && Date.now() - started >= timeoutMs;
     return {
       stdout,
@@ -362,7 +364,7 @@ export function orcaRunRegistryPath(stateDir: string): string {
 
 async function readRunRegistry(filePath: string): Promise<OrcaRunRegistry> {
   try {
-    const parsed = asRecord(JSON.parse(await Bun.file(filePath).text()));
+    const parsed = asRecord(JSON.parse(await readTextFile(filePath)));
     const runs = asRecord(parsed?.runs);
     if (!runs) return { version: 1, runs: {} };
     const result: OrcaRunRegistry = { version: 1, runs: {} };

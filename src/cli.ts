@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { writeSync } from 'node:fs';
 import path from 'node:path';
 import { loadConfigWithSource } from './config/load.js';
 import { configSecrets, type Config } from './config/schema.js';
@@ -34,6 +35,8 @@ export interface GlobalOptions {
 export interface CliIo {
   stdout: TextWriter;
   stderr: TextWriter;
+  /** Synchronous stderr write for a last line right before `process.exit`; tests that inject writers leave it out. */
+  syncStderr?: (text: string) => void;
   cwd: string;
   env: Record<string, string | undefined>;
 }
@@ -47,6 +50,10 @@ export function defaultIo(): CliIo {
   return {
     stdout: { write: (text: string): void => void Bun.stdout.write(text) },
     stderr,
+    // `Bun.stderr.write` to a regular file flushes asynchronously and `process.exit` does not wait.
+    syncStderr: (text: string): void => {
+      writeSync(2, text);
+    },
     cwd: process.cwd(),
     env: Bun.env,
   };
@@ -163,6 +170,7 @@ async function buildContext(
       cwd: io.cwd,
       stdout: io.stdout,
       stderr: io.stderr,
+      syncStderr: io.syncStderr,
       env: io.env,
     },
     secrets,

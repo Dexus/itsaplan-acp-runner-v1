@@ -50,7 +50,8 @@ export async function gitTry(args: string[], options: GitOptions = {}): Promise<
   // resolve git ourselves against the caller's PATH.
   const gitPath = Bun.which('git', { PATH: options.env?.PATH ?? Bun.env.PATH });
   if (gitPath === null) {
-    return { stdout: '', stderr: 'spawn git ENOENT', code: 1 };
+    // 127 is the conventional "command not found": `isAncestor` reads 1 as its answer.
+    return { stdout: '', stderr: 'spawn git ENOENT', code: 127 };
   }
 
   let stdout = '';
@@ -104,7 +105,8 @@ export async function gitTry(args: string[], options: GitOptions = {}): Promise<
 
       const readPipe = async (name: 'stdout' | 'stderr', reader: typeof outReader): Promise<void> => {
         let bytes = 0;
-        const decoder = new TextDecoder();
+        // `ignoreBOM` keeps a leading byte-order mark, as `setEncoding('utf8')` did.
+        const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
         const append = (chunk: string): void => {
           if (name === 'stdout') stdout += chunk;
           else stderr += chunk;

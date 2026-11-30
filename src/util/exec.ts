@@ -80,7 +80,8 @@ export function commandFailure(command: string, args: string[], stderr: string):
 /** Read a piped child stream to EOF as UTF-8 text. A failed read keeps what arrived. */
 async function readPipe(stream: ReadableStream<Uint8Array>): Promise<string> {
   const reader = stream.getReader();
-  const decoder = new TextDecoder();
+  // `ignoreBOM` keeps a leading byte-order mark, as `encoding: 'utf8'` did.
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
   let text = '';
   try {
     for (;;) {

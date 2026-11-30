@@ -6,6 +6,7 @@ import { parseFlags, stringFlag, booleanFlag } from './args.js';
 import {
   requireConfig,
   requireLedger,
+  writeBeforeExit,
   type CommandContext,
   type CommandDefinition,
   type CommandResult,
@@ -91,7 +92,7 @@ async function runCommand(args: string[], context: CommandContext): Promise<Comm
     scheduler.stop();
   };
   const forceExit = (): void => {
-    context.stderr.write('\nforcing exit\n');
+    writeBeforeExit(context, '\nforcing exit\n');
     process.exit(130);
   };
   const onFirstSignal = (signal: string): void => {

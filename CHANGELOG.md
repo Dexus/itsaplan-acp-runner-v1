@@ -13,6 +13,10 @@
 - A JSON config syntax error reports the file path without `line/column`
   (Bun's JSON parser exposes no offset). The parser's message is still never
   echoed.
+- The `claude` and `codex` agent presets still fall back to `npx -y <pinned
+  adapter>` when no local adapter binary is on `PATH`, and `npx` is Node's:
+  a machine with only Bun and git needs the adapter installed locally or an
+  explicit `agent.command`.
 
 ### Runtime correctness wave from the second audits
 

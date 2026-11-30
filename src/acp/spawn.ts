@@ -113,7 +113,9 @@ export async function spawnAcpAgent(options: SpawnAcpOptions): Promise<SpawnedAg
     // Bun.spawn locates the executable through the parent's PATH and ignores
     // env.PATH; resolve it through the child's PATH first. A command that
     // already names a path is left for Bun.spawn to report ENOENT or EACCES.
-    const executable = hasPathSeparator(options.command) ? options.command : Bun.which(options.command, { PATH: env.PATH });
+    const executable = hasPathSeparator(options.command)
+      ? options.command
+      : Bun.which(options.command, { PATH: env.PATH ?? env.Path });
     if (executable === null) throw spawnError(options.command, 'ENOENT');
     proc = Bun.spawn({
       cmd: [executable, ...options.args],
@@ -175,7 +177,8 @@ export async function spawnAcpAgent(options: SpawnAcpOptions): Promise<SpawnedAg
     exit,
     exitInfo: () => exitInfo,
     exited: () => exitInfo !== null,
-    stderrTail: () => new TextDecoder().decode(stderr),
+    // `ignoreBOM` keeps a leading byte-order mark, as `Buffer.toString('utf8')` did.
+    stderrTail: () => new TextDecoder('utf-8', { ignoreBOM: true }).decode(stderr),
     endInput: () => {
       if (inputEnded || proc === undefined) return;
       inputEnded = true;

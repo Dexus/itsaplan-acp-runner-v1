@@ -635,6 +635,26 @@ function summarize(request: PermissionRequest): string {
   return request.title ?? request.toolName ?? request.toolCallId ?? request.sessionId;
 }
 
+type LineReader = { read(): Promise<{ done: boolean; value?: Uint8Array }> };
+
+/**
+ * One reader per stdin stream, shared by every handler that prompts on it.
+ * `Bun.stdin.stream()` is one stream for the whole process and a reader locks
+ * its stream, so a second `getReader()` (a concurrent prompt, or the next
+ * run's handler) would throw. Reads on the shared reader queue up: each
+ * prompt gets its own line.
+ */
+const stdinReaders = new WeakMap<ReadableStream<Uint8Array>, LineReader>();
+
+function readerFor(stdin: ReadableStream<Uint8Array>): LineReader {
+  let reader = stdinReaders.get(stdin);
+  if (reader === undefined) {
+    reader = stdin.getReader();
+    stdinReaders.set(stdin, reader);
+  }
+  return reader;
+}
+
 /**
  * Build the `session/request_permission` handler for one run. Every decision
  * is logged with the tool title and the reason.
@@ -659,12 +679,9 @@ export function createPermissionHandler(
       return { outcome: 'deny', reason: 'ask mode: non-interactive, defaulting to deny' };
     }
     streams.stderr.write(`\n[permission] ${summarize(request)}\n  allow? [y/N] `);
-    // One read is one line on a terminal. `Bun.stdin.stream()` is a single
-    // shared stream, so the lock is released again for the next prompt. A
-    // closed stdin reads `undefined`, which denies like an empty answer.
-    const reader = streams.stdin.getReader();
-    const { value } = await reader.read();
-    reader.releaseLock();
+    // One read is one line on a terminal. A closed stdin reads `undefined`,
+    // which denies like an empty answer.
+    const { value } = await readerFor(streams.stdin).read();
     const answer = (value === undefined ? '' : new TextDecoder().decode(value)).trim().toLowerCase();
     if (answer === 'y' || answer === 'yes') {
       return { outcome: 'allow', reason: 'approved by user', optionId: allowOption(request) };

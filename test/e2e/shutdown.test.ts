@@ -85,6 +85,7 @@ describe('e2e shutdown semantics', () => {
     const hook = path.join(remote.clone, '.git', 'hooks', 'pre-push');
     const pidFile = path.join(harness.stateDir, 'push.pid');
     // The path is passed as data, never interpolated into shell syntax unquoted.
+    // node:fs: the hook must be executable, and Bun.write ignores `mode`.
     await fs.writeFile(hook, `#!/bin/sh\necho $$ > '${pidFile.replaceAll("'", "'\\''")}'\nsleep 60\n`, { mode: 0o700 });
     server.enqueueRun({ id: 'stalled-git', issueId: 82, issueIdentifier: 'APP-82' });
     const scheduler = harness.buildScheduler({ once: false });

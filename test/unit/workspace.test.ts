@@ -209,11 +209,15 @@ describe('readWorkspaceStatus', () => {
     const options = { signal: controller.signal, timeoutMs: 10_000, env: { PATH: `${dir}:${process.env.PATH}` } };
     const status = readWorkspaceStatus({ path: dir, branch: 'main', base: 'main', created: false, pushed: false }, options);
     const commits = commitsBetween('main', 'main', dir, options);
+    // Both handlers attach before the first await: `commits` waits for one git
+    // process, `status` for six, so it can reject while nothing handles it yet.
+    const statusCheck = rejection(status);
+    const commitsCheck = rejection(commits);
     const started = Date.now();
     const timer = setTimeout(() => controller.abort(reason), 100);
     try {
-      expect(await rejection(status)).toBe(reason);
-      expect(await rejection(commits)).toBe(reason);
+      expect(await statusCheck).toBe(reason);
+      expect(await commitsCheck).toBe(reason);
       expect(Date.now() - started).toBeLessThan(2_000);
     } finally {
       clearTimeout(timer);

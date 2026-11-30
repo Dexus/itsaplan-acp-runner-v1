@@ -17,6 +17,7 @@ agent, or another machine — sees the first run's commits.
 
 Requirements: Bun 1.4 or newer and `git` on `PATH`.
 The [single-file Bun binaries](#single-file-binary-bun) need nothing else.
+One exception: the `claude` and `codex` agent presets fall back to `npx`, which needs Node and npm on `PATH`, so a machine with only Bun and git needs the adapter binary installed locally or an explicit `agent.command`.
 
 ```sh
 # from source
@@ -375,7 +376,10 @@ are 85–105 MB and never committed.
   `npx -y @agentclientprotocol/claude-agent-acp@0.113.0` /
   `@agentclientprotocol/codex-acp@2.12.1` (exact pins, so a spawn never
   silently switches agent versions); install the adapter locally or set
-  `agent.command` to run a different or newer one.
+  `agent.command` to run a different or newer one. That fallback needs Node
+  and npm on `PATH` for `npx` (`agent command not found: npx` without them):
+  a machine with only Bun and git must install the adapter locally or set
+  `agent.command`.
 - **Board results not visible** — board scans report `complete: false` (with
   the reason) whenever the flat board route fails and the fallback list is
   used; never assume coverage from an incomplete scan.
